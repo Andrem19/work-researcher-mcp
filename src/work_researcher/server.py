@@ -41,7 +41,7 @@ from .ranking import score_job
 from .textutils import now_iso
 
 INSTRUCTIONS = (
-    "Work Researcher MCP v0.3.1 (32 tools): UK job search, strict screening, safe applications.\n"
+    "Work Researcher MCP v0.3.2 (32 tools): UK job search, strict screening, safe applications.\n"
     "LOOP: (1) get_status/manage_profiles list + list_cvs(cv_id=include_text=true) -> confirm active "
     "profile and exact CV; pin via search_jobs(cv_id=..., role_domain=...) on one search_id; synonyms "
     "keep the pin, a different role starts a NEW search_id; current user constraints override config "

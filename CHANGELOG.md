@@ -2,6 +2,11 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.3.2] - 2026-12-23
+
+### Fixed
+- `work-researcher selftest` failed `apply_guard` after the v0.3.1 explicit-permission guard: the smoke test now calls `start_application(..., user_confirmed=True)`. Added a regression test (113 tests total). Supersedes the v0.3.1 tag, which remains immutable on the private remote.
+
 ## [0.3.1] - 2026-12-23
 
 ### Added

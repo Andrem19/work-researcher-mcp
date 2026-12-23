@@ -182,8 +182,8 @@ async def cmd_selftest(args) -> int:
         job_id = sorted(distinct)[0]
         from . import tracker as tr
 
-        plan1 = await tr.start_application(conn, settings, job_id)
-        plan2 = await tr.start_application(conn, settings, job_id)
+        plan1 = await tr.start_application(conn, settings, job_id, user_confirmed=True)
+        plan2 = await tr.start_application(conn, settings, job_id, user_confirmed=True)
         results["apply_guard"] = "ok" if (plan1.get("ok") and plan2.get("already_exists")) else "FAIL"
         await conn.commit()
 

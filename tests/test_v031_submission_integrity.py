@@ -441,3 +441,18 @@ async def test_mock_ats_end_to_end_submission_via_browser_tools(tmp_path: Path) 
         except Exception:
             pass
         srv.close()
+
+
+async def test_cli_selftest_passes_with_permission_guard(tmp_path: Path, monkeypatch) -> None:
+    from work_researcher import cli
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[general]\ndata_dir = "{(tmp_path / "data").as_posix()}"\n'
+        f'cv_dir = "{(tmp_path / "cvs").as_posix()}"\n'
+        '[applicant]\nfull_name = "Test Candidate"\nhome_location = "Blackpool"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("WORK_RESEARCHER_CONFIG", str(cfg))
+    rc = await cli.cmd_selftest(cli.argparse.Namespace())
+    assert rc == 0
