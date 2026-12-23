@@ -24,7 +24,7 @@ def test_stale_process_cleanup_targets_only_the_active_candidate_profile() -> No
     )
     session = BrowserSession(settings)
 
-    with patch("subprocess.run") as run, patch("time.sleep"):
+    with patch("work_researcher.browser.os.name", "nt"), patch("subprocess.run") as run, patch("time.sleep"):
         session._kill_profile_processes()
 
     command = run.call_args.args[0][-1]
@@ -32,3 +32,7 @@ def test_stale_process_cleanup_targets_only_the_active_candidate_profile() -> No
     assert process_env["WORK_RESEARCHER_BROWSER_PROFILE"] == settings.browser_profile_dir
     assert "$env:WORK_RESEARCHER_BROWSER_PROFILE" in command
     assert "'*browser_profile*'" not in command
+
+    with patch("work_researcher.browser.os.name", "posix"), patch("subprocess.run") as run, patch("time.sleep"):
+        session._kill_profile_processes()
+    assert run.call_args.args[0] == ["pkill", "-f", settings.browser_profile_dir]

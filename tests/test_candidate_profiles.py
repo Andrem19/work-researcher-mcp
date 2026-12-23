@@ -106,8 +106,8 @@ google_account = "other-login@example.test"
         assert settings.applicant["full_name"] == "Other Candidate"
         assert settings.applicant["email"] == ""
         assert settings.auth["google_account"] == "other-login@example.test"
-        assert str(settings.data_dir).endswith("profiles\\partner\\data")
-        assert str(settings.cv_dir).endswith("profiles\\partner\\CV_collection")
+        assert settings.data_dir.parts[-3:] == ("profiles", "partner", "data")
+        assert settings.cv_dir.parts[-3:] == ("profiles", "partner", "CV_collection")
         assert settings.blocklist_companies == []
 
 

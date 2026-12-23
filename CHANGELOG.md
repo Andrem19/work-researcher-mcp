@@ -2,6 +2,11 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.3.3] - 2026-12-23
+
+### Fixed
+- Linux portability of two tests: candidate-profile isolation now checks path parts instead of Windows backslashes, and stale browser cleanup covers both Windows and POSIX branches. Full 113-test suite (including mock ATS browser tests with Playwright Chromium) and `selftest` pass in isolated WSL Linux. Supersedes the immutable v0.3.2 tag (v0.3.2 added the selftest confirmation fix).
+
 ## [0.3.2] - 2026-12-23
 
 ### Fixed

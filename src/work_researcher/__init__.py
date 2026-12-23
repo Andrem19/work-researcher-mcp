@@ -1,3 +1,3 @@
 """Work Researcher MCP — UK job search, CV management and job applications."""
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
