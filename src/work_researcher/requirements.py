@@ -1,110 +1,181 @@
 """Hard-requirements matching: parse job descriptions for mandatory
 qualifications/experience and check them against the candidate's CVs.
 
-The problem from the real run: the agent proposed a job requiring "AAT Level 2"
-when the user does not have it. This module extracts hard requirements
-(qualifications, certifications, years of experience, licences) and checks
-them against the CV text. Jobs with unmet HARD requirements are flagged
-requirements_match=gap and should not be proposed to the user.
+v0.3.0 fixes:
+- Empty descriptions, cookie walls, or JDs with zero parsed requirements return
+  status='unknown' (NEVER 'match').
+- Broken/ambiguous fragments ('degree in a', 'degree in any', bare 'ACA' inside
+  non-accounting words) are filtered out.
+- Handles acceptable degree alternatives and keeps an evidence snippet for each
+  extracted requirement.
+- Distinguishes 'match' (requirements parsed and met), 'gap' (at least one hard
+  requirement clearly unmet), and 'unknown' (insufficient JD text or no clear
+  hard requirements parsed).
 """
 
 from __future__ import annotations
 
 import re
 
+# --- cookie / stub detection -----------------------------------------------
+
+COOKIE_STUB_RE = re.compile(
+    r"(we use cookies|manage cookies|cookie preferences|accept all cookies|"
+    r"enable javascript|please enable js|just a moment|access denied|"
+    r"checking your browser|challenge validation)",
+    re.I,
+)
+
+
+def is_stub_or_cookie_text(text: str | None) -> bool:
+    """True when extracted page text is empty, tiny, or just a cookie/bot wall."""
+    if not text:
+        return True
+    stripped = re.sub(r"\s+", " ", text).strip()
+    if len(stripped) < 120:
+        return True
+    if len(stripped) < 400 and COOKIE_STUB_RE.search(stripped):
+        return True
+    return False
+
+
 # --- requirement extraction ------------------------------------------------
 
-# "Essential:" / "Required:" / "Must have:" / "You will need:" sections
 REQ_SECTION_RE = re.compile(
-    r"(?:essential|required|must have|you will (?:need|have)|key requirements"
-    r"|person specification|minimum requirements)\s*:?\s*\n((?:.*\n){0,30})",
-    re.I)
+    r"(?:essential(?:\s+criteria|\s+requirements|\s+skills)?|required|"
+    r"must have|you will (?:need|have)|key requirements|"
+    r"person specification|minimum requirements|what we(?:'re| are) looking for)"
+    r"\s*:?\s*(?:\n|\s{2,})((?:.*\n?){0,35})",
+    re.I,
+)
 
-# "Desirable:" / "Preferred:" — softer, don't fail on these
 DESIRABLE_SECTION_RE = re.compile(
-    r"(?:desirable|preferred|nice to have|advantageous|beneficial)\s*:?\s*\n"
-    r"((?:.*\n){0,15})", re.I)
+    r"(?:desirable|preferred|nice to have|advantageous|beneficial|bonus)\s*:?\s*\n"
+    r"((?:.*\n){0,15})",
+    re.I,
+)
+
+# Stopwords that invalidate broken fragments like "degree in a", "degree in any"
+_BAD_DEGREE_SUBJECTS = frozenset({
+    "a", "an", "any", "the", "this", "that", "your", "relevant", "related",
+    "or", "and", "to", "of", "in", "with", "good", "strong",
+})
 
 # Qualification patterns
 QUAL_PATTERNS = [
-    # AAT Level 2/3/4, CIMA, ACCA, ACA, CFA
     (re.compile(r"\b(AAT\s*(?:Level\s*)?[1-4])\b", re.I), "qualification"),
-    (re.compile(r"\b(CIMA|ACCA|ACA|CFA|ATT|CIOT)\b", re.I), "qualification"),
-    # Degree: BSc, MSc, BA, MEng, PhD, "degree in X"
-    (re.compile(r"\b(BSc|MSc|BA|MA|MEng|BEng|PhD)\b(?:\s*(?:Hons?|in\s+\w+))?",
-                re.I), "qualification"),
-    (re.compile(r"\b(bachelor'?s|master'?s|degree)\s+(?:degree\s+)?in\s+(\w+)",
-                re.I), "qualification"),
-    # Professional registrations
-    (re.compile(r"\b(Geol\s*Sci|CGeol|FGS|MGS|P\.Eng|CEng|IEng|CITB)\b", re.I),
-     "qualification"),
-    # Driving licence
-    (re.compile(r"\b(full\s+(?:UK\s+)?driving\s+licence|driving\s+license)\b",
-                re.I), "licence"),
-    # GCSE / A-Level / NVQ
-    (re.compile(r"\b(GCSE|A[\s-]?Level|NVQ\s*(?:Level\s*)?[1-5])\b", re.I),
-     "qualification"),
-    # Security clearance
-    (re.compile(r"\b(SC|DV|CTC|security\s+clearance|DBS\s+(?:check|certified))\b",
-                re.I), "clearance"),
-    # Experience: "X years of experience in Y"
-    (re.compile(r"(\d+)\+?\s*years?\s+(?:of\s+)?experience\s+(?:in|of|with)\s+"
-                r"([a-zA-Z\s,]{3,40})", re.I), "experience"),
-    # "Proven experience in X"
-    (re.compile(r"proven\s+experience\s+(?:in|of|with)\s+([a-zA-Z\s,]{3,40})",
-                re.I), "experience"),
+    # Accounting certs: require exact uppercase token to avoid matching substrings/names
+    (re.compile(r"(?<![A-Za-z])(CIMA|ACCA|ACA|CFA|ATT|CIOT)(?![A-Za-z])"), "qualification"),
+    (re.compile(r"\b(BSc|MSc|MEng|BEng|PhD)\b(?:\s*(?:\(Hons\)|Hons?|in\s+[A-Za-z][A-Za-z\s,&/]{2,40}))?", re.I), "qualification"),
+    (re.compile(r"\b(bachelor'?s|master'?s|degree)\s+(?:degree\s+)?in\s+([A-Za-z][A-Za-z0-9\s,&/-]{2,40})", re.I), "qualification"),
+    (re.compile(r"\b(CGeol|FGS|MGS|CEng|IEng|CSci|CITB|CSCS)\b"), "qualification"),
+    (re.compile(r"\b(full\s+(?:UK\s+)?driving\s+licen[cs]e|driving\s+licen[cs]e)\b", re.I), "licence"),
+    (re.compile(r"\b(NVQ\s*(?:Level\s*)?[1-5])\b", re.I), "qualification"),
+    (re.compile(r"\b(SC\s+clearance|DV\s+clearance|CTC\s+clearance|security\s+clearance|DBS\s+(?:check|certified))\b", re.I), "clearance"),
+    (re.compile(r"\b(\d+)\+?\s*years?\s+(?:of\s+)?experience\s+(?:in|of|with)\s+([a-zA-Z0-9+#.,/\s]{3,45})", re.I), "experience"),
+    (re.compile(r"\bproven\s+experience\s+(?:in|of|with)\s+([a-zA-Z0-9+#.,/\s]{3,45})", re.I), "experience"),
+    # Graduation-date / recent-grad eligibility gates
+    (re.compile(r"\b(graduat(?:ed|ion)\s+(?:within|in)\s+(?:the\s+)?(?:last|past)\s+\w+\s+years?|within\s+\w+\s+years?\s+of\s+graduat\w+|recent\s+graduate|2:1\s+(?:or\s+above|classification|degree))\b", re.I), "eligibility"),
 ]
 
-# Negation: "without X", "no requirement for X"
-NEG_RE = re.compile(r"\b(?:no(?:t)?\s+(?:require|need)|without|optional)\b", re.I)
+NEG_RE = re.compile(r"\b(?:no(?:t)?\s+(?:require|need)|without|optional|desirable|preferred|nice to have)\b", re.I)
+
+# Acceptable stem/geology degree equivalence groups
+_DEGREE_SYNONYMS = {
+    "stem": ("bsc", "msc", "geology", "computer science", "engineering", "data", "mathematics", "science"),
+    "science": ("bsc", "msc", "geology", "computer science", "engineering", "science"),
+    "engineering": ("engineering", "geology", "geotech", "computer science", "software"),
+    "geology": ("geology", "geoscience", "earth science", "geotechnical"),
+    "geoscience": ("geology", "geoscience", "earth science"),
+    "computing": ("computer science", "software", "computing", "data analytics", "it"),
+    "computer": ("computer science", "computing", "software"),
+    "data": ("data analytics", "data engineering", "data science", "computer science"),
+}
+
+# Accounting context guard: only treat ACA/ACCA/CIMA as accounting qualification
+# when surrounded by accounting/finance/chartered context or standalone bullet.
+_ACCOUNTING_CTX_RE = re.compile(
+    r"\b(account(?:ant|ing|ancy)|chartered|finance|financial|audit|tax|part[\s-]qualified|qualified|icaew|member|studying towards)\b",
+    re.I,
+)
+
+
+def _clean_snippet(text: str, start: int, end: int) -> str:
+    lo = max(0, start - 35)
+    hi = min(len(text), end + 55)
+    return re.sub(r"\s+", " ", text[lo:hi]).strip()
 
 
 def extract_requirements(description: str | None) -> dict:
-    """Return {hard: [{type, value}], desirable: [...], experience_years: int}."""
-    if not description:
-        return {"hard": [], "desirable": [], "experience_years": None}
+    """Return {hard: [{type, value, evidence_snippet}], desirable: [...], experience_years: int|None, insufficient_text: bool}."""
+    if is_stub_or_cookie_text(description):
+        return {"hard": [], "desirable": [], "experience_years": None, "insufficient_text": True}
 
-    text = description
-
-    # isolate essential vs desirable sections
+    text = description or ""
     essential_text = text
     desirable_text = ""
     m = REQ_SECTION_RE.search(text)
     if m:
         essential_text = m.group(1) or text
-    m = DESIRABLE_SECTION_RE.search(text)
-    if m:
-        desirable_text = m.group(1) or ""
-        # remove desirable from essential to avoid double-counting
+    m_des = DESIRABLE_SECTION_RE.search(text)
+    if m_des:
+        desirable_text = m_des.group(1) or ""
         if desirable_text:
             essential_text = essential_text.replace(desirable_text, "")
 
     hard: list[dict] = []
     desirable: list[dict] = []
+    seen_hard: set[str] = set()
     exp_years: int | None = None
 
     for pattern, rtype in QUAL_PATTERNS:
-        for m in pattern.finditer(essential_text):
-            # skip if negated nearby
-            ctx = essential_text[max(0, m.start() - 30):m.end() + 30]
+        for match in pattern.finditer(essential_text):
+            ctx = essential_text[max(0, match.start() - 40):match.end() + 45]
             if NEG_RE.search(ctx):
                 continue
-            value = m.group(0).strip()
+            value = re.sub(r"\s+", " ", match.group(0)).strip(" .;,:")
+            if rtype == "qualification":
+                # Drop broken fragments like "degree in a", "degree in any"
+                low_val = value.lower()
+                if "degree in " in low_val:
+                    subj = low_val.split("degree in ", 1)[1].strip().split()[0]
+                    if subj in _BAD_DEGREE_SUBJECTS or len(subj) < 3:
+                        continue
+                # Guard ACA/ACCA/CIMA/CFA against non-accounting false positives
+                if value in ("ACA", "ACCA", "CIMA", "CFA", "ATT", "CIOT"):
+                    if not _ACCOUNTING_CTX_RE.search(ctx):
+                        continue
+                if value in ("SC clearance", "DV clearance", "CTC clearance"):
+                    pass
             if rtype == "experience":
-                years = int(m.group(1)) if m.lastindex and m.group(1) else None
-                if years and (exp_years is None or years > exp_years):
+                years = int(match.group(1)) if match.lastindex and match.group(1).isdigit() else None
+                if years is not None and (exp_years is None or years > exp_years):
                     exp_years = years
-                value = m.group(0).strip()
-            hard.append({"type": rtype, "value": value})
+            key = f"{rtype}:{value.lower()}"
+            if key in seen_hard:
+                continue
+            seen_hard.add(key)
+            hard.append({
+                "type": rtype,
+                "value": value,
+                "evidence_snippet": _clean_snippet(essential_text, match.start(), match.end()),
+            })
         if desirable_text:
-            for m in pattern.finditer(desirable_text):
-                value = m.group(0).strip()
-                desirable.append({"type": rtype, "value": value})
+            for match in pattern.finditer(desirable_text):
+                value = re.sub(r"\s+", " ", match.group(0)).strip(" .;,:")
+                desirable.append({
+                    "type": rtype,
+                    "value": value,
+                    "evidence_snippet": _clean_snippet(desirable_text, match.start(), match.end()),
+                })
 
-    return {"hard": hard, "desirable": desirable, "experience_years": exp_years}
+    return {
+        "hard": hard,
+        "desirable": desirable,
+        "experience_years": exp_years,
+        "insufficient_text": False,
+    }
 
-
-# --- CV matching -----------------------------------------------------------
 
 def _norm(text: str | None) -> str:
     return re.sub(r"[^a-z0-9+#. ]", " ", (text or "").lower()).strip()
@@ -114,65 +185,96 @@ def match_requirements(reqs: dict, cv_text: str | None) -> dict:
     """Check hard requirements against CV text.
 
     Returns {status: match|gap|unknown, unmet: [...], met: [...],
-             experience_gap: int|None}.
-    status='gap' → the job has a hard requirement the CV does not satisfy;
-    the agent should NOT propose it without a clear user override.
+             uncertain: [...], experience_gap: int|None}.
     """
-    if not cv_text:
-        return {"status": "unknown", "unmet": [], "met": [],
-                "experience_gap": None}
-    cv = _norm(cv_text)
-    if not cv:
-        return {"status": "unknown", "unmet": [], "met": [],
-                "experience_gap": None}
+    if reqs.get("insufficient_text"):
+        return {"status": "unknown", "unmet": [], "met": [], "uncertain": [], "experience_gap": None}
+    hard = reqs.get("hard") or []
+    if not hard:
+        # No hard requirements parsed — do NOT claim 'match' blindly!
+        return {"status": "unknown", "unmet": [], "met": [], "uncertain": [], "experience_gap": reqs.get("experience_years")}
+    if not cv_text or not _norm(cv_text):
+        return {"status": "unknown", "unmet": [], "met": [], "uncertain": hard, "experience_gap": reqs.get("experience_years")}
 
+    cv = _norm(cv_text)
     unmet: list[dict] = []
     met: list[dict] = []
-    for req in reqs.get("hard", []):
+    uncertain: list[dict] = []
+
+    for req in hard:
         value = _norm(req["value"])
         rtype = req["type"]
-        # fuzzy-ish check: the requirement value (or its key tokens) in CV
-        key = value.replace("level", "").strip()
         if rtype == "experience":
-            # "X years experience in Y" → check if Y appears in CV
-            # (can't verify years, only domain)
-            domain = re.sub(r"\d+\+?\s*years?\s*(?:of\s+)?experience\s*"
-                            r"(?:in|of|with)\s*", "", value).strip()
-            if domain and domain not in cv:
+            domain = re.sub(r"\d+\+?\s*years?\s*(?:of\s+)?experience\s*(?:in|of|with)\s*", "", value).strip()
+            domain = re.sub(r"^proven\s+experience\s*(?:in|of|with)\s*", "", domain).strip()
+            domain_tokens = [t for t in domain.split() if len(t) >= 3 and t not in ("and", "the", "for", "with")]
+            if domain_tokens and all(t not in cv for t in domain_tokens[:3]):
                 unmet.append(req)
-            else:
+            elif domain_tokens and any(t in cv for t in domain_tokens):
                 met.append(req)
+            else:
+                uncertain.append(req)
         elif rtype == "licence":
             if "driving licence" in value or "driving license" in value:
-                if "driving licence" in cv or "driving license" in cv \
-                        or "full uk driving" in cv or "clean driving" in cv:
+                if any(k in cv for k in ("driving licence", "driving license", "full uk driving", "clean driving", "uk driving")):
                     met.append(req)
                 else:
-                    unmet.append(req)
+                    uncertain.append(req)
             else:
-                met.append(req)  # unknown licence type
+                uncertain.append(req)
         elif rtype == "clearance":
-            # DBS/security clearance — often obtainable, flag but soft
-            if value.lower().split()[0] in cv:
+            if "dbs" in value and "dbs" in cv:
                 met.append(req)
             else:
-                met.append(req)  # clearances are obtainable, not a hard fail
+                # Clearances are often obtainable or need user confirmation.
+                uncertain.append(req)
+        elif rtype == "eligibility":
+            # Recent graduate / 2:1 classification gates MUST be surfaced for review.
+            uncertain.append(req)
         elif rtype == "qualification":
-            # check the qualification appears in the CV (AAT, BSc, etc.)
-            qual_token = key.split()[0] if key else value
-            if qual_token and len(qual_token) >= 2:
-                if qual_token in cv or value in cv:
+            key = value.replace("level", "").strip()
+            if "degree" in key or any(k in key for k in ("bsc", "msc", "bachelor", "master", "meng", "beng")):
+                # Check direct degree match or synonym group
+                matched_deg = False
+                for group_key, syns in _DEGREE_SYNONYMS.items():
+                    if group_key in key and any(s in cv for s in syns):
+                        matched_deg = True
+                        break
+                if not matched_deg:
+                    # Fallback: check BSc/MSc presence when JD asks generally for a degree
+                    if ("bsc" in cv or "msc" in cv) and ("relevant" in key or "related" in key or "degree" == key.strip()):
+                        matched_deg = True
+                    else:
+                        toks = [t for t in key.split() if t not in ("degree", "in", "of", "a", "an", "or", "and", "hons", "bsc", "msc")]
+                        if toks and any(t in cv for t in toks):
+                            matched_deg = True
+                if matched_deg:
                     met.append(req)
                 else:
-                    unmet.append(req)
+                    uncertain.append(req)
             else:
-                met.append(req)
+                qual_token = key.split()[0] if key else value
+                if qual_token and len(qual_token) >= 2:
+                    if re.search(rf"(?<![a-z0-9]){re.escape(qual_token)}(?![a-z0-9])", cv) or value in cv:
+                        met.append(req)
+                    else:
+                        unmet.append(req)
+                else:
+                    uncertain.append(req)
         else:
-            met.append(req)
+            uncertain.append(req)
+
+    if unmet:
+        status = "gap"
+    elif met and not uncertain:
+        status = "match"
+    else:
+        status = "unknown"
 
     return {
-        "status": "gap" if unmet else "match",
+        "status": status,
         "unmet": unmet,
         "met": met,
+        "uncertain": uncertain,
         "experience_gap": reqs.get("experience_years"),
     }

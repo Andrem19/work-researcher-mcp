@@ -19,25 +19,20 @@ PLAYBOOKS: dict[str, str] = {
     ),
     "reed": (
         "Reed: job page → 'Apply now' → an 'Application questions' WIZARD "
-        "(modal, up to 19 questions for apprenticeships). USE "
+        "(modal, up to ~19 questions for apprenticeships). USE "
         "browser_snapshot(modal_only=true) — it shows ONLY the active "
-        "wizard's question + controls (hidden 'Session expired' templates "
-        "excluded) — then browser_set/browser_click by number. NEVER close "
-        "the wizard (its X button loses ALL progress; state is client-side "
-        "and restarts from Q1) and NEVER click unnamed buttons. Known "
-        "answers from the applicant config: right to work=Yes (UK birth "
-        "certificate), UK/EU 3+ years=Yes, age group (35-39), DOB "
-        "(date_of_birth), gender, ethnicity, still in education=No, start "
-        "date≈2 Mondays ahead, location=England, top-3 programmes=IT + Data "
-        "Analytics + Software Development, highest qualification=Level 6 "
-        "(BSc/NARIC), past apprenticeship=No, driving licence=Yes, own "
-        "car=Yes, reasonable adjustments=No. Q17 'Check options that apply' "
-        "(required multi-select, accommodation types with NO none-option): "
-        "SCROLL the option list (the 'none of these / prefer not to say' "
-        "entry is usually below the fold); if truly absent select nothing "
-        "is rejected — pick 'Prefer not to say' if present, otherwise "
-        "report to the user. After the wizard: CV upload + short form → "
-        "'Submit application'. 'Easy Apply' badge jobs skip the wizard."
+        "wizard's question + controls (hidden templates excluded) — then "
+        "browser_set/browser_click by number. NEVER close the wizard (its X "
+        "button loses progress and restarts from Q1) and NEVER click unnamed "
+        "buttons. Read ALL personal answers strictly from the active "
+        "candidate profile's `applicant` block in config.toml — NEVER guess "
+        "degree class, right-to-work documents, education status, dates, or "
+        "salary expectations. If a field is blank or conflicts with the CV "
+        "(e.g. still_in_education=false while CV shows ongoing degree), ask "
+        "the user in ONE consolidated message before submitting. For required "
+        "multi-selects with no visible none-option, scroll the list first. "
+        "After the wizard: verify the attached CV filename (replacing any "
+        "stale board-saved CV!) before clicking 'Submit application'."
     ),
     "totaljobs": (
         "Totaljobs (and Jobsite): job page → 'Apply now' → CV upload + cover "
@@ -88,44 +83,131 @@ PLAYBOOKS: dict[str, str] = {
 }
 
 
+def _apply_channels(job: dict) -> dict[str, str | None]:
+    """Distinguish where a job was discovered, posted, and where to apply."""
+    discovered = (job.get("source") or "").lower() or None
+    apply_url = (job.get("apply_url") or job.get("url") or "").lower()
+    if "taleo.net" in apply_url:
+        apply_on = "taleo"
+    elif "oraclecloud.com" in apply_url:
+        apply_on = "oracle_cloud"
+    elif "myworkdayjobs.com" in apply_url:
+        apply_on = "workday"
+    elif "selectminds.com" in apply_url:
+        apply_on = "selectminds"
+    elif "successfactors." in apply_url:
+        apply_on = "successfactors"
+    elif "greenhouse.io" in apply_url:
+        apply_on = "greenhouse"
+    elif "lever.co" in apply_url:
+        apply_on = "lever"
+    elif "jobs.nhs.uk" in apply_url:
+        apply_on = "nhs_jobs"
+    elif "civilservicejobs.service.gov.uk" in apply_url or "cshr.tal.net" in apply_url:
+        apply_on = "civil_service_jobs"
+    elif "reed.co.uk" in apply_url:
+        apply_on = "reed"
+    elif "totaljobs.com" in apply_url or "jobsite.co.uk" in apply_url:
+        apply_on = "totaljobs"
+    elif "indeed." in apply_url:
+        apply_on = "indeed"
+    elif "linkedin." in apply_url:
+        apply_on = "linkedin"
+    elif "cv-library." in apply_url:
+        apply_on = "cv-library"
+    elif "earthworks-jobs." in apply_url:
+        apply_on = "earthworks"
+    elif "jobs.service.gov.uk" in apply_url:
+        apply_on = "findajob"
+    else:
+        apply_on = "employer_site"
+    return {
+        "discovered_on": discovered,
+        "posted_on": discovered,
+        "apply_on": apply_on,
+    }
+
+
 def _apply_method(job: dict) -> tuple[str, str | None, list[str]]:
-    """Guess how to apply from the job's source/URL."""
+    """Select apply method matching PLAYBOOKS keys based on real apply URL domain."""
     url = (job.get("apply_url") or job.get("url") or "").lower()
     source = (job.get("source") or "").lower()
+    resolved_url = job.get("apply_url") or job.get("url")
     if statement_mod.is_civil_service(job):
-        # Statement-graded application: mechanics in the playbook, the
-        # mandatory assessment protocol in `assessment_protocol`.
-        return ("civil_service_form", job.get("apply_url") or job.get("url"),
-                ["STATEMENT-ASSESSED: read 'Selection process details' in the "
-                 "advert BEFORE writing — the initial sift usually runs on the "
-                 "technical statement alone (DWP 2026-08-30: 4/7 there, "
-                 "personal statement 3/7 = rejection)",
-                 "Name-blind form, no CV upload: employment history, personal "
-                 "statement and technical statement are TYPED; run "
-                 "check_statement on each text before submitting"])
-    if "indeed." in url or source == "indeed":
-        return ("indeed_easy_apply", job.get("apply_url") or job.get("url"),
-                ["Indeed blocks bots aggressively; prefer a logged-in browser profile",
-                 "Easy Apply jobs complete in-page; others redirect to the employer site"])
-    if "linkedin." in url or source == "linkedin":
-        return ("linkedin_easy_apply", job.get("apply_url") or job.get("url"),
-                ["LinkedIn ToS restrict automation — keep applications slow and manual-ish"])
-    if source in ("reed", "totaljobs", "cv-library", "cvlibrary"):
-        return ("board_account_apply", job.get("apply_url") or job.get("url"),
-                ["Log into the board account in the browser profile first",
-                 "Upload the chosen CV file, answer screening questions"])
-    if source == "earthworks":
-        return ("employer_site_or_email", job.get("apply_url") or job.get("url"),
-                ["Earthworks posts link to the employer/agency instructions — read the page"])
-    if source == "findajob":
-        return ("employer_site_or_email", job.get("apply_url") or job.get("url"),
-                ["GOV.UK Work Hub redirects to the employer's website — "
-                 "click 'Continue to the employer's website' on the 'Before "
-                 "you apply' page",
-                 "GOV.UK One Login (email + code, NOT Google SSO) required "
-                 "to reach the Apply button; the profile now has a session",
-                 "On the employer site: upload CV, fill form, submit"])
-    return ("website_form", job.get("apply_url") or job.get("url"), [])
+        return (
+            "civil_service_form",
+            resolved_url,
+            [
+                "STATEMENT-ASSESSED: read 'Selection process details' in the "
+                "advert BEFORE writing — the initial sift usually runs on the "
+                "technical statement alone (DWP 2026-08-30: 4/7 there, "
+                "personal statement 3/7 = rejection)",
+                "Name-blind form, no CV upload: employment history, personal "
+                "statement and technical statement are TYPED; run "
+                "check_statement on each text before submitting",
+            ],
+        )
+    # External ATS URLs override board discovery source (e.g. LinkedIn -> Oracle/Taleo)
+    if any(h in url for h in ("taleo.net", "oraclecloud.com", "myworkdayjobs.com",
+                              "selectminds.com", "successfactors.", "greenhouse.io",
+                              "lever.co", "smartrecruiters.com", "icims.com", "jobs.nhs.uk")):
+        return (
+            "website_form",
+            resolved_url,
+            ["External employer ATS — apply on the employer portal, NOT Easy Apply."],
+        )
+    if "indeed." in url or (source == "indeed" and not url):
+        return (
+            "indeed",
+            resolved_url,
+            [
+                "Indeed blocks bots aggressively; prefer a logged-in browser profile",
+                "Easy Apply jobs complete in-page; others redirect to the employer site",
+            ],
+        )
+    if "linkedin." in url or (source == "linkedin" and not url):
+        return (
+            "linkedin",
+            resolved_url,
+            ["LinkedIn ToS restrict automation — surface to user or slow manual flow"],
+        )
+    if "reed.co.uk" in url or (source == "reed" and "adzuna." not in url):
+        return (
+            "reed",
+            resolved_url,
+            ["Verify attached CV filename in Reed profile/modal BEFORE submitting."],
+        )
+    if "totaljobs.com" in url or "jobsite.co.uk" in url or (source == "totaljobs" and "adzuna." not in url):
+        return (
+            "totaljobs",
+            resolved_url,
+            ["Verify attached CV filename; supporting files must exceed 8KB."],
+        )
+    if "cv-library." in url or (source in ("cv-library", "cvlibrary") and "adzuna." not in url):
+        return (
+            "cv-library",
+            resolved_url,
+            ["Log into CV-Library in browser profile; swap CV if needed."],
+        )
+    if "earthworks-jobs." in url or source == "earthworks":
+        return (
+            "earthworks",
+            resolved_url,
+            ["Earthworks posts link to the employer/agency instructions — read the page"],
+        )
+    if "jobs.service.gov.uk" in url or source == "findajob":
+        return (
+            "findajob",
+            resolved_url,
+            [
+                "GOV.UK Work Hub redirects to the employer's website — "
+                "click 'Continue to the employer's website' on the 'Before "
+                "you apply' page",
+                "GOV.UK One Login (email + code, NOT Google SSO) may be required",
+                "Work Hub hosts non-Civil-Service employers too — check the actual employer",
+            ],
+        )
+    return ("website_form", resolved_url, [])
 
 
 def _protocol_steps(job: dict, apply_url: str | None,
@@ -177,9 +259,24 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
     existing = await db.application_for_job(conn, job_id)
     cautions: list[str] = []
     if existing and existing.get("status") not in ("withdrawn", "failed"):
-        job_brief = {k: job.get(k) for k in
-                     ("id", "title", "company", "location_text", "url", "apply_url",
-                      "salary_raw", "posted_at", "source")}
+        # Allow swapping cv_id on an existing draft (planned/applying) without
+        # creating a second application row.
+        if cv_id and existing.get("status") in ("planned", "applying"):
+            chosen_swap = await db.get_cv(conn, cv_id)
+            if not chosen_swap:
+                return {"ok": False, "error": f"unknown cv_id {cv_id}"}
+            if (chosen_swap.get("doc_type") or "cv") != "cv":
+                return {"ok": False, "error": f"document {chosen_swap['filename']} is classified as '{chosen_swap.get('doc_type')}', not a CV"}
+            updated = await db.update_application(
+                conn, existing["id"], cv_id=chosen_swap["id"]
+            )
+            return {
+                "ok": True, "already_exists": True, "cv_updated": True,
+                "application_id": existing["id"],
+                "existing_status": existing["status"],
+                "cv": {"id": chosen_swap["id"], "filename": chosen_swap["filename"], "path": chosen_swap["path"]},
+                "application": updated,
+            }
         return {
             "ok": True, "already_exists": True, "application_id": existing["id"],
             "existing_status": existing["status"],
@@ -193,6 +290,7 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
     from .cvmanager import recommend_cv
 
     import json as _json
+    import re as _re
 
     extra = {}
     try:
@@ -227,12 +325,42 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
     chosen = None
     if cv_id:
         chosen = await db.get_cv(conn, cv_id)
+        if not chosen:
+            return {"ok": False, "error": f"unknown cv_id {cv_id}"}
+        if (chosen.get("doc_type") or "cv") != "cv":
+            return {
+                "ok": False,
+                "error": f"document {chosen['filename']} is classified as "
+                         f"'{chosen.get('doc_type')}', not a CV. Pick a CV via list_cvs.",
+            }
     elif recs and recs[0]["score"] > 0:
         chosen = await db.get_cv(conn, recs[0]["cv_id"])
+
+    # Surface applicant profile conflicts & unconfirmed essentials instead of guessing.
+    questions_for_user: list[str] = []
+    if chosen and settings.applicant.get("still_in_education") is False:
+        cv_txt = (chosen.get("full_text") or "").lower()
+        if _re.search(r"\b(msc|bsc|m\.sc|b\.sc|master'?s|university)\b.{0,80}\b(present|current|expected|in progress|2026\s*[–-]\s*2027|2026\s*[–-]\s*present)\b", cv_txt):
+            msg = (
+                "CONFLICT: config applicant.still_in_education is False, "
+                "but the selected CV indicates an ongoing degree (in progress / present). "
+                "Confirm education status before answering screening forms."
+            )
+            cautions.append(msg)
+            questions_for_user.append(msg)
+
+    for field_key, label in (
+        ("right_to_work_docs", "Right-to-work document type"),
+        ("salary_expectation", "Salary expectation"),
+    ):
+        if not settings.applicant.get(field_key):
+            questions_for_user.append(f"{label} is not set in config.toml — confirm before submitting if the form asks.")
+
     app_id = await db.create_application(conn, job_id,
                                          (chosen or {}).get("id") if chosen else cv_id,
                                          notes)
     method, apply_url, method_cautions = _apply_method(job)
+    channels = _apply_channels(job)
     steps = [
         "VERIFY THE VACANCY IS LIVE: open the job URL; if the page says "
         "'no longer accepting' / 'closed' → mark this application failed "
@@ -242,10 +370,11 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
         "previous sessions may be open; use browser_tabs to switch",
         "Sign in / create the account if the board requires it (persist in the profile)",
         f"Upload CV: {(chosen or {}).get('path') or 'pick via list_cvs'}",
-        "Fill the form with the applicant profile values (see applicant block)",
-        "Write a short tailored cover letter referencing the job's key requirements",
+        "Fill the form using ONLY verified applicant profile values — ask the user in one message for any missing/conflicting fact instead of guessing",
+        "PRE-SUBMIT CHECK: confirm employer, job title, requisition ID, attached CV filename (accounting for truncation / DOCX→PDF conversion), and review the summary screen before final Submit",
+        "Write a short tailored cover letter referencing the job's key requirements (if requested)",
         "Screenshot the confirmation page (browser_screenshot)",
-        "Call record_application with status='submitted' and the screenshot as evidence",
+        "Call record_application with status='submitted', actual_cv_id/actual_cv_filename, and the screenshot as evidence",
     ]
     protocol = statement_mod.protocol_for(job)
     criteria = statement_mod.extract_criteria(job.get("description")) if protocol else []
@@ -257,7 +386,9 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
              ("id", "title", "company", "location_text", "url", "apply_url",
               "salary_raw", "posted_at", "source", "contract_type", "description")},
         cv={"id": chosen["id"], "filename": chosen["filename"],
-            "path": chosen["path"], "tags": chosen.get("tags")}
+            "path": chosen["path"], "tags": chosen.get("tags"),
+            "doc_type": chosen.get("doc_type") or "cv",
+            "purpose": chosen.get("purpose")}
         if chosen else None,
         cv_alternatives=[r for r in recs if not chosen or r["cv_id"] != chosen.get("id")],
         apply_url=apply_url,
@@ -269,12 +400,15 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
     result = {"ok": True, "already_exists": False,
               "plan": plan.model_dump(mode="json")}
     result["plan"]["playbook"] = PLAYBOOKS.get(method, PLAYBOOKS["website_form"])
+    result["plan"]["channels"] = channels
+    result["plan"]["questions_for_user"] = questions_for_user
     if protocol:
         result["plan"]["assessment_protocol"] = protocol
         result["plan"]["statement_plan"] = statement_mod.statement_plan(
             criteria=criteria)
     result["plan"]["location"] = {
-        k: extra.get(k) for k in ("work_mode", "distance_miles",
+        k: extra.get(k) for k in ("work_mode", "distance_miles", "distance_type",
+                                  "office_days_per_week", "expenses_paid",
                                   "location_status", "location_reason")
     }
     return result

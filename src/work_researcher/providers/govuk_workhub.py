@@ -19,7 +19,7 @@ Posting date, Salary range, Contract type, Hours.
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from urllib.parse import quote_plus
 
 BASE = "https://www.jobs.service.gov.uk"
@@ -173,3 +173,14 @@ def normalize_work_pattern(wp: str) -> str | None:
     if "field" in low:
         return "field"
     return None
+
+
+async def fetch(query, cfg: dict):
+    """GOV.UK Work Hub is browser-only (JS SPA); return a clean browser_required skip."""
+    from .base import ProviderSkip
+
+    url = search_url(query.query, query.location)
+    raise ProviderSkip(
+        f"browser_required: GOV.UK Work Hub renders via JS SPA — open {url} via browser_open and submit_job_observations",
+        status="browser_required",
+    )

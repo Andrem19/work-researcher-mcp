@@ -55,6 +55,8 @@ DEFAULTS: dict = {
         "max_commute_miles": 40,
         "daily_commute_miles": 25,
         "occasional_commute_miles": 50,
+        "field_min_salary": None,
+        "field_requires_expenses": False,
         "willing_to_relocate": False,
         "relocate_areas": [],
         "notice_period": "",
@@ -63,8 +65,7 @@ DEFAULTS: dict = {
     },
     "browser": {
         "headless": False,
-        "channel": "msedge",  # real Edge passes WDAC + board anti-bot; falls
-        # back to bundled Chromium when Edge is absent
+        "channel": "msedge",  # Windows: msedge; Linux: auto/chromium/chrome
         "default_timeout_ms": 15000,
     },
     "auth": {
@@ -317,6 +318,11 @@ def _profile_summaries(raw: dict, profiles: dict, project_root: Path) -> dict:
     return summaries
 
 
+def _resolve_dir(raw_path: str, project_root: Path) -> Path:
+    expanded = Path(os.path.expanduser(str(raw_path)))
+    return expanded if expanded.is_absolute() else (project_root / expanded)
+
+
 def load_settings(config_path: Path | None = None, profile: str | None = None) -> Settings:
     path = config_path or CONFIG_PATH
     raw = _read_config(path)
@@ -328,8 +334,8 @@ def load_settings(config_path: Path | None = None, profile: str | None = None) -
     s = Settings(
         project_root=PROJECT_ROOT,
         config_path=path,
-        data_dir=PROJECT_ROOT / general["data_dir"],
-        cv_dir=PROJECT_ROOT / general["cv_dir"],
+        data_dir=_resolve_dir(general["data_dir"], PROJECT_ROOT),
+        cv_dir=_resolve_dir(general["cv_dir"], PROJECT_ROOT),
         log_level=general["log_level"],
         profile_id=profile_id,
         profile_name=(
@@ -363,7 +369,8 @@ def load_settings(config_path: Path | None = None, profile: str | None = None) -
         search_profiles=merged.get("search", {}).get("profiles", {}),
         blocklist_companies=list(merged.get("blocklist", {}).get("companies", [])),
     )
-    s.db_path = s.data_dir / "work_researcher.db"
+    env_db = os.environ.get("WORK_RESEARCHER_DB", "").strip()
+    s.db_path = Path(os.path.expanduser(env_db)) if env_db else (s.data_dir / "work_researcher.db")
     return s
 
 

@@ -156,8 +156,9 @@ async def test_upsert_merge_cannot_rewrite_identity(tmp_path) -> None:
         assert row["company"] == "Evolve-Energy"
         assert row["salary_raw"] == "£30,000 - £50,000 a year"
         assert row["url"].endswith("jk=21d35007767e2066")
-        # backfill rules still work: longer description wins
-        assert row["description"].startswith("a much longer description")
+        # v0.3.0 safety invariant: a conflicting employer's longer text MUST NOT
+        # overwrite the canonical employer's stored description.
+        assert row["description"] == "short"
         cur = await conn.execute(
             "SELECT source FROM job_sources WHERE content_hash=?", (evolve_hash,))
         assert {r["source"] for r in await cur.fetchall()} == {"indeed", "totaljobs"}

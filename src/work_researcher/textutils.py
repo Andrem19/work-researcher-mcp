@@ -100,14 +100,22 @@ def annualise(amount: float | None, period: str | None) -> float | None:
 
 
 def job_hash(title: str | None, company: str | None, location: str | None,
-             salary_min: float | None) -> str:
-    """Stable cross-source dedup key: normalized title|company|location|salary."""
+             salary_min: float | None, external_id: str | None = None) -> str:
+    """Stable cross-source dedup key: normalized title|company|location|salary.
+
+    When a reliable external identity (e.g. indeed::jk=... or req id) is
+    provided explicitly for disambiguation, include it so distinct listings
+    that happen to share title/company/location/salary never collapse before
+    dedup runs.
+    """
     t = re.sub(r"[^a-z0-9]", "", (title or "").lower())[:60]
     c = re.sub(r"[^a-z0-9]", "", (company or "").lower())[:40]
     l = re.sub(r"[^a-z0-9]", "", (location or "").lower())[:30]
     s = f"{salary_min:.0f}" if salary_min else ""
-    digest = hashlib.sha1(f"{t}|{c}|{l}|{s}".encode()).hexdigest()[:16]
-    return digest
+    base = f"{t}|{c}|{l}|{s}"
+    if external_id:
+        base = f"{base}|ext={external_id.lower()}"
+    return hashlib.sha1(base.encode()).hexdigest()[:16]
 
 
 def now_iso() -> str:

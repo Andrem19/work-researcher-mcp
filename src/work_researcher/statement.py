@@ -60,18 +60,25 @@ def _blob(job: dict) -> str:
 
 
 def is_civil_service(job: dict) -> bool:
-    """True for Civil Service Jobs / DWP-style vacancies (statement sifts)."""
+    """True for Civil Service Jobs / DWP-style vacancies (statement sifts).
+
+    Does NOT match unrelated employer roles (e.g. Manchester City, Dover) just
+    because an aggregator page menu mentions 'Civil Service' or 'DWP'.
+    """
     url = str(job.get("apply_url") or job.get("url") or "").lower()
     if any(h in url for h in CS_HOSTS):
         return True
     source = str(job.get("source") or "").lower()
     if source in ("civilservicejobs", "csj", "csj_workhub"):
         return True
-    blob = _blob(job)
-    if CS_EMPLOYER_RE.search(blob):
+    # Check ONLY company/title for CS employer regex — never full scraped description,
+    # which on Adzuna/boards contains unrelated navigation menus mentioning Civil Service.
+    company_title = " ".join(str(job.get(k) or "") for k in ("title", "company"))
+    if CS_EMPLOYER_RE.search(company_title):
         return True
+    blob = _blob(job)
     return bool(any(h in url for h in WORK_HUB_HOSTS)
-                and STATEMENT_HINT_RE.search(blob))
+                and (CS_EMPLOYER_RE.search(blob) or STATEMENT_HINT_RE.search(blob)))
 
 
 def is_statement_assessed(job: dict) -> bool:

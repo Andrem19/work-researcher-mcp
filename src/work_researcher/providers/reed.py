@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 import re
 from datetime import UTC, datetime, timedelta
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import urljoin
 
 from selectolax.parser import HTMLParser
 
@@ -104,6 +104,7 @@ def _posted_from_card(text: str) -> datetime | None:
 def parse_html(html: str, query: SearchQuery) -> list[JobCard]:
     tree = HTMLParser(html)
     cards: list[JobCard] = []
+    seen_ids: set[str] = set()
     for art in tree.css('article[data-qa="job-card"]'):
         a = art.css_first('a[data-qa="job-card-title"]')
         if a is None:
@@ -112,6 +113,11 @@ def parse_html(html: str, query: SearchQuery) -> list[JobCard]:
         if not href.startswith("/jobs/"):
             continue
         url = urljoin(BASE, href)
+        sid = (a.attributes.get("data-id") or "").removeprefix("job") or None
+        dedup_key = sid or url
+        if dedup_key in seen_ids:
+            continue
+        seen_ids.add(dedup_key)
         title = clean(a.text()) or clean(a.attributes.get("title"))
         fields = {}
         for key in ("job-metadata-location", "job-metadata-salary", "job-posted-by"):
@@ -125,19 +131,38 @@ def parse_html(html: str, query: SearchQuery) -> list[JobCard]:
             else (posted_by or None)
         cards.append(JobCard(
             source="reed",
-            source_job_id=(a.attributes.get("data-id") or "").removeprefix("job") or None,
+            source_job_id=sid,
             url=url, apply_url=url, title=title,
             company=company,
             location_text=fields.get("job-metadata-location"),
             salary_raw=salary_raw,
             salary_min=sal[0], salary_max=sal[1], salary_period=sal[2],
             posted_at=_posted_from_card(posted_by or clean(art.text())),
-            extra={"easy_apply": bool(art.css_first(
-                '[data-qa="badge-1-easyApply"], [data-qa*="easyApply"]'))},
+            extra={
+                "easy_apply": bool(art.css_first(
+                    '[data-qa="badge-1-easyApply"], [data-qa*="easyApply"]')),
+                "salary_source": "employer" if salary_raw else None,
+            },
         ))
         if len(cards) >= query.limit:
             break
     return cards
+
+
+def build_html_url(query: SearchQuery, page: int = 1) -> str:
+    """Build Reed HTML search URL respecting location, radius, and page."""
+    slug = slugify(query.query)
+    loc = query.location.strip()
+    is_uk = not loc or loc.upper() in ("UK", "UNITED KINGDOM", "ENGLAND", "GREAT BRITAIN")
+    if is_uk:
+        path = f"/jobs/{slug}-jobs"
+        params = ["hideTrainingJobs=true"]
+    else:
+        path = f"/jobs/{slug}-jobs-in-{slugify(loc)}"
+        params = [f"proximity={max(1, min(int(query.radius_miles), 50))}", "hideTrainingJobs=true"]
+    if page > 1:
+        params.append(f"pageno={page}")
+    return f"{BASE}{path}?{'&'.join(params)}"
 
 
 async def fetch(query: SearchQuery, cfg: dict) -> list[JobCard]:
@@ -149,14 +174,30 @@ async def fetch(query: SearchQuery, cfg: dict) -> list[JobCard]:
                 return cards
         except ProviderError:
             pass  # fall through to HTML
-    slug = slugify(query.query)
-    # hideTrainingJobs is Reed's own filter for paid-course ads
-    url = f"{BASE}/jobs/{slug}-jobs?hideTrainingJobs=true"
+    collected: list[JobCard] = []
+    seen: set[str] = set()
+    max_pages = 3 if query.limit > 20 else 2
     async with html_client() as client:
-        resp = await client.get(url)
-        if resp.status_code != 200:
-            raise ProviderError(f"HTTP {resp.status_code} for {url}")
-        cards = parse_html(resp.text, query)
-    if not cards:
-        raise ProviderError(f"0 cards parsed from {url} — selector drift?")
-    return cards
+        for page in range(1, max_pages + 1):
+            url = build_html_url(query, page=page)
+            resp = await client.get(url)
+            if resp.status_code != 200:
+                if page == 1:
+                    raise ProviderError(f"HTTP {resp.status_code} for {url}")
+                break
+            page_cards = parse_html(resp.text, query)
+            if not page_cards:
+                break
+            added = 0
+            for c in page_cards:
+                key = c.source_job_id or c.url or ""
+                if key and key in seen:
+                    continue
+                seen.add(key)
+                collected.append(c)
+                added += 1
+                if len(collected) >= query.limit:
+                    break
+            if added == 0 or len(collected) >= query.limit or len(page_cards) < 20:
+                break
+    return collected

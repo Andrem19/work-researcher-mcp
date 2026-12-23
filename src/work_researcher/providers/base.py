@@ -20,7 +20,11 @@ class ProviderError(RuntimeError):
 
 
 class ProviderSkip(Exception):
-    """Provider deliberately not applicable to this query (not an error)."""
+    """Provider deliberately not applicable / unavailable (not a hard error)."""
+
+    def __init__(self, message: str, status: str = "skipped_by_domain"):
+        super().__init__(message)
+        self.status = status
 
 
 def make_client() -> httpx.AsyncClient:

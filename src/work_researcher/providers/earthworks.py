@@ -10,11 +10,10 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
-from urllib.parse import urljoin
 
 from ..domain import JobCard
 from ..textutils import clean, query_terms
-from .base import ProviderError, ProviderSkip, SearchQuery, html_client
+from .base import ProviderError, ProviderSkip, SearchQuery
 
 BASE = "https://www.earthworks-jobs.com/"
 
@@ -99,20 +98,34 @@ def _posting_to_card(p: dict) -> JobCard:
 
 
 async def fetch(query: SearchQuery, cfg: dict) -> list[JobCard]:
+    import httpx
+
     uk_only = cfg.get("uk_only", True)
     all_query_text = " ".join([query.query] + query.alt_queries).lower()
     if not any(h in all_query_text for h in GEO_HINTS):
-        raise ProviderSkip("earthworks skipped: query is not geoscience-flavoured")
+        raise ProviderSkip(
+            "earthworks skipped: query is not geoscience-flavoured",
+            status="skipped_by_domain",
+        )
 
     terms = query_terms(query.query) + [
         t for alt in query.alt_queries for t in query_terms(alt)
     ]
     collected: dict[str, JobCard] = {}
     pages = 7  # whole live feed (niche board, ~20 jobs/page)
-    async with html_client() as client:
+    last_page = 0
+
+    async def _scan_with_client(client: httpx.AsyncClient) -> None:
+        nonlocal last_page
         for page in range(1, pages + 1):
+            last_page = page
             url = BASE if page == 1 else f"{BASE}?page-nr={page}"
             resp = await client.get(url)
+            if resp.status_code in (403, 429):
+                raise ProviderSkip(
+                    f"earthworks blocked HTTP {resp.status_code} — check {BASE} manually in browser",
+                    status="blocked",
+                )
             if resp.status_code != 200:
                 raise ProviderError(f"HTTP {resp.status_code} for {url}")
             postings = parse_jsonld(resp.text)
@@ -134,10 +147,35 @@ async def fetch(query: SearchQuery, cfg: dict) -> list[JobCard]:
                     break
             if len(collected) >= query.limit:
                 break
+
+    # Bounded single retry (HTTP/1.1 fallback) on connection reset/disconnect.
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-GB,en;q=0.9",
+                },
+                follow_redirects=True,
+                http2=(attempt == 0),
+                timeout=httpx.Timeout(12.0),
+            ) as client:
+                await _scan_with_client(client)
+            break
+        except ProviderSkip:
+            raise
+        except (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadTimeout) as exc:
+            if attempt == 1:
+                raise ProviderSkip(
+                    f"earthworks connection reset ({type(exc).__name__}) — check {BASE} manually in browser",
+                    status="blocked",
+                ) from exc
+
     cards = list(collected.values())
     if not cards:
         raise ProviderSkip(
-            "0 earthworks listings matched the query + UK filter "
-            f"(scanned {page} page(s)); try uk_only=false or broader terms"
+            f"0 earthworks listings matched the query + UK filter (scanned {last_page} page(s))",
+            status="empty",
         )
     return cards

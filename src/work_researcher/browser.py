@@ -137,11 +137,14 @@ _MODAL_TAGGER_JS = r"""
   const els = Array.from(visibleDialog.querySelectorAll(sel));
   const out = [];
   els.forEach((el) => {
-    const s = getComputedStyle(el);
-    if (s.display === 'none' || s.visibility === 'hidden') return;
-    const r = el.getBoundingClientRect();
-    if (r.width === 0 && r.height === 0
-        && el.tagName !== 'INPUT' && el.tagName !== 'SELECT') return;
+    const isFileInput = el.tagName === 'INPUT' && el.type === 'file';
+    if (!isFileInput) {
+      const s = getComputedStyle(el);
+      if (s.display === 'none' || s.visibility === 'hidden') return;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0
+          && el.tagName !== 'INPUT' && el.tagName !== 'SELECT') return;
+    }
     const n = out.length;
     el.setAttribute('data-wr-n', String(n));
     const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder')
@@ -199,7 +202,14 @@ class BrowserSession:
             if self._pw is None:
                 self._pw = await async_playwright().start()
             headless = self.settings.browser.get("headless", False) if headless is None else headless
-            channel = self.settings.browser.get("channel", "msedge")
+            configured_channel = str(self.settings.browser.get("channel", "") or "").strip()
+            if not configured_channel or configured_channel.lower() == "auto":
+                if os.name == "nt":
+                    candidate_channels: list[str | None] = ["msedge", "chrome", None]
+                else:
+                    candidate_channels = [None, "chrome", "msedge"]
+            else:
+                candidate_channels = [configured_channel, None]
             self.settings.browser_profile_dir.mkdir(parents=True, exist_ok=True)
             launch = dict(
                 user_data_dir=str(self.settings.browser_profile_dir),
@@ -209,36 +219,32 @@ class BrowserSession:
                 timezone_id="Europe/London",
                 args=["--disable-blink-features=AutomationControlled"],
             )
-            try:
-                # Real Edge passes Windows App Control and board anti-bot far
-                # better than the bundled Chromium build.
-                self._context = await self._pw.chromium.launch_persistent_context(
-                    channel=channel, **launch
-                )
-            except Exception as exc:  # noqa: BLE001
-                msg = str(exc)
-                if "profile is already in use" in msg or "existing browser session" in msg:
-                    # stale browser process holds the profile singleton —
-                    # kill it and retry once
-                    self._kill_profile_processes()
-                    try:
-                        self._context = await self._pw.chromium.launch_persistent_context(
-                            channel=channel, **launch
-                        )
-                    except Exception:  # noqa: BLE001 - final fallback
-                        self._context = await self._pw.chromium.launch_persistent_context(
-                            **launch)
-                else:
-                    try:  # channel missing → bundled chromium
-                        self._context = await self._pw.chromium.launch_persistent_context(
-                            **launch)
-                    except Exception as exc2:  # noqa: BLE001
-                        if "profile is already in use" in str(exc2):
-                            self._kill_profile_processes()
-                            self._context = await (
-                                self._pw.chromium.launch_persistent_context(**launch))
-                        else:
-                            raise
+            last_exc: Exception | None = None
+            killed_once = False
+            for ch in candidate_channels:
+                kwargs = {**launch, "channel": ch} if ch else launch
+                try:
+                    self._context = await self._pw.chromium.launch_persistent_context(**kwargs)
+                    last_exc = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    msg = str(exc).lower()
+                    if (not killed_once) and ("profile is already in use" in msg or "existing browser session" in msg or "singleton" in msg):
+                        killed_once = True
+                        self._kill_profile_processes()
+                        try:
+                            self._context = await self._pw.chromium.launch_persistent_context(**kwargs)
+                            last_exc = None
+                            break
+                        except Exception as exc2:  # noqa: BLE001
+                            last_exc = exc2
+                            continue
+            if self._context is None and last_exc is not None:
+                raise BrowserError(
+                    f"Could not launch browser (tried channels={candidate_channels}): {last_exc}. "
+                    "On Linux ensure Chromium/Playwright is installed (`uv run playwright install chromium`)."
+                ) from last_exc
             self._context.set_default_timeout(
                 int(self.settings.browser.get("default_timeout_ms", 15000))
             )
@@ -268,28 +274,28 @@ class BrowserSession:
             return self._page
 
     def _kill_profile_processes(self) -> None:
-        """Kill stale chrome/msedge processes holding the automation profile
-        (their singleton lock blocks launch_persistent_context)."""
+        """Kill stale browser processes holding the automation profile."""
         import subprocess
 
         profile = str(self.settings.browser_profile_dir)
         try:
-            process_env = os.environ.copy()
-            process_env["WORK_RESEARCHER_BROWSER_PROFILE"] = profile
-            out = subprocess.run(
-                ["powershell", "-NoProfile", "-Command",
-                 "$wrProfile = $env:WORK_RESEARCHER_BROWSER_PROFILE; "
-                 "Get-CimInstance Win32_Process | Where-Object { "
-                 "$_.CommandLine -like ('*' + $wrProfile + '*') } | "
-                 "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"],
-                capture_output=True, timeout=15, env=process_env)
-            _ = out  # best-effort
+            if os.name == "nt":
+                process_env = os.environ.copy()
+                process_env["WORK_RESEARCHER_BROWSER_PROFILE"] = profile
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command",
+                     "$wrProfile = $env:WORK_RESEARCHER_BROWSER_PROFILE; "
+                     "Get-CimInstance Win32_Process | Where-Object { "
+                     "$_.CommandLine -like ('*' + $wrProfile + '*') } | "
+                     "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"],
+                    capture_output=True, timeout=15, env=process_env)
+            else:
+                subprocess.run(["pkill", "-f", profile], capture_output=True, timeout=10)
         except Exception:  # noqa: BLE001 - never block the launch
             pass
-        # wait briefly for the singleton lock to clear
         import time as _t
 
-        _t.sleep(2)
+        _t.sleep(1.5)
 
     def _on_popup(self, page) -> None:
         """Adopt target=_blank popups opened by OUR clicks. Pages appearing

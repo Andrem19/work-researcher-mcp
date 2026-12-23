@@ -32,7 +32,9 @@ class JobCard(BaseModel):
 class ProviderReport(BaseModel):
     provider: str
     ok: bool
+    status: str = "ok"  # ok | empty | not_configured | skipped_by_domain | blocked | browser_required | error
     jobs: int = 0
+    new_jobs: int = 0
     error: str | None = None
     fetched_url: str | None = None
     duration_ms: int = 0

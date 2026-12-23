@@ -64,12 +64,16 @@ CREATE TABLE IF NOT EXISTS search_results (
     job_id TEXT NOT NULL,
     score REAL NOT NULL,
     rank INTEGER NOT NULL,
+    is_new INTEGER DEFAULT 0,
+    novelty TEXT,
     PRIMARY KEY (search_id, job_id)
 );
 CREATE TABLE IF NOT EXISTS applications (
     id TEXT PRIMARY KEY,
     job_id TEXT NOT NULL,
     cv_id TEXT,
+    actual_cv_id TEXT,
+    actual_cv_filename TEXT,
     status TEXT NOT NULL DEFAULT 'planned',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -90,6 +94,9 @@ CREATE TABLE IF NOT EXISTS cvs (
     tags TEXT,
     language TEXT,
     name_guess TEXT,
+    doc_type TEXT DEFAULT 'cv',
+    purpose TEXT,
+    doc_type_manual INTEGER DEFAULT 0,
     indexed_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS observations (
@@ -116,10 +123,44 @@ CREATE TABLE IF NOT EXISTS blocklist (
     created_at TEXT NOT NULL,
     PRIMARY KEY (kind, normalized)
 );
+CREATE TABLE IF NOT EXISTS job_source_urls (
+    content_hash TEXT NOT NULL,
+    source TEXT NOT NULL,
+    source_url_key TEXT NOT NULL,
+    source_url TEXT,
+    source_job_id TEXT,
+    discovered_via TEXT,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    PRIMARY KEY (content_hash, source, source_url_key)
+);
 CREATE INDEX IF NOT EXISTS idx_jobs_posted ON jobs(posted_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_hash ON jobs(content_hash);
 CREATE INDEX IF NOT EXISTS idx_apps_job ON applications(job_id);
+CREATE INDEX IF NOT EXISTS idx_jsu_hash ON job_source_urls(content_hash);
 """
+
+_MIGRATION_COLUMNS: list[tuple[str, str, str]] = [
+    ("cvs", "doc_type", "TEXT DEFAULT 'cv'"),
+    ("cvs", "purpose", "TEXT"),
+    ("cvs", "doc_type_manual", "INTEGER DEFAULT 0"),
+    ("applications", "actual_cv_id", "TEXT"),
+    ("applications", "actual_cv_filename", "TEXT"),
+    ("search_results", "is_new", "INTEGER DEFAULT 0"),
+    ("search_results", "novelty", "TEXT"),
+]
+
+
+async def _ensure_migrations(conn: aiosqlite.Connection) -> None:
+    """Apply idempotent column additions to existing SQLite databases."""
+    cols_by_table: dict[str, set[str]] = {}
+    for table, col, decl in _MIGRATION_COLUMNS:
+        if table not in cols_by_table:
+            cur = await conn.execute(f"PRAGMA table_info({table})")  # noqa: S608
+            cols_by_table[table] = {r[1] for r in await cur.fetchall()}
+        if col not in cols_by_table[table]:
+            await conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")  # noqa: S608
+            cols_by_table[table].add(col)
 
 
 def new_id(prefix: str) -> str:
@@ -141,6 +182,7 @@ class connect:  # noqa: N801 - async context manager factory
         await self._conn.execute("PRAGMA journal_mode=WAL")
         await self._conn.execute("PRAGMA foreign_keys=ON")
         await self._conn.executescript(SCHEMA)
+        await _ensure_migrations(self._conn)
         return self._conn
 
     async def __aexit__(self, exc_type, exc, tb) -> bool:
@@ -182,27 +224,43 @@ _COLS = (
 )
 
 
-async def upsert_jobs(conn: aiosqlite.Connection, cards: list[JobCard],
-                      resolution: dict[str, str] | None = None) -> dict[str, Any]:
-    """Store cards, merging duplicates per the dedup resolution map.
+async def upsert_jobs(
+    conn: aiosqlite.Connection,
+    cards: list[JobCard],
+    resolution: dict[str, str] | None = None,
+    decisions: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Store cards, merging duplicates per the dedup resolution map/decisions.
 
-    resolution maps each card's content_hash -> canonical content_hash (itself
-    when new). All cards sharing a canonical hash land on one job row; extra
-    sources are recorded in job_sources. Returns {card_hash: (job_id, is_new)}.
+    When `decisions` (from `dedup.resolution_map_detailed`) is supplied, each
+    card uses its own canonical_hash so hash collisions with distinct external
+    IDs never overwrite each other. Returns {card_hash: (job_id, is_new)}.
     """
+    from .dedup import _companies_conflict, _url_key
+
     out: dict[str, Any] = {}
     resolution = resolution or {}
     created_here: dict[str, JobCard] = {}  # canonical_hash -> representative card
-    for card in cards:
-        chash = job_hash(card.title, card.company, card.location_text, card.salary_min)
-        canon = resolution.get(chash, chash)
+    now = now_iso()
+
+    for idx, card in enumerate(cards):
+        base_hash = job_hash(card.title, card.company, card.location_text, card.salary_min)
+        if decisions and idx < len(decisions):
+            chash = decisions[idx]["card_hash"]
+            canon = decisions[idx]["canonical_hash"]
+        else:
+            chash = base_hash
+            canon = resolution.get(base_hash, base_hash)
         if canon not in created_here:
             created_here[canon] = card
         rep = created_here[canon]
-        cur = await conn.execute("SELECT id FROM jobs WHERE content_hash=?", (canon,))
+        cur = await conn.execute(
+            "SELECT id, company, description, extra FROM jobs WHERE content_hash=?",
+            (canon,),
+        )
         existing = await cur.fetchone()
         if existing is not None:
-            job_id, is_new = existing[0], False
+            job_id, is_new = existing["id"], False
         else:
             job_id, is_new = f"job_{canon}", True
         if is_new:
@@ -211,30 +269,35 @@ async def upsert_jobs(conn: aiosqlite.Connection, cards: list[JobCard],
                 f"INSERT INTO jobs ({_COLS}) VALUES ({','.join('?' * 23)})", row
             )
         else:
-            # Non-destructive merge: a duplicate card may only FILL fields the
-            # canonical row is missing (description: keep the longer text).
-            # Existing identity fields are never overwritten — a wrong dedup
-            # match must not be able to rewrite a stored vacancy (that once
-            # turned one employer's row into another's). extra JSON still
-            # refreshes location intel in place and backfills the rest.
-            cur2 = await conn.execute("SELECT extra FROM jobs WHERE id=?", (job_id,))
-            old_row = await cur2.fetchone()
+            # Non-destructive merge: NEVER overwrite identity fields, and NEVER
+            # replace a verified description with text from a conflicting employer.
             old_extra = {}
-            if old_row and old_row["extra"]:
+            if existing["extra"]:
                 try:
-                    old_extra = json.loads(old_row["extra"])
+                    old_extra = json.loads(existing["extra"])
                 except (TypeError, ValueError):
                     old_extra = {}
             merged_extra = {**old_extra}
             for k, v in card.extra.items():
                 if v is None:
                     continue
-                # location intel refreshes in place (unknown → resolved later)
-                if k in ("work_mode", "distance_miles", "location_status",
-                         "location_reason", "posted_by", "posted_by_reason",
-                         "training_offer", "training_reason") \
-                        or old_extra.get(k) is None:
+                if k in (
+                    "work_mode", "distance_miles", "distance_type",
+                    "location_status", "location_reason",
+                    "office_days_per_week", "expenses_paid",
+                    "posted_by", "posted_by_reason", "posted_by_confidence",
+                    "training_offer", "training_reason",
+                    "requirements_status", "requirements_unmet",
+                    "salary_source", "vacancy_closed", "closed_checked_at",
+                ) or old_extra.get(k) is None:
                     merged_extra[k] = v
+
+            company_conflict = _companies_conflict(existing["company"], card.company)
+            old_desc = existing["description"] or ""
+            new_desc = card.description or ""
+            allow_desc_update = (not company_conflict) and (len(new_desc) > len(old_desc))
+            desc_val = new_desc if allow_desc_update else old_desc
+
             await conn.execute(
                 """UPDATE jobs SET last_seen=?,
                    url=COALESCE(url,?), apply_url=COALESCE(apply_url,?),
@@ -249,27 +312,43 @@ async def upsert_jobs(conn: aiosqlite.Connection, cards: list[JobCard],
                    contract_type=CASE WHEN COALESCE(contract_type,'')=''
                                       THEN ? ELSE contract_type END,
                    work_from_home=COALESCE(work_from_home,?),
-                   description=CASE WHEN length(?)>length(COALESCE(description,''))
-                                    THEN ? ELSE description END,
+                   description=?,
                    posted_at=COALESCE(posted_at,?), fetched_at=?, extra=?
                    WHERE id=?""",
-                (now_iso(), card.url, card.apply_url, card.title, card.company,
+                (now, card.url, card.apply_url, card.title, card.company,
                  card.location_text, card.salary_raw, card.salary_min, card.salary_max,
                  card.salary_period, card.contract_type,
                  1 if card.work_from_home else None,
-                 card.description or "", card.description,
+                 desc_val,
                  card.posted_at.isoformat() if card.posted_at else None,
-                 now_iso(), json.dumps(merged_extra, ensure_ascii=False, default=str),
+                 now, json.dumps(merged_extra, ensure_ascii=False, default=str),
                  job_id),
             )
         out[chash] = (job_id, is_new)
+        out[base_hash] = (job_id, is_new) if base_hash not in out else out[base_hash]
+        # Keep legacy job_sources populated (without clobbering existing URLs of another ID).
         await conn.execute(
             """INSERT INTO job_sources (content_hash, source, source_url, first_seen, last_seen)
                VALUES (?,?,?,?,?)
                ON CONFLICT(content_hash, source) DO UPDATE SET
                    last_seen=excluded.last_seen,
-                   source_url=COALESCE(excluded.source_url, source_url)""",
-            (canon, card.source, card.url, now_iso(), now_iso()),
+                   source_url=COALESCE(job_sources.source_url, excluded.source_url)""",
+            (canon, card.source, card.url, now, now),
+        )
+        # Preserve EVERY confirmed URL independently in job_source_urls.
+        url_k = _url_key(card.url) or f"no_url::{card.source_job_id or chash}"
+        await conn.execute(
+            """INSERT INTO job_source_urls
+                   (content_hash, source, source_url_key, source_url, source_job_id,
+                    discovered_via, first_seen, last_seen)
+               VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(content_hash, source, source_url_key) DO UPDATE SET
+                   last_seen=excluded.last_seen,
+                   source_url=COALESCE(excluded.source_url, source_url),
+                   source_job_id=COALESCE(excluded.source_job_id, source_job_id)""",
+            (canon, card.source, url_k, card.url, card.source_job_id,
+             card.extra.get("discovered_via") or ("browser_observation" if card.extra.get("observed") else "http_provider"),
+             now, now),
         )
     return out
 
@@ -281,11 +360,25 @@ async def create_search(conn: aiosqlite.Connection, search_id: str, params, stat
     )
 
 
-async def add_search_results(conn: aiosqlite.Connection, search_id: str,
-                              rows: list[tuple[str, float, int]]) -> None:
+async def add_search_results(
+    conn: aiosqlite.Connection,
+    search_id: str,
+    rows: list[tuple],
+) -> None:
+    """Store (search_id, job_id, score, rank[, is_new, novelty])."""
+    formatted = []
+    for item in rows:
+        if len(item) == 3:
+            j, s, r = item
+            formatted.append((search_id, j, s, r, 0, None))
+        else:
+            j, s, r, is_new, novelty = item
+            formatted.append((search_id, j, s, r, 1 if is_new else 0, novelty))
     await conn.executemany(
-        "INSERT OR REPLACE INTO search_results (search_id, job_id, score, rank) VALUES (?,?,?,?)",
-        [(search_id, j, s, r) for j, s, r in rows],
+        """INSERT OR REPLACE INTO search_results
+               (search_id, job_id, score, rank, is_new, novelty)
+           VALUES (?,?,?,?,?,?)""",
+        formatted,
     )
 
 
@@ -303,6 +396,8 @@ async def get_search_results(conn: aiosqlite.Connection, search_id: str, limit: 
     total = (await cur.fetchone())[0]
     cur = await conn.execute(
         """SELECT j.*, sr.score, sr.rank,
+                  COALESCE(sr.is_new, 0) AS sr_is_new,
+                  sr.novelty AS sr_novelty,
                   (SELECT COUNT(*) FROM applications a WHERE a.job_id=j.id) AS app_count,
                   (SELECT a.status FROM applications a WHERE a.job_id=j.id
                     ORDER BY a.updated_at DESC LIMIT 1) AS app_status,
@@ -316,51 +411,137 @@ async def get_search_results(conn: aiosqlite.Connection, search_id: str, limit: 
     return rows, total
 
 
-async def find_applications_like(conn: aiosqlite.Connection, url: str | None = None,
-                                 title: str | None = None,
-                                 company: str | None = None) -> list[dict]:
-    """Application history lookup by URL and/or fuzzy title+company.
+async def find_applications_categorized(
+    conn: aiosqlite.Connection,
+    url: str | None = None,
+    title: str | None = None,
+    company: str | None = None,
+    source: str | None = None,
+    source_job_id: str | None = None,
+    job_id: str | None = None,
+) -> dict[str, list[dict]]:
+    """Unified application lookup separating confirmed matches from fuzzy similarity.
 
-    Used by the agent to check 'have we already applied here?' before
-    starting a browser application on any site.
+    Uses the exact same URL/external-ID identity rules as `dedup.py`.
     """
     from rapidfuzz import fuzz
 
+    from .dedup import (
+        _companies_conflict,
+        _companies_match,
+        _external_ids_conflict,
+        _url_key,
+        extract_external_identity,
+        seniority_conflicts,
+    )
+
     def norm(s: str | None) -> str:
-        return re.sub(r"[^a-z0-9 ]", "", (s or "").lower()).strip()
+        return re.sub(r"[^a-z0-9 ]", " ", (s or "").lower()).strip()
 
     cur = await conn.execute(
         """SELECT a.*, j.title AS job_title, j.company, j.url AS job_url,
-                  j.location_text, j.content_hash
+                  j.apply_url AS job_apply_url, j.source AS job_source,
+                  j.source_job_id AS job_source_id, j.location_text, j.content_hash,
+                  substr(COALESCE(j.description,''), 1, 1000) AS job_description
            FROM applications a JOIN jobs j ON j.id=a.job_id
            ORDER BY a.updated_at DESC LIMIT 1000"""
     )
     rows = [dict(r) for r in await cur.fetchall()]
-    url_key = _url_norm(url)
-    t, c = norm(title), norm(company)
-    if not (url_key or t):
-        return []
-    out = []
+    # Preload alternate URLs for application jobs
+    alt_urls_by_hash: dict[str, set[str]] = {}
+    if rows:
+        hashes = list({r["content_hash"] for r in rows if r.get("content_hash")})
+        if hashes:
+            marks = ",".join("?" * len(hashes))
+            for tbl in ("job_sources", "job_source_urls"):
+                try:
+                    c2 = await conn.execute(
+                        f"SELECT content_hash, source_url FROM {tbl} WHERE content_hash IN ({marks})",  # noqa: S608
+                        hashes,
+                    )
+                    for sr in await c2.fetchall():
+                        uk = _url_key(sr["source_url"])
+                        if uk:
+                            alt_urls_by_hash.setdefault(sr["content_hash"], set()).add(uk)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    query_id = extract_external_identity(
+        source=source, source_job_id=source_job_id, url=url, title=title
+    )
+    q_url_key = _url_key(url)
+    t = norm(title)
+
+    confirmed: list[dict] = []
+    possible: list[dict] = []
+
     for r in rows:
-        if url_key and _url_norm(r.get("job_url")) == url_key:
-            out.append(r)
+        row_clean = {k: v for k, v in r.items() if k not in ("evidence", "job_description")}
+        if job_id and r.get("job_id") == job_id:
+            row_clean["match_reason"] = "exact_job_id"
+            confirmed.append(row_clean)
             continue
-        if t:
-            rt, rc = norm(r.get("job_title")), norm(r.get("company"))
+
+        row_id = extract_external_identity(
+            source=r.get("job_source"),
+            source_job_id=r.get("job_source_id"),
+            url=r.get("job_url"),
+            title=r.get("job_title"),
+            description=r.get("job_description"),
+        )
+        # 1. Exact reliable external identity (same host+id or same req+company)
+        if query_id.get("identity_key") and row_id.get("identity_key") == query_id["identity_key"]:
+            if not _companies_conflict(company, r.get("company")):
+                row_clean["match_reason"] = "exact_external_id"
+                confirmed.append(row_clean)
+                continue
+        if (query_id.get("requisition_id") and row_id.get("requisition_id")
+                and query_id["requisition_id"] == row_id["requisition_id"]
+                and _companies_match(company, r.get("company"))
+                and not seniority_conflicts(title, r.get("job_title"))):
+            row_clean["match_reason"] = "exact_requisition_id"
+            confirmed.append(row_clean)
+            continue
+
+        # 2. Exact canonical URL match (primary, apply_url, or alternate URLs)
+        if q_url_key:
+            row_urls = {u for u in (_url_key(r.get("job_url")), _url_key(r.get("job_apply_url"))) if u}
+            row_urls |= alt_urls_by_hash.get(r.get("content_hash"), set())
+            if q_url_key in row_urls:
+                if not _companies_conflict(company, r.get("company")) and not _external_ids_conflict(query_id, row_id):
+                    row_clean["match_reason"] = "exact_url"
+                    confirmed.append(row_clean)
+                    continue
+
+        # 3. Fuzzy similarity ONLY (never promoted to confirmed!)
+        if t and not _external_ids_conflict(query_id, row_id):
+            rt = norm(r.get("job_title"))
             title_r = fuzz.token_set_ratio(t, rt) if rt else 0
-            company_r = fuzz.token_set_ratio(c, rc) if (c and rc) else (
-                100 if not (c or rc) else 0
-            )
-            if title_r >= 80 and company_r >= 70:
-                out.append(r)
-    return out[:20]
+            if company and r.get("company"):
+                if _companies_conflict(company, r.get("company")):
+                    continue
+                if title_r >= 82 and not seniority_conflicts(title, r.get("job_title")):
+                    row_clean["match_reason"] = "fuzzy_title_company"
+                    possible.append(row_clean)
+            elif title_r >= 88 and not seniority_conflicts(title, r.get("job_title")):
+                row_clean["match_reason"] = "fuzzy_title_only"
+                possible.append(row_clean)
+
+    return {"confirmed": confirmed[:20], "possible": possible[:10]}
+
+
+async def find_applications_like(conn: aiosqlite.Connection, url: str | None = None,
+                                 title: str | None = None,
+                                 company: str | None = None) -> list[dict]:
+    """Backward-compatible wrapper returning confirmed matches (plus possible)."""
+    cat = await find_applications_categorized(conn, url=url, title=title, company=company)
+    return cat["confirmed"] + cat["possible"]
 
 
 def _url_norm(url: str | None) -> str | None:
-    if not url:
-        return None
-    u = re.sub(r"[?#].*$", "", url.strip().rstrip("/")).lower()
-    return u
+    from .dedup import _url_key
+
+    return _url_key(url)
 
 
 async def get_job(conn: aiosqlite.Connection, job_id: str) -> dict | None:
@@ -374,11 +555,29 @@ async def get_job(conn: aiosqlite.Connection, job_id: str) -> dict | None:
 
 
 async def job_sources(conn: aiosqlite.Connection, content_hash: str) -> list[dict]:
+    rows: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    try:
+        cur = await conn.execute(
+            "SELECT source, source_url, source_job_id, discovered_via, first_seen, last_seen "
+            "FROM job_source_urls WHERE content_hash=?",
+            (content_hash,),
+        )
+        for r in await cur.fetchall():
+            d = dict(r)
+            seen.add((d["source"], d.get("source_url") or ""))
+            rows.append(d)
+    except Exception:  # noqa: BLE001
+        pass
     cur = await conn.execute(
         "SELECT source, source_url, first_seen, last_seen FROM job_sources WHERE content_hash=?",
         (content_hash,),
     )
-    return [dict(r) for r in await cur.fetchall()]
+    for r in await cur.fetchall():
+        d = dict(r)
+        if (d["source"], d.get("source_url") or "") not in seen:
+            rows.append(d)
+    return rows
 
 
 async def sources_for_hashes(conn: aiosqlite.Connection,
@@ -419,7 +618,10 @@ async def create_application(conn: aiosqlite.Connection, job_id: str,
 async def update_application(conn: aiosqlite.Connection, app_id: str,
                               status: str | None = None, notes: str | None = None,
                               cover_letter: str | None = None,
-                              evidence: dict | None = None) -> dict | None:
+                              evidence: dict | None = None,
+                              cv_id: str | None = None,
+                              actual_cv_id: str | None = None,
+                              actual_cv_filename: str | None = None) -> dict | None:
     cur = await conn.execute("SELECT * FROM applications WHERE id=?", (app_id,))
     row = await cur.fetchone()
     if row is None:
@@ -434,6 +636,15 @@ async def update_application(conn: aiosqlite.Connection, app_id: str,
         if status == "submitted" and not d.get("submitted_at"):
             sets.append("submitted_at=?")
             vals.append(now_iso())
+    if cv_id is not None:
+        sets.append("cv_id=?")
+        vals.append(cv_id)
+    if actual_cv_id is not None:
+        sets.append("actual_cv_id=?")
+        vals.append(actual_cv_id)
+    if actual_cv_filename is not None:
+        sets.append("actual_cv_filename=?")
+        vals.append(actual_cv_filename)
     if notes is not None:
         sets.append("notes=?")
         vals.append(notes)
@@ -497,30 +708,40 @@ async def upsert_cv(conn: aiosqlite.Connection, rec: dict) -> str:
     await conn.execute(
         """INSERT INTO cvs (id, filename, path, sha256, size, mtime,
                             text_preview, full_text, tags, language,
-                            name_guess, indexed_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                            name_guess, indexed_at, doc_type, purpose, doc_type_manual)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(path) DO UPDATE SET
                filename=excluded.filename, sha256=excluded.sha256, size=excluded.size,
                mtime=excluded.mtime,
                text_preview=excluded.text_preview, full_text=excluded.full_text,
                tags=excluded.tags, language=excluded.language,
-               name_guess=excluded.name_guess, indexed_at=excluded.indexed_at""",
+               name_guess=excluded.name_guess, indexed_at=excluded.indexed_at,
+               doc_type=CASE WHEN cvs.doc_type_manual=1 AND excluded.doc_type_manual=0
+                             THEN cvs.doc_type ELSE excluded.doc_type END,
+               purpose=excluded.purpose,
+               doc_type_manual=CASE WHEN excluded.doc_type_manual=1 THEN 1 ELSE cvs.doc_type_manual END""",
         (cv_id, rec["filename"], rec["path"], rec.get("sha256"), rec.get("size"),
          rec.get("mtime"), rec.get("text_preview"), rec.get("full_text"),
-         rec.get("tags"), rec.get("language"), rec.get("name_guess"), now_iso()),
+         rec.get("tags"), rec.get("language"), rec.get("name_guess"), now_iso(),
+         rec.get("doc_type") or "cv", rec.get("purpose"), int(rec.get("doc_type_manual") or 0)),
     )
     return cv_id
 
 
-async def list_cvs(conn: aiosqlite.Connection) -> list[dict]:
-    cur = await conn.execute(
+async def list_cvs(conn: aiosqlite.Connection, include_non_cv: bool = True) -> list[dict]:
+    sql = (
         "SELECT id, filename, path, sha256, size, mtime, text_preview, tags, "
-        "language, name_guess, indexed_at FROM cvs ORDER BY filename"
+        "language, name_guess, indexed_at, COALESCE(doc_type, 'cv') AS doc_type, "
+        "purpose, COALESCE(doc_type_manual, 0) AS doc_type_manual FROM cvs"
     )
+    if not include_non_cv:
+        sql += " WHERE COALESCE(doc_type, 'cv') = 'cv'"
+    sql += " ORDER BY filename"
+    cur = await conn.execute(sql)
     rows = []
     for r in await cur.fetchall():
         d = dict(r)
-        d.pop("full_text", None)  # keep listings light
+        d.pop("full_text", None)
         rows.append(d)
     return rows
 
@@ -641,12 +862,18 @@ def brief_from_row(row: dict, rank: int, is_new: bool, sources: list[str]) -> di
             extra = json.loads(row["extra"])
         except (TypeError, ValueError):
             extra = {}
+    desc_text = (row.get("description") or "").strip()
+    if not desc_text:
+        desc_text = (extra.get("description") or "").strip()
     return {
         "job_id": row["id"], "rank": rank, "score": round(row.get("score", 0.0), 1),
-        "is_new": is_new, "title": row.get("title"), "company": row.get("company"),
+        "is_new": bool(row.get("sr_is_new")) if "sr_is_new" in row else bool(is_new),
+        "novelty": row.get("sr_novelty") or ("new" if is_new else "seen_before"),
+        "title": row.get("title"), "company": row.get("company"),
         "location_text": row.get("location_text"), "salary_raw": row.get("salary_raw"),
         "salary_annum": annualise(row.get("salary_min"), row.get("salary_period"))
         if row.get("salary_min") else None,
+        "salary_source": extra.get("salary_source") or ("employer" if row.get("salary_raw") else None),
         "work_from_home": row.get("work_from_home"), "posted_at": posted,
         "sources": sources, "url": row.get("apply_url") or row.get("url"),
         "apply_method": row.get("extra_apply_method"),
@@ -654,16 +881,21 @@ def brief_from_row(row: dict, rank: int, is_new: bool, sources: list[str]) -> di
         "application_status": row.get("app_status"),
         "application_date": row.get("app_date"),
         "work_mode": extra.get("work_mode"),
+        "office_days_per_week": extra.get("office_days_per_week"),
+        "expenses_paid": extra.get("expenses_paid"),
         "distance_miles": extra.get("distance_miles"),
+        "distance_type": extra.get("distance_type"),
         "location_status": extra.get("location_status"),
         "location_reason": extra.get("location_reason"),
         "posted_by": extra.get("posted_by"),
+        "posted_by_confidence": extra.get("posted_by_confidence"),
         "posted_by_reason": extra.get("posted_by_reason"),
         "training_offer": extra.get("training_offer", False) or False,
-        "requirements_status": extra.get("requirements_status"),
+        "requirements_status": extra.get("requirements_status") or "unknown",
         "requirements_unmet": extra.get("requirements_unmet"),
-        "description_excerpt": (extra.get("description") or "")[:200] or None
-        if extra.get("description") else None,
+        "vacancy_closed": extra.get("vacancy_closed"),
+        "closed_checked_at": extra.get("closed_checked_at"),
+        "description_excerpt": (re.sub(r"\s+", " ", desc_text)[:240] or None) if desc_text else None,
     }
 
 

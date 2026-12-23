@@ -1,16 +1,17 @@
 """MCP server wiring: search, CVs, applications and the embedded browser.
 
-Tool surface is deliberately COMPACT (24 tools, prefix-grouped) so mid-size
-agents can hold it in mind:
-
-  search     get_status, search_jobs, get_job, submit_job_observations
+Tool surface (31 tools, prefix-grouped, backward-compatible):
+  profile    manage_profiles
+  search     get_status, search_jobs, get_job, list_stored_jobs,
+             fetch_job_description, submit_job_observations, manage_blocklist
   cv         list_cvs, sync_cvs
   apply      start_application, record_application, list_applications,
-             check_applied, check_statement, record_sift_feedback
-  browser    browser_open, browser_snapshot, browser_form, browser_click,
-             browser_set, browser_type, browser_upload, browser_press,
-             browser_wait, browser_screenshot, browser_eval, browser_tabs,
-             browser_close
+             check_applied, check_statement, record_sift_feedback,
+             make_cover_letter
+  browser    browser_login, browser_open, browser_snapshot, browser_form,
+             browser_click, browser_set, browser_type, browser_upload,
+             browser_press, browser_wait, browser_screenshot, browser_eval,
+             browser_tabs, browser_close
 
 Stdio transport; logs go to stderr only (stdout carries the protocol).
 """
@@ -20,12 +21,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import sys
+import time
 from typing import Any, Literal
 
 from mcp.server import MCPServer
 
-from . import dedup
+from . import __version__, dedup
 from . import persistence as db
 from . import statement as statement_mod
 from . import tracker as tracker_mod
@@ -33,107 +36,40 @@ from .config import Settings, ensure_dirs, load_settings, set_active_profile
 from .domain import JobCard, SearchParams
 from .providers import BROWSER_ONLY_NOTES, run_search
 from .ranking import score_job
-from .textutils import job_hash
+from .textutils import now_iso
 
 INSTRUCTIONS = (
-    "Work Researcher MCP: UK job search + application engine (31 compact tools). "
-    "CANDIDATE SAFETY: call manage_profiles(action='list') or get_status at the "
-    "start of a task and verify active_profile before searching or applying. Use "
-    "manage_profiles(action='switch', profile='...') when the user selects another "
-    "candidate; profile accepts either the canonical id or full display name. "
-    "candidate. Profiles isolate CV folders, application history and browser "
-    "logins; never assume that a job or login from one profile exists in another. "
-    "ADAPTIVE SEARCH RESPONSES: on search_jobs and get_job pass context_window "
-    "equal to your model's advertised context size. Local Qwen 3.8 27B MUST pass "
-    "context_window=78000 (or response_profile='compact'); models around 100k-256k "
-    "use balanced; models with 300k+ or 1M context use wide. The server selects a "
-    "compact/balanced/wide page automatically, stores that policy with search_id, "
-    "and returns next_page arguments. If model context is unknown, omit it for the "
-    "safe balanced default. Do not launch more than 2 fresh searches in one tool "
-    "round or fetch every page without first ranking the current page. get_job is "
-    "compact by default; request full descriptions only for finalists. No search "
-    "data is discarded by response pagination. "
-    "USER WORKFLOW: (1) search_jobs(query or profile) — e.g. 'Data Analytics' or "
-    "'Field Geologist Engineer'; (2) present the ranked list to the user — every "
-    "row MUST include the posted_by column (agency vs direct employer) AND a "
-    "short description (2-3 sentences: what the job involves, key duties); if "
-    "the description field is null, call fetch_job_description for the top "
-    "picks BEFORE presenting; (3) the "
-    "user picks "
-    "vacancies; (4) start_application(job_id) per pick — it refuses double "
-    "applications (memory across sessions) and returns URL + method + CV + "
-    "applicant profile + site playbook; (5) ensure login with browser_login(url) "
-    "— 'Continue with Google' picking the pre-approved account from config "
-    "[auth] WITHOUT asking the user (2FA/captcha → stop and ask); (6) drive the "
-    "submission with browser_* tools; (7) record_application(status='submitted', "
-    "evidence={screenshot}). LOCATION INTELLIGENCE: results carry work_mode / "
-    "distance_miles / location_status (home comes from the active profile). Remote jobs "
-    "are searched UK-wide; on-site jobs outside max_commute_miles "
-    "are flagged mismatch — never submit those without explicit user approval. "
-    "LOCATION IS WORK-MODE-AWARE: on_site (daily office) must be within "
-    "daily_commute_miles (default 25); hybrid/field/unknown within "
-    "occasional_commute_miles (default 50); remote = any distance. By default "
-    "drop_mismatch=true removes on-site-mismatch jobs from the results "
-    "(location_skipped counts them) — pass drop_mismatch=false to see them. "
-    "BLOCKLIST: when the user says 'never apply to X' → manage_blocklist "
-    "action=add kind=company; blocked employers are hidden from results and "
-    "start_application refuses them. TRAINING-AD GUARD: paid course ads (where "
-    "the candidate pays: 'training course', Netcom-style providers, fee/loan "
-    "language, training company + trainee title + no salary) are EXCLUDED "
-    "automatically — training_offers_skipped counts them. When the user asks "
-    "for 'junior/trainee with training', show only real paid vacancies "
-    "(salary-present apprenticeships count); never propose paying for courses. "
-    "TOKEN DISCIPLINE: never re-run the same search_jobs query twice — the tool returns note_duplicate with the existing search_id; PAGE it via search_id+offset instead. Never query the SQLite DB via Bash — use list_stored_jobs (filter stored jobs by company/title/location/source). Batch fetch_job_description(job_ids=[...]) up to 10 at once instead of one-by-one calls. REQUIREMENTS CHECK: jobs with hard requirements the user does NOT meet "
-    "(from CVs) are flagged requirements_status=gap and dropped by default "
-    "(req_skipped counts them; drop_req_gap=false to see). Never propose a job "
-    "requiring e.g. AAT Level 2 if the user's CVs lack it — check "
-    "requirements_unmet before listing. "
-    "BROWSER SPEED PROTOCOL: browser_open "
-    "returns the first snapshot; every click/set/type/upload RETURNS a fresh "
-    "snapshot — never re-snapshot between steps; use the element numbers from "
-    "the last result. On application forms call browser_form once, then "
-    "browser_set by field number. browser_snapshot(filter_text='Apply') finds "
-    "buttons; text_chars=6000 reads descriptions. UPLOADS: browser_upload sets "
-    "files DIRECTLY on input[type=file] (hidden inputs included — Totaljobs "
-    "style) and falls back to the native chooser; cover letters: "
-    "make_cover_letter(text) → DOCX >8KB (board minimum) → browser_upload. "
-    "WIZARD PROTOCOL (Reed apply questions and any modal-based form): use browser_snapshot(modal_only=true) — it isolates the ACTIVE wizard (question text + numbered controls, hidden templates like 'Session expired' excluded) — then browser_set/browser_click by number. NEVER hand-roll modal-finding JS via browser_eval (slow, fragile, and hidden templates mislead it). NEVER close a wizard modal: its X loses ALL progress and it restarts from Q1. NEVER click unnamed/empty buttons. Required multi-selects without a visible none-option: SCROLL the list first ('prefer not to say' / 'none of these' usually sits below the fold). CRITICAL: NEVER use the separate playwright MCP (mcp__playwright__*) for job pages or applications — its browser has NO logins and is a DIFFERENT context; always use this server's browser_* tools exclusively. IMPORTANT: the application form lives in THIS server's browser — never "
-    "drive it with a separate Playwright/browser MCP (different context, not "
-    "logged in). Only "
-    "Indeed/LinkedIn/CV-Library/Glassdoor need the harness's own browser — feed "
-    "findings back via submit_job_observations. GOV.UK Work Hub "
-    "(jobs.service.gov.uk/jobs) is also browser-only: browser_open "
-    "→ fill keywords input (id=keywordsInput) → Search → run the "
-    "SCRAPE_LINKS_JS from providers/govuk_workhub.py via browser_eval → "
-    "submit_job_observations. Its REMOTE/ONSITE/HYBRID/FIELD_BASED filters "
-    "map directly to work_mode. Dedup merges the same vacancy "
-    "across boards — check sources[] and already_applied before applying. "
-    "STATEMENT-ASSESSED APPLICATIONS (Civil Service Jobs / DWP and any advert "
-    "graded on written statements — detected automatically; start_application "
-    "then returns assessment_protocol + statement_plan): the score IS the "
-    "writing, so the protocol is mandatory. (1) Open the advert and read "
-    "'Selection process details' IN FULL before writing anything — it names "
-    "which statement the initial sift uses (DWP sifts the technical statement "
-    "first) and the pass mark; never write from a search snippet. (2) Copy the "
-    "essential criteria VERBATIM from the advert. (3) Fill the personal "
-    "statement to >=90% of the form's word limit, one block per criterion, "
-    "each with WHAT/HOW/OUTCOME in numbers. (4) Write the technical statement "
-    "as quantified STARs covering design/build/test/document/integrate/operate, "
-    "using an example DIFFERENT from the personal statement (the two are "
-    "scored separately). (5) HUMANISE: every text we submit (personal "
-    "statement, technical statement, employment history, cover letter, "
-    "free-text answers) must read as human-written — plain phrasing, varied "
-    "sentence length, concrete detail, no stock AI filler. (6) Gate every "
-    "text with check_statement(kind, word_limit, "
-    "criteria, other_text=<sibling>) and fix every block and warning — never "
-    "submit on verdict != 'pass'. (7) record_sift_feedback "
-    "when the panel's scores arrive. The 2026-08-30 DWP Data Engineer Level I "
-    "rejection (technical 4/7 = exactly the bar, personal statement 3/7 = below "
-    "it, 441 of 750 words used) is the failure these rules prevent."
+    "Work Researcher MCP v0.3.0: UK job search & application engine (31 tools). "
+    "CORE WORKFLOW: "
+    "(1) Call get_status (verify active_profile & source_plan) and read the matching CV "
+    "via list_cvs() + list_cvs(cv_id=..., include_text=true). "
+    "(2) Apply the user's current task constraints FIRST over config defaults. "
+    "(3) Run BOTH built-in search (search_jobs) AND a separate browser pass across "
+    "applicable browser sources (Indeed, Totaljobs if blocked, GOV.UK Work Hub "
+    "jobs.service.gov.uk/jobs, CV-Library, Glassdoor, LinkedIn/employer sites as allowed). "
+    "Pass search_id to attach multiple queries & submit_job_observations into ONE run. "
+    "(4) Save ALL browser findings via submit_job_observations BEFORE writing the final report. "
+    "(5) Verify finalists via fetch_job_description in small batches (2-3 IDs per call): "
+    "employer vs agency, open status, essential requirements, work mode, office days, and commute. "
+    "Never treat unknown facts or cookie stubs as 'match' or 'remote'. "
+    "(6) Report in Russian with 4 clear sections: "
+    "'Подходят сейчас', 'Перспективны, но нужны уточнения', "
+    "'Значимые исключения / уже отправленные заявки', and a source coverage table. "
+    "(7) Never query SQLite via shell/Bash — use list_stored_jobs and get_job. "
+    "(8) Search-only requests end WITHOUT applying. Submitting an application requires "
+    "explicit user selection and confirmation, pre-submit check of employer/title/req ID/"
+    "attached CV filename, and confirmation screenshot before record_application(status='submitted'). "
+    "BROWSER & CONTEXT: pass context_window (e.g. 1000000 for DeepSeek V4.1 Flash) on "
+    "search_jobs/get_job. Never use the separate playwright MCP for job pages — use only "
+    "this server's browser_* tools (persistent logins). Every mutating browser_* call returns "
+    "a fresh snapshot; avoid redundant snapshots. Use browser_snapshot(modal_only=true) for "
+    "wizards. When invoking deferred tools, pass `input` as a JSON object (never a JSON string). "
+    "STATEMENT-ASSESSED (Civil Service / DWP): open the advert and read 'Selection process "
+    "details' in full before drafting; gate every text with check_statement; record sift "
+    "scores with record_sift_feedback."
 )
 
 logger = logging.getLogger("work_researcher")
-
 
 ResponseProfile = Literal["auto", "compact", "balanced", "wide"]
 
@@ -143,19 +79,62 @@ _SEARCH_RESPONSE_PROFILES = {
     "wide": {"default_limit": 30, "max_limit": 50},
 }
 
+_EXTRACT_JD_JS = r"""
+() => {
+  const noise = 'nav, header, footer, aside, script, style, noscript, iframe, '
+              + '[role="banner"], [role="navigation"], [role="contentinfo"], '
+              + '[class*="cookie" i], [id*="cookie" i], [class*="consent" i], '
+              + '[class*="similar-job" i], [class*="recommended" i], [class*="related-job" i]';
+  const selectors = [
+    '[data-qa="job-description"]',
+    '[data-testid="job-description"]',
+    '[data-at="job-ad-content"]',
+    '#jobDescriptionText',
+    '.job-description',
+    '[class*="jobDescription" i]',
+    '[class*="job-description" i]',
+    '[itemprop="description"]',
+    'main article',
+    'article',
+    'main',
+  ];
+  const pickText = (root) => {
+    const clone = root.cloneNode(true);
+    clone.querySelectorAll(noise).forEach(el => el.remove());
+    return (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
+  };
+  let best = '';
+  let bestSel = 'body';
+  for (const sel of selectors) {
+    const el = document.querySelector(sel);
+    if (!el) continue;
+    const t = pickText(el);
+    if (t.length >= 200 && t.length > best.length) {
+      best = t;
+      bestSel = sel;
+      if (t.length >= 600 && sel !== 'main' && sel !== 'article') break;
+    }
+  }
+  if (!best) {
+    best = pickText(document.body);
+  }
+  return {
+    title: document.title || '',
+    url: location.href,
+    selector: bestSel,
+    text: best.slice(0, 10000),
+    full_len: best.length,
+    body_text_sample: ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 2000),
+  };
+}
+"""
+
 
 def _resolve_response_policy(
     response_profile: ResponseProfile = "auto",
     context_window: int | None = None,
     limit: int | None = None,
 ) -> dict[str, Any]:
-    """Resolve a bounded response page without pretending MCP knows the LLM.
-
-    MCP tool calls do not include the caller model or its context window.  The
-    caller can supply either value explicitly; otherwise balanced is the least
-    surprising cross-model default.  An explicit limit with no other signal is
-    treated as intentional and is used to infer the closest capacity profile.
-    """
     if context_window is not None and context_window < 1:
         raise ValueError("context_window must be a positive token count")
     if limit is not None and limit < 1:
@@ -198,6 +177,25 @@ def _resolve_response_policy(
     }
 
 
+def _cache_signature(params: SearchParams, profile_id: str | None, cv_fp: str) -> dict[str, Any]:
+    return {
+        "profile_id": profile_id or "",
+        "query": params.query.strip().lower(),
+        "alt_queries": sorted(q.strip().lower() for q in params.alt_queries),
+        "location": (params.location or "").strip().lower(),
+        "radius_miles": int(params.radius_miles),
+        "max_days_old": int(params.max_days_old),
+        "work_from_home": params.work_from_home,
+        "min_salary": params.min_salary,
+        "sources": sorted(s.lower() for s in params.sources) if params.sources else None,
+        "location_policy": (params.location_policy or "auto").lower(),
+        "exclude_training": bool(params.exclude_training),
+        "drop_mismatch": bool(params.drop_mismatch),
+        "drop_req_gap": bool(params.drop_req_gap),
+        "cv_fingerprint": cv_fp,
+    }
+
+
 def configure_logging(settings: Settings) -> None:
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
@@ -213,7 +211,7 @@ def create_server(settings: Settings | None = None) -> tuple[MCPServer, Settings
     settings = settings or load_settings()
     ensure_dirs(settings)
     configure_logging(settings)
-    mcp = MCPServer("work-researcher", instructions=INSTRUCTIONS, version="0.1.0")
+    mcp = MCPServer("work-researcher", instructions=INSTRUCTIONS, version=__version__)
     _register_tools(mcp, settings)
     return mcp, settings
 
@@ -221,9 +219,349 @@ def create_server(settings: Settings | None = None) -> tuple[MCPServer, Settings
 def _register_tools(mcp: MCPServer, settings: Settings) -> None:
     from .browser import close_profile_session, get_session
     from .cvmanager import index_cvs as _index_cvs
+    from .cvmanager import pick_cvs_for_query as _pick_cvs
     from .cvmanager import recommend_cv as _recommend_cv
 
     profile_lock = asyncio.Lock()
+
+    async def _cv_fingerprint(conn) -> str:
+        cur = await conn.execute(
+            "SELECT COUNT(*) AS cnt, MAX(indexed_at) AS latest FROM cvs WHERE COALESCE(doc_type,'cv')='cv'"
+        )
+        r = await cur.fetchone()
+        return f"{r['cnt']}:{r['latest'] or ''}"
+
+    async def _evaluate_and_store_cards(
+        conn,
+        cards: list[JobCard],
+        *,
+        params: SearchParams,
+        search_id: str | None = None,
+        source_reports: list[dict[str, Any]] | None = None,
+        observation_mode: bool = False,
+        cv_id: str | None = None,
+        response_policy: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Unified evaluation + storage pipeline for API, HTML, and browser cards."""
+        from . import geo as geo_mod
+        from . import requirements as req_mod
+        from . import seller as seller_mod
+        from . import training as training_mod
+
+        pool = await db_load_pool(conn)
+        decisions, res_map, merged = dedup.resolution_map_detailed(cards, pool)
+
+        home = await geo_mod.home_geo(settings, conn)
+        home_settings = dict(
+            home_lat=home and home["lat"],
+            home_lon=home and home["lon"],
+            home_location=settings.applicant.get("home_location", "home"),
+            max_commute_miles=int(settings.applicant.get("max_commute_miles", 40)),
+            daily_commute_miles=int(settings.daily_commute_miles),
+            occasional_commute_miles=int(settings.occasional_commute_miles),
+            willing_to_relocate=bool(settings.applicant.get("willing_to_relocate")),
+            relocate_areas=list(settings.applicant.get("relocate_areas") or []),
+            location_policy=params.location_policy,
+            field_min_salary=settings.applicant.get("field_min_salary"),
+            field_requires_expenses=bool(settings.applicant.get("field_requires_expenses", False)),
+        )
+
+        # Pick representative card per canonical hash (longest non-stub description)
+        rep_cards: dict[str, JobCard] = {}
+        for card, dec in zip(cards, decisions, strict=True):
+            canon = dec["canonical_hash"]
+            cur = rep_cards.get(canon)
+            if cur is None or len(card.description or "") > len(cur.description or ""):
+                rep_cards[canon] = card
+
+        # Pick role-relevant CV(s) — NEVER the 3 longest docs blindly!
+        selected_cvs, cv_pick_reason = await _pick_cvs(conn, params.query, cv_id=cv_id)
+        cv_text = "\n".join((c.get("full_text") or "") for c in selected_cvs)
+
+        # Pre-check which canonical hashes already existed & whether description changed
+        canon_list = list(rep_cards.keys())
+        existing_by_hash: dict[str, dict[str, Any]] = {}
+        if canon_list:
+            marks = ",".join("?" * len(canon_list))
+            cur = await conn.execute(
+                f"""SELECT j.id, j.content_hash, length(COALESCE(j.description,'')) AS dlen,
+                           (SELECT COUNT(*) FROM applications a WHERE a.job_id=j.id) AS app_count
+                    FROM jobs j WHERE j.content_hash IN ({marks})""",  # noqa: S608
+                canon_list,
+            )
+            for r in await cur.fetchall():
+                existing_by_hash[r["content_hash"]] = dict(r)
+
+        await db.ensure_seed_blocklist(conn, settings)
+        blocked_companies, blocked_keywords = await db.load_blocked_norms(conn)
+
+        sem = asyncio.Semaphore(5)
+
+        async def _eval_geo(card: JobCard) -> dict:
+            async with sem:
+                try:
+                    wm = geo_mod.classify_work_mode(card.title, card.description)
+                    lat, lon = card.extra.get("latitude"), card.extra.get("longitude")
+                    if lat is None:
+                        g = await geo_mod.geocode(settings, card.location_text, conn)
+                        if g:
+                            lat, lon = g["lat"], g["lon"]
+                    office_days = geo_mod.extract_office_days(card.description)
+                    expenses = geo_mod.has_paid_expenses(card.description)
+                    return geo_mod.evaluate_location(
+                        work_mode=wm,
+                        job_lat=lat,
+                        job_lon=lon,
+                        job_location=card.location_text,
+                        salary_min=card.salary_min,
+                        salary_max=card.salary_max,
+                        salary_source=card.extra.get("salary_source"),
+                        office_days_per_week=office_days,
+                        expenses_paid=expenses,
+                        **home_settings,
+                    )
+                except Exception:  # noqa: BLE001
+                    return {
+                        "work_mode": None,
+                        "distance_miles": None,
+                        "distance_type": None,
+                        "office_days_per_week": None,
+                        "expenses_paid": None,
+                        "location_status": "unknown",
+                        "reason": "geo error",
+                    }
+
+        ev_list = await asyncio.gather(*[_eval_geo(c) for c in rep_cards.values()])
+        ev_by_canon = dict(zip(rep_cards.keys(), ev_list, strict=True))
+
+        # Populate seller, geo, training, and requirements BEFORE upsert so every
+        # row written to SQLite has complete derived attributes.
+        for canon, card in rep_cards.items():
+            ev = ev_by_canon[canon]
+            card.extra.update({
+                "work_mode": ev.get("work_mode"),
+                "distance_miles": ev.get("distance_miles"),
+                "distance_type": ev.get("distance_type"),
+                "office_days_per_week": ev.get("office_days_per_week"),
+                "expenses_paid": ev.get("expenses_paid"),
+                "location_status": ev.get("location_status"),
+                "location_reason": ev.get("reason"),
+            })
+            pb, pb_reason, pb_conf = seller_mod.classify_detailed(
+                card.company, card.description, card.extra.get("recruiter"), card.url
+            )
+            card.extra["posted_by"] = pb
+            card.extra["posted_by_reason"] = pb_reason
+            card.extra["posted_by_confidence"] = pb_conf
+
+            is_training, t_reason = training_mod.classify(card)
+            if is_training:
+                card.extra["training_offer"] = True
+                card.extra["training_reason"] = t_reason
+
+            # Requirements check: always set status ('unknown' if stub/missing/no reqs)
+            reqs = req_mod.extract_requirements(card.description)
+            match = req_mod.match_requirements(reqs, cv_text)
+            card.extra["requirements_status"] = match["status"]
+            card.extra["requirements_unmet"] = [r["value"] for r in match["unmet"]]
+
+        # Mirror computed extra back onto every card sharing a canonical hash
+        for card, dec in zip(cards, decisions, strict=True):
+            canon = dec["canonical_hash"]
+            rep = rep_cards.get(canon)
+            if rep is not None and rep is not card:
+                for k in (
+                    "work_mode", "distance_miles", "distance_type",
+                    "office_days_per_week", "expenses_paid",
+                    "location_status", "location_reason",
+                    "posted_by", "posted_by_reason", "posted_by_confidence",
+                    "training_offer", "training_reason",
+                    "requirements_status", "requirements_unmet",
+                ):
+                    if k in rep.extra:
+                        card.extra[k] = rep.extra[k]
+
+        hashmap = await db.upsert_jobs(conn, cards, res_map, decisions=decisions)
+
+        best: dict[str, tuple[str, float, bool, str]] = {}
+        blocked_skipped = 0
+        training_skipped = 0
+        location_skipped = 0
+        req_skipped = 0
+        per_item: list[dict[str, Any]] = []
+        new_by_provider: dict[str, int] = {}
+
+        for idx, (card, dec) in enumerate(zip(cards, decisions, strict=True)):
+            canon = dec["canonical_hash"]
+            ch = dec["card_hash"]
+            job_id, is_new = hashmap[ch]
+            ex = existing_by_hash.get(canon)
+            if ex is None:
+                novelty = "new"
+                new_by_provider[card.source] = new_by_provider.get(card.source, 0) + 1
+            elif ex.get("app_count"):
+                novelty = "already_applied"
+            elif len(card.description or "") > (ex.get("dlen") or 0) + 80:
+                novelty = "updated"
+            else:
+                novelty = "seen_before"
+
+            hit = db.is_blocked(
+                card.company, f"{card.title} {card.description or ''}",
+                blocked_companies, blocked_keywords,
+            )
+            skip_reason = None
+            if hit:
+                blocked_skipped += 1
+                skip_reason = f"blocked:{hit}"
+            elif card.extra.get("training_offer") and params.exclude_training:
+                training_skipped += 1
+                skip_reason = "training_offer"
+            else:
+                ev = ev_by_canon.get(canon, {})
+                wm = ev.get("work_mode") or card.extra.get("work_mode")
+                ls = ev.get("location_status")
+                if params.drop_mismatch and ls == "mismatch" and wm != "remote":
+                    location_skipped += 1
+                    skip_reason = "location_mismatch"
+                elif card.extra.get("requirements_status") == "gap" and params.drop_req_gap:
+                    req_skipped += 1
+                    skip_reason = "requirements_gap"
+
+            if skip_reason and not observation_mode:
+                best.pop(canon, None)
+            else:
+                ev = ev_by_canon.get(canon, {})
+                sc, _reasons = score_job(
+                    card, params.query, params.min_salary,
+                    params.work_from_home, ev.get("location_status"),
+                    card.extra.get("requirements_status"),
+                    card.extra.get("posted_by"),
+                )
+                prev = best.get(canon)
+                if prev is None or sc > prev[1]:
+                    best[canon] = (job_id, sc, novelty == "new", novelty)
+
+            per_item.append({
+                "index": idx,
+                "source": card.source,
+                "job_id": job_id,
+                "status": "new" if novelty == "new" else ("merged" if dec["match_type"] != "new" else novelty),
+                "match_type": dec["match_type"],
+                "merge_reason": dec["match_type"] if dec["match_type"] != "new" else None,
+                "conflict_reason": dec["conflict_reason"],
+                "similar_candidates": dec["similar_candidates"],
+                "already_applied": bool(ex and ex.get("app_count")),
+                "posted_by": card.extra.get("posted_by"),
+                "posted_by_confidence": card.extra.get("posted_by_confidence"),
+                "work_mode": card.extra.get("work_mode"),
+                "location_status": card.extra.get("location_status"),
+                "requirements_status": card.extra.get("requirements_status"),
+                "skipped_reason": skip_reason,
+                "error": None,
+            })
+
+        # Update provider report new_jobs counts
+        if source_reports:
+            for r in source_reports:
+                r["new_jobs"] = new_by_provider.get(r["provider"], 0)
+
+        # Create or merge into existing search_id run
+        cv_fp = await _cv_fingerprint(conn)
+        cache_sig = _cache_signature(params, settings.profile_id, cv_fp)
+        run_id = search_id
+        if run_id:
+            cur = await conn.execute("SELECT id, stats FROM searches WHERE id=?", (run_id,))
+            srow = await cur.fetchone()
+            if srow is None:
+                run_id = None
+        if run_id is None:
+            run_id = db.new_id("sch")
+            stats = {
+                "providers": {r["provider"]: r for r in (source_reports or [])},
+                "coverage": [{
+                    "query": params.query,
+                    "source_type": "observation" if observation_mode else "http",
+                    "at": now_iso(),
+                    "cards": len(cards),
+                    "new_jobs": sum(new_by_provider.values()),
+                    "reports": source_reports or [],
+                }],
+                "duplicates_merged": merged,
+                "blocked_skipped": blocked_skipped,
+                "training_skipped": training_skipped,
+                "location_skipped": location_skipped,
+                "req_skipped": req_skipped,
+                "home": home,
+                "cv_used": cv_pick_reason,
+                "cache_signature": cache_sig,
+                "response_policy": response_policy,
+            }
+            await db.create_search(conn, run_id, params, stats)
+            ranked = sorted(best.values(), key=lambda x: -x[1])
+            await db.add_search_results(conn, run_id, [
+                (jid, sc, rank, is_n, nov)
+                for rank, (jid, sc, is_n, nov) in enumerate(ranked, 1)
+            ])
+        else:
+            # Merge new results & coverage into the existing run without wiping prior rows
+            cur = await conn.execute("SELECT stats FROM searches WHERE id=?", (run_id,))
+            old_stats = json.loads((await cur.fetchone())["stats"] or "{}")
+            cov = list(old_stats.get("coverage") or [])
+            cov.append({
+                "query": params.query,
+                "source_type": "observation" if observation_mode else "http",
+                "at": now_iso(),
+                "cards": len(cards),
+                "new_jobs": sum(new_by_provider.values()),
+                "reports": source_reports or [],
+            })
+            old_stats["coverage"] = cov
+            old_stats["duplicates_merged"] = int(old_stats.get("duplicates_merged") or 0) + merged
+            old_stats["blocked_skipped"] = int(old_stats.get("blocked_skipped") or 0) + blocked_skipped
+            old_stats["training_skipped"] = int(old_stats.get("training_skipped") or 0) + training_skipped
+            old_stats["location_skipped"] = int(old_stats.get("location_skipped") or 0) + location_skipped
+            old_stats["req_skipped"] = int(old_stats.get("req_skipped") or 0) + req_skipped
+            provs = dict(old_stats.get("providers") or {})
+            for r in source_reports or []:
+                provs[r["provider"]] = r
+            old_stats["providers"] = provs
+            await conn.execute(
+                "UPDATE searches SET stats=? WHERE id=?",
+                (json.dumps(old_stats, ensure_ascii=False), run_id),
+            )
+            # Re-rank merged results (keep best score per job_id)
+            cur = await conn.execute(
+                "SELECT job_id, score, is_new, novelty FROM search_results WHERE search_id=?",
+                (run_id,),
+            )
+            combined: dict[str, tuple[str, float, bool, str]] = {}
+            for r in await cur.fetchall():
+                combined[r["job_id"]] = (r["job_id"], float(r["score"]), bool(r["is_new"]), r["novelty"] or "seen_before")
+            for jid, sc, is_n, nov in best.values():
+                prev = combined.get(jid)
+                if prev is None or sc > prev[1]:
+                    combined[jid] = (jid, sc, is_n or (prev[2] if prev else False), nov if prev is None else prev[3])
+            ranked = sorted(combined.values(), key=lambda x: -x[1])
+            await db.add_search_results(conn, run_id, [
+                (jid, sc, rank, is_n, nov)
+                for rank, (jid, sc, is_n, nov) in enumerate(ranked, 1)
+            ])
+
+        return {
+            "search_id": run_id,
+            "duplicates_merged": merged,
+            "blocked_skipped": blocked_skipped,
+            "training_skipped": training_skipped,
+            "location_skipped": location_skipped,
+            "req_skipped": req_skipped,
+            "cv_used": cv_pick_reason,
+            "new_jobs": sum(new_by_provider.values()),
+            "per_item": per_item,
+        }
+
+    async def db_load_pool(conn):
+        return await dedup.load_pool(conn)
 
     # ----------------------------------------------------------- profile ----
     @mcp.tool()
@@ -233,12 +571,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
     ) -> dict:
         """List candidate profiles or switch the active candidate.
 
-        ``switch`` persists [general].active_profile in config.toml and takes
-        effect immediately. It closes the old candidate's browser first, then
-        changes the isolated CV folder, database/application history and
-        browser-login folder. Always list/verify profiles before a
-        search or application task for a named person.
-        """
+        ``switch`` persists [general].active_profile in config.toml, closes
+        the previous candidate's browser, and isolates CV folder, DB, and
+        browser logins."""
         if action == "list":
             try:
                 fresh = load_settings(settings.config_path, profile=settings.profile_id)
@@ -277,10 +612,6 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "instructions": settings.profile_instructions or None,
                     "note": "profile was already active",
                 }
-
-            # A live page may be authenticated as the previous candidate. Close
-            # it before changing any path or identity, even if persistence later
-            # fails, so accounts can never share one application session.
             await close_profile_session(settings)
             ensure_dirs(replacement)
             await db.init_db(replacement.db_path)
@@ -305,36 +636,69 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "cv_dir": str(settings.cv_dir),
                 "database": str(settings.db_path),
                 "browser_profile": str(settings.browser_profile_dir),
-                "note": (
-                    "old browser closed; new profile is active now and persisted in config.toml; "
-                    "WORK_RESEARCHER_PROFILE, if set, still overrides startup selection"
-                ),
+                "note": "old browser closed; new profile active and persisted in config.toml",
             }
 
     # ------------------------------------------------------------ search ----
     @mcp.tool()
     async def get_status() -> dict:
-        """Health/config snapshot: active candidate, local CV directory, DB
-        stats, providers, API keys and saved searches. Call first in a session."""
+        """Health/config snapshot + concise source_plan (built-in vs browser
+        sources, readiness, fallback paths). Call first in a session."""
         async with db.connect(settings.db_path) as conn:
             jobs = await db.count_rows(conn, "jobs")
             apps = await db.count_rows(conn, "applications")
             cvs = await db.count_rows(conn, "cvs")
             searches = await db.count_rows(conn, "searches")
+            cur = await conn.execute(
+                "SELECT COALESCE(doc_type,'cv') AS dt, COUNT(*) AS cnt FROM cvs GROUP BY dt"
+            )
+            doc_counts = {r["dt"]: r["cnt"] for r in await cur.fetchall()}
+
         providers = {}
-        for name in ("totaljobs", "reed", "adzuna", "jooble", "earthworks", "findajob"):
+        source_plan = []
+        for name in ("reed", "adzuna", "totaljobs", "earthworks", "jooble", "findajob"):
+            enabled = settings.provider_enabled(name)
             key_ok = True
             if name == "adzuna":
-                key_ok = bool(settings.secret("adzuna", "app_id")
-                              and settings.secret("adzuna", "app_key"))
+                key_ok = bool(settings.secret("adzuna", "app_id") and settings.secret("adzuna", "app_key"))
             elif name in ("reed", "jooble"):
                 key_ok = bool(settings.secret(name, "api_key"))
+
+            if name == "findajob":
+                s_type, ready, fallback = "browser", True, "browser_open www.jobs.service.gov.uk/jobs → submit_job_observations"
+            elif name == "reed":
+                s_type, ready, fallback = ("api" if key_ok else "html"), enabled, "HTML local search with pagination (no key needed)"
+            elif name == "totaljobs":
+                s_type, ready, fallback = "html_or_browser", enabled, "if blocked/challenge page, search via browser_* tools"
+            elif name == "earthworks":
+                s_type, ready, fallback = "html_niche", enabled, "geoscience queries only; on reset check earthworks-jobs.com in browser"
+            elif name == "jooble":
+                s_type, ready, fallback = "api", (enabled and key_ok), "optional API key (status='not_configured' if unset)"
+            else:  # adzuna
+                s_type, ready, fallback = "api", (enabled and key_ok), "API key required"
+
             providers[name] = {
-                "enabled": settings.provider_enabled(name),
+                "enabled": enabled,
                 "credentials": key_ok,
-                "note": "" if key_ok or name in ("totaljobs", "earthworks", "findajob")
-                else "add key in config.toml (SETUP.md); Reed falls back to HTML",
+                "type": s_type,
+                "ready": ready,
+                "fallback": fallback,
             }
+            source_plan.append({
+                "source": name, "type": s_type, "enabled": enabled,
+                "ready": ready, "fallback": fallback,
+            })
+        for bname, note in (
+            ("indeed", "browser_open uk.indeed.com → submit_job_observations"),
+            ("cv-library", "browser_open www.cv-library.co.uk → submit_job_observations"),
+            ("glassdoor", "browser_open www.glassdoor.co.uk → submit_job_observations"),
+            ("linkedin", "careful/manual only (ToS); save links via submit_job_observations"),
+        ):
+            source_plan.append({
+                "source": bname, "type": "browser", "enabled": True,
+                "ready": True, "fallback": note,
+            })
+
         try:
             import playwright  # noqa: F401
 
@@ -342,6 +706,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         except ImportError:
             pw = "MISSING"
         return {
+            "version": __version__,
             "active_profile": {
                 "id": settings.profile_id,
                 "display_name": settings.profile_name,
@@ -350,229 +715,113 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "cv_dir": str(settings.cv_dir),
                 "data_dir": str(settings.data_dir),
             },
-            "database": {"jobs": jobs, "applications": apps, "cvs": cvs,
-                         "searches": searches, "path": str(settings.db_path)},
+            "database": {
+                "jobs": jobs, "applications": apps, "cvs": cvs,
+                "doc_types": doc_counts, "searches": searches,
+                "path": str(settings.db_path),
+            },
             "providers": providers,
+            "source_plan": source_plan,
             "browser_only_sources": BROWSER_ONLY_NOTES,
             "cv_storage": {
                 "mode": "local_manual",
                 "directory": str(settings.cv_dir),
-                "instruction": "Copy CV files here, then call sync_cvs to index them",
                 "extensions": [".docx", ".pdf", ".doc"],
             },
             "playwright": pw,
             "browser_profile": str(settings.browser_profile_dir),
-            "search_profiles": {k: v.get("query")
-                                for k, v in settings.search_profiles.items()},
-            "response_sizing": {
-                "model_context_not_visible_to_mcp": True,
-                "pass_to_search_jobs_and_get_job": "context_window",
-                "local_qwen_3_8_27b": 78000,
-                "profiles": _SEARCH_RESPONSE_PROFILES,
-                "unknown_context_default": "balanced",
-            },
+            "browser_channel": settings.browser.get("channel"),
+            "search_profiles": {k: v.get("query") for k, v in settings.search_profiles.items()},
             "home": {
                 "location": settings.applicant.get("home_location"),
-                "max_commute_miles": settings.applicant.get("max_commute_miles"),
+                "daily_commute_miles": settings.daily_commute_miles,
+                "occasional_commute_miles": settings.occasional_commute_miles,
+                "field_min_salary": settings.applicant.get("field_min_salary"),
+                "field_requires_expenses": settings.applicant.get("field_requires_expenses"),
                 "willing_to_relocate": settings.applicant.get("willing_to_relocate"),
             },
             "applicant_configured": bool(settings.applicant.get("full_name")),
+            "workflow_next_step": (
+                "1) list_cvs() & read matching CV via list_cvs(cv_id=..., include_text=true); "
+                "2) run search_jobs(context_window=...) for built-in sources; "
+                "3) run browser pass on applicable browser sources & save via submit_job_observations(search_id=...); "
+                "4) verify finalists with fetch_job_description (batches of 2-3)."
+            ),
         }
 
-    async def _run_search(params: SearchParams, response_policy: dict[str, Any]) -> dict:
-        # duplicate-search guard: the same query re-run within 10 minutes
-        # returns the EXISTING search_id instead of hitting the boards again
-        # (weak models repeat identical searches; this saves tokens and time)
-        async def _recent_duplicate() -> str | None:
+    async def _run_search(
+        params: SearchParams,
+        response_policy: dict[str, Any],
+        attach_search_id: str | None = None,
+    ) -> dict:
+        # Full-signature cache guard (only when NOT explicitly attaching to an existing search_id)
+        async def _recent_duplicate(cv_fp: str) -> str | None:
+            if attach_search_id:
+                return None
             from datetime import UTC, datetime, timedelta
 
+            want = _cache_signature(params, settings.profile_id, cv_fp)
             try:
                 async with db.connect(settings.db_path) as aconn:
-                    cutoff = (datetime.now(tz=UTC) - timedelta(minutes=10)) \
-                        .isoformat(timespec="seconds")
+                    cutoff = (datetime.now(tz=UTC) - timedelta(minutes=10)).isoformat(timespec="seconds")
                     cur = await aconn.execute(
-                        "SELECT id, params FROM searches "
-                        "WHERE created_at >= ? ORDER BY created_at DESC LIMIT 8",
-                        (cutoff,))
+                        "SELECT id, stats FROM searches WHERE created_at >= ? ORDER BY created_at DESC LIMIT 20",
+                        (cutoff,),
+                    )
                     for row in await cur.fetchall():
                         try:
-                            p = json.loads(row["params"])
+                            st = json.loads(row["stats"] or "{}")
                         except (TypeError, ValueError):
                             continue
-                        if (p.get("query", "").lower() == params.query.lower()
-                                and (p.get("location") or "")
-                                == (params.location or "")):
+                        if st.get("cache_signature") == want:
                             return row["id"]
-            except Exception:  # noqa: BLE001 - the guard must never break search
+            except Exception:  # noqa: BLE001
                 return None
             return None
 
-        _dup_id = await _recent_duplicate()
-        if _dup_id:
-            out = await _page_results(_dup_id, response_policy, offset=0)
+        async with db.connect(settings.db_path) as conn:
+            cv_fp = await _cv_fingerprint(conn)
+        dup_id = await _recent_duplicate(cv_fp)
+        if dup_id:
+            out = await _page_results(dup_id, response_policy, offset=0)
             out["note_duplicate"] = (
-                "identical query ran in the last 10 minutes — returning the "
-                "existing search; PAGE it with search_id + offset instead of "
-                "re-searching")
+                "identical search (same params, profile, location_policy, CV fingerprint) "
+                "ran in the last 10 minutes — returning cached search; page with search_id+offset"
+            )
+            out["cache_hit"] = True
             return out
-        from . import geo as geo_mod
+
+        cards_by_provider, reports = await run_search(settings, params.model_dump())
+        all_cards = [c for cards in cards_by_provider.values() for c in cards]
+        report_dicts = [r.model_dump() for r in reports]
 
         async with db.connect(settings.db_path) as conn:
-            cards_by_provider, reports = await run_search(settings, params.model_dump())
-            all_cards = [c for cards in cards_by_provider.values() for c in cards]
-            pool = await dedup.load_pool(conn)
-            resolution, merged = dedup.resolution_map(all_cards, pool)
-
-            home = await geo_mod.home_geo(settings, conn)
-            home_settings = dict(
-                home_lat=home and home["lat"], home_lon=home and home["lon"],
-                home_location=settings.applicant.get("home_location", "home"),
-                max_commute_miles=int(settings.applicant.get("max_commute_miles", 40)),
-                daily_commute_miles=int(settings.applicant.get(
-                    "daily_commute_miles", 25)),
-                occasional_commute_miles=int(settings.applicant.get(
-                    "occasional_commute_miles", 50)),
-                willing_to_relocate=bool(settings.applicant.get("willing_to_relocate")),
-                relocate_areas=list(settings.applicant.get("relocate_areas") or []),
-                location_policy=params.location_policy,
+            ev_summary = await _evaluate_and_store_cards(
+                conn,
+                all_cards,
+                params=params,
+                search_id=attach_search_id,
+                source_reports=report_dicts,
+                observation_mode=False,
+                response_policy=response_policy,
             )
-            rep_cards: dict[str, JobCard] = {}
-            for card in all_cards:
-                ch = job_hash(card.title, card.company, card.location_text, card.salary_min)
-                canonical = resolution.get(ch, ch)
-                cur = rep_cards.get(canonical)
-                if cur is None or len(card.description or "") > len(cur.description or ""):
-                    rep_cards[canonical] = card
-
-            async def _eval(card: JobCard) -> dict:
-                work_mode = geo_mod.classify_work_mode(card.title, card.description)
-                lat, lon = card.extra.get("latitude"), card.extra.get("longitude")
-                if lat is None:
-                    g = await geo_mod.geocode(settings, card.location_text, conn)
-                    if g:
-                        lat, lon = g["lat"], g["lon"]
-                return geo_mod.evaluate_location(
-                    work_mode=work_mode, job_lat=lat, job_lon=lon,
-                    job_location=card.location_text, **home_settings)
-
-            sem = asyncio.Semaphore(5)
-
-            async def _eval_guarded(card):
-                async with sem:
-                    try:
-                        return await _eval(card)
-                    except Exception:  # noqa: BLE001 - geo must never break search
-                        return {"work_mode": None, "distance_miles": None,
-                                "location_status": "unknown", "reason": "geo error"}
-
-            from . import seller as seller_mod
-
-            evals = await asyncio.gather(*[_eval_guarded(c) for c in rep_cards.values()])
-            for (canonical, card), ev in zip(rep_cards.items(), evals):
-                card.extra.update({
-                    "work_mode": ev["work_mode"],
-                    "distance_miles": ev.get("distance_miles"),
-                    "location_status": ev.get("location_status"),
-                    "location_reason": ev.get("reason"),
-                })
-            ev_by_canonical = dict(zip(rep_cards.keys(), evals))
-            for canonical, card in rep_cards.items():
-                seller, s_reason = seller_mod.classify(
-                    card.company, card.description,
-                    card.extra.get("recruiter"))
-                card.extra["posted_by"] = seller
-                card.extra["posted_by_reason"] = s_reason
-
-            hashmap = await db.upsert_jobs(conn, all_cards, resolution)
-            await db.ensure_seed_blocklist(conn, settings)
-            blocked_companies, blocked_keywords = await db.load_blocked_norms(conn)
-            from . import training as training_mod
-            from . import requirements as req_mod
-
-            # collect the best CV text for requirements matching
-            cur = await conn.execute(
-                "SELECT full_text FROM cvs ORDER BY length(full_text) DESC LIMIT 3")
-            cv_rows = await cur.fetchall()
-            cv_text = "\n".join((r["full_text"] or "") for r in cv_rows)
-
-            best: dict[str, float] = {}
-            job_ids: dict[str, str] = {}
-            blocked_skipped = 0
-            training_skipped = 0
-            location_skipped = 0
-            req_skipped = 0
-            for card in all_cards:
-                ch = job_hash(card.title, card.company, card.location_text, card.salary_min)
-                canonical = resolution.get(ch, ch)
-                hit = db.is_blocked(card.company,
-                                    f"{card.title} {card.description or ''}",
-                                    blocked_companies, blocked_keywords)
-                if hit:
-                    blocked_skipped += 1
-                    job_ids.pop(canonical, None)
-                    best.pop(canonical, None)
-                    continue
-                is_training, t_reason = training_mod.classify(card)
-                if is_training:
-                    card.extra["training_offer"] = True
-                    card.extra["training_reason"] = t_reason
-                    if params.exclude_training:
-                        training_skipped += 1
-                        job_ids.pop(canonical, None)
-                        best.pop(canonical, None)
-                        continue
-                # work-mode-aware mismatch drop (the user's rule: a daily-on-site
-                # job beyond the commute is not worth showing)
-                ev = ev_by_canonical.get(canonical, {})
-                wm = ev.get("work_mode") or card.extra.get("work_mode")
-                ls = ev.get("location_status")
-                if params.drop_mismatch and ls == "mismatch" and wm != "remote":
-                    location_skipped += 1
-                    job_ids.pop(canonical, None)
-                    best.pop(canonical, None)
-                    continue
-                # hard-requirements check against the CVs
-                if card.description and len(card.description) > 100:
-                    reqs = req_mod.extract_requirements(card.description)
-                    match = req_mod.match_requirements(reqs, cv_text)
-                    card.extra["requirements_status"] = match["status"]
-                    card.extra["requirements_unmet"] = [
-                        r["value"] for r in match["unmet"]]
-                    if match["status"] == "gap" and params.drop_req_gap:
-                        req_skipped += 1
-                        job_ids.pop(canonical, None)
-                        best.pop(canonical, None)
-                        continue
-                job_ids[canonical] = hashmap[ch][0]
-                score, _ = score_job(card, params.query, params.min_salary,
-                                     params.work_from_home,
-                                     ev_by_canonical[canonical].get("location_status"))
-                if canonical not in best or score > best[canonical]:
-                    best[canonical] = score
-            search_id = db.new_id("sch")
-            await db.create_search(conn, search_id, params, {
-                "providers": {r.provider: r.model_dump() for r in reports},
-                "duplicates_merged": merged,
-                "blocked_skipped": blocked_skipped,
-                "training_skipped": training_skipped,
-                "location_skipped": location_skipped,
-                "req_skipped": req_skipped,
-                "home": home,
-                "response_policy": response_policy,
-            })
-            rows = sorted(((job_ids[c], s) for c, s in best.items()), key=lambda x: -x[1])
-            await db.add_search_results(conn, search_id, [
-                (job_id, score, rank) for rank, (job_id, score) in enumerate(rows, 1)
-            ])
             await conn.commit()
-        return await _page_results(search_id, response_policy=response_policy, offset=0,
-                                   reports=reports, merged=merged,
-                                   blocked_skipped=blocked_skipped,
-                                   training_skipped=training_skipped,
-                                   location_skipped=location_skipped)
+
+        return await _page_results(
+            ev_summary["search_id"],
+            response_policy=response_policy,
+            offset=0,
+            reports=report_dicts,
+            merged=ev_summary["duplicates_merged"],
+            blocked_skipped=ev_summary["blocked_skipped"],
+            training_skipped=ev_summary["training_skipped"],
+            location_skipped=ev_summary["location_skipped"],
+            req_skipped=ev_summary["req_skipped"],
+            cv_used=ev_summary["cv_used"],
+            new_jobs=ev_summary["new_jobs"],
+        )
 
     async def _saved_response_policy(search_id: str) -> dict[str, Any] | None:
-        """Load the page policy saved with a previous search."""
         async with db.connect(settings.db_path) as conn:
             cur = await conn.execute("SELECT stats FROM searches WHERE id=?", (search_id,))
             row = await cur.fetchone()
@@ -582,58 +831,70 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             policy = json.loads(row["stats"]).get("response_policy")
         except (TypeError, ValueError):
             return None
-        if not isinstance(policy, dict) or policy.get("profile") not in {
-            "compact", "balanced", "wide"
-        }:
+        if not isinstance(policy, dict) or policy.get("profile") not in {"compact", "balanced", "wide"}:
             return None
-        # Re-resolve instead of trusting old or manually edited numeric bounds.
-        return _resolve_response_policy(
-            policy["profile"], policy.get("context_window"), policy.get("page_limit")
-        )
+        return _resolve_response_policy(policy["profile"], policy.get("context_window"), policy.get("page_limit"))
 
-    async def _page_results(search_id: str, response_policy: dict[str, Any], offset: int = 0,
-                            reports: list | None = None, merged: int | None = None,
-                            blocked_skipped: int | None = None,
-                            training_skipped: int | None = None,
-                            location_skipped: int | None = None) -> dict:
+    async def _page_results(
+        search_id: str,
+        response_policy: dict[str, Any],
+        offset: int = 0,
+        reports: list[dict] | None = None,
+        merged: int | None = None,
+        blocked_skipped: int | None = None,
+        training_skipped: int | None = None,
+        location_skipped: int | None = None,
+        req_skipped: int | None = None,
+        cv_used: str | None = None,
+        new_jobs: int | None = None,
+    ) -> dict:
         limit = response_policy["page_limit"]
         async with db.connect(settings.db_path) as conn:
             rows, total = await db.get_search_results(conn, search_id, limit, offset)
+            cur_s = await conn.execute("SELECT stats FROM searches WHERE id=?", (search_id,))
+            srow = await cur_s.fetchone()
+            saved_stats = json.loads(srow["stats"] or "{}") if srow and srow["stats"] else {}
             if not rows and offset == 0:
-                return {"error": "search produced 0 results — broaden the query "
-                        "or check provider reports"}
+                return {
+                    "active_profile": {"id": settings.profile_id, "display_name": settings.profile_name},
+                    "search_id": search_id,
+                    "total": 0,
+                    "results": [],
+                    "provider_reports": reports if reports is not None else list((saved_stats.get("providers") or {}).values()),
+                    "coverage": saved_stats.get("coverage"),
+                    "blocked_skipped": blocked_skipped if blocked_skipped is not None else saved_stats.get("blocked_skipped", 0),
+                    "training_offers_skipped": training_skipped if training_skipped is not None else saved_stats.get("training_skipped", 0),
+                    "location_skipped": location_skipped if location_skipped is not None else saved_stats.get("location_skipped", 0),
+                    "req_skipped": req_skipped if req_skipped is not None else saved_stats.get("req_skipped", 0),
+                    "cv_used": cv_used or saved_stats.get("cv_used"),
+                    "note": "0 matching results after filters — inspect provider_reports & skip counts; also run browser pass for blocked/browser-only sources.",
+                }
             if not rows:
-                return {"search_id": search_id, "total": total, "results": [],
-                        "note": "end of results"}
+                return {"search_id": search_id, "total": total, "results": [], "note": "end of results"}
             src_map = await db.sources_for_hashes(conn, [r["content_hash"] for r in rows])
             briefs = []
             for r in rows:
-                b = db.brief_from_row(r, r["rank"], False,
-                                      [s["source"] for s in src_map.get(r["content_hash"], [])])
+                b = db.brief_from_row(
+                    r, r["rank"], bool(r.get("sr_is_new")),
+                    [s["source"] for s in src_map.get(r["content_hash"], [])],
+                )
                 method, _u, _c = tracker_mod._apply_method(r)
                 b["apply_method"] = method
                 briefs.append(b)
-            out = {
-                "active_profile": {
-                    "id": settings.profile_id,
-                    "display_name": settings.profile_name,
-                },
-                "search_id": search_id, "total": total,
+            out: dict[str, Any] = {
+                "active_profile": {"id": settings.profile_id, "display_name": settings.profile_name},
+                "search_id": search_id,
+                "total": total,
                 "showing": f"{offset + 1}-{offset + len(rows)} of {total}",
                 "next_offset": offset + limit if offset + limit < total else None,
                 "response_policy": response_policy,
+                "cv_used": cv_used or saved_stats.get("cv_used"),
                 "results": briefs,
+                "coverage": saved_stats.get("coverage"),
                 "hints": [
-                    "give job_ids to the user; apply via start_application",
-                    "when presenting the list ALWAYS show posted_by "
-                    "(agency vs direct employer) for every job",
-                    "for each job show a SHORT DESCRIPTION (2-3 sentences "
-                    "from the description field; if null, call "
-                    "fetch_job_description for the top picks first)",
-                    "requirements_status=gap → the user does NOT meet a "
-                    "hard requirement — do not propose the job",
-                    "location_status=mismatch → too far & not remote, do not apply "
-                    "without user approval",
+                    "ALWAYS run browser pass on applicable browser sources (Indeed, Totaljobs if blocked, GOV.UK Work Hub, CV-Library, Glassdoor) and save via submit_job_observations(search_id=...)",
+                    "Verify finalists with fetch_job_description (batches of 2-3 IDs) before recommending",
+                    "Separate 'Подходят сейчас' from 'Нужны уточнения' (unknown requirements/employer/work_mode/salary)",
                 ],
             }
             if out["next_offset"] is not None:
@@ -644,22 +905,19 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "limit": limit,
                 }
             if reports is not None:
-                out["provider_reports"] = [r.model_dump() for r in reports]
+                out["provider_reports"] = reports
             if merged is not None:
                 out["duplicates_merged"] = merged
+            if new_jobs is not None:
+                out["new_jobs"] = new_jobs
             if blocked_skipped:
                 out["blocked_skipped"] = blocked_skipped
             if training_skipped:
                 out["training_offers_skipped"] = training_skipped
-                out["note_training"] = ("paid training/course ads were excluded "
-                                        "(pass include_training=true to see them)")
             if location_skipped:
                 out["location_skipped"] = location_skipped
-                out["note_location"] = (
-                    "on-site jobs beyond the active profile's commute limit were dropped "
-                    f"(work-mode-aware: daily ≤{settings.daily_commute_miles}mi, "
-                    f"hybrid/field ≤{settings.occasional_commute_miles}mi, remote unlimited)"
-                )
+            if req_skipped:
+                out["req_skipped"] = req_skipped
             return out
 
     @mcp.tool()
@@ -684,75 +942,53 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         drop_req_gap: bool | None = None,
         enrich_descriptions: int = 0,
     ) -> dict:
-        """Run a UK job search OR page an earlier one. Fresh search: pass
-        query ('Data Analyst'…) or profile ('data_analytics'/'field_geologist').
-        Paging: pass search_id (+offset from next_offset), preferably by copying
-        the returned next_page object. Response sizing: pass context_window and
-        auto selects compact (<=80k), balanced (80k-300k), or wide (>=300k).
-        Local Qwen 3.8 27B uses context_window=78000. You may instead pass
-        response_profile explicitly. Optional limit requests a page size within
-        that profile's safety cap (8/20/50). With no sizing signal the default is
-        balanced (12). All remaining results stay stored. Results are ranked,
-        cross-board duplicates merged (sources[]), with memory flags
-        (already_applied, application_status) and location intelligence
-        (work_mode, distance_miles from the active profile's home, location_status
-        ok|mismatch|caution|unknown). PAID TRAINING/COURSE ADS (where you pay
-        them, e.g. Netcom-style 'trainee' course marketing) are excluded
-        automatically — training_offers_skipped shows how many; set
-        include_training=true only if the user explicitly wants courses.
-        location_policy: 'auto' (default), 'uk_wide', 'commute_only'.
-        work_from_home=true restricts to remote.
+        """Run a UK job search OR page an earlier search_id.
+
+        To combine multiple queries into one run, pass `search_id` together with
+        `query`! To page an existing run without re-searching, pass `search_id`
+        with `query=None` and `offset`.
         """
-        if search_id:
+        # Pagination only (no new query)
+        if search_id and not query and not profile:
             if response_profile == "auto" and context_window is None and limit is None:
                 response_policy = await _saved_response_policy(search_id)
             else:
-                response_policy = _resolve_response_policy(
-                    response_profile, context_window, limit
-                )
+                response_policy = _resolve_response_policy(response_profile, context_window, limit)
             response_policy = response_policy or _resolve_response_policy()
             return await _page_results(search_id, response_policy, offset)
+
         response_policy = _resolve_response_policy(response_profile, context_window, limit)
         params_kwargs: dict[str, Any] = {}
         if profile:
             prof = settings.search_profiles.get(profile)
             if not prof:
-                return {"error": f"unknown profile '{profile}' (available: "
-                        f"{list(settings.search_profiles)})"}
+                return {"error": f"unknown profile '{profile}' (available: {list(settings.search_profiles)})"}
             params_kwargs.update(prof)
         if query:
             params_kwargs["query"] = query
         if location is not None:
             params_kwargs["location"] = location
         params_kwargs.setdefault("location", settings.default_location)
-        params_kwargs.setdefault("radius_miles",
-                                 radius_miles or settings.default_radius_miles)
-        params_kwargs.setdefault("max_days_old",
-                                 max_days_old or settings.default_max_days_old)
-        params_kwargs["work_from_home"] = (work_from_home
-                                           if work_from_home is not None
-                                           else settings.default_work_from_home)
-        if min_salary:
+        params_kwargs["radius_miles"] = radius_miles if radius_miles is not None else params_kwargs.get("radius_miles", settings.default_radius_miles)
+        params_kwargs["max_days_old"] = max_days_old if max_days_old is not None else params_kwargs.get("max_days_old", settings.default_max_days_old)
+        params_kwargs["work_from_home"] = work_from_home if work_from_home is not None else params_kwargs.get("work_from_home", settings.default_work_from_home)
+        if min_salary is not None:
             params_kwargs["min_salary"] = min_salary
-        if sources:
+        if sources is not None:
             params_kwargs["sources"] = sources
-        params_kwargs["limit_per_source"] = (limit_per_source
-                                             or settings.default_limit_per_source)
-        if location_policy:
+        params_kwargs["limit_per_source"] = limit_per_source or params_kwargs.get("limit_per_source", settings.default_limit_per_source)
+        if location_policy is not None:
             params_kwargs["location_policy"] = location_policy
-        params_kwargs["exclude_training"] = (not include_training
-                                             and settings.exclude_training)
+        params_kwargs["exclude_training"] = (not include_training and settings.exclude_training)
         if drop_mismatch is not None:
             params_kwargs["drop_mismatch"] = drop_mismatch
         if drop_req_gap is not None:
             params_kwargs["drop_req_gap"] = drop_req_gap
-        if enrich_descriptions:
-            params_kwargs["_enrich"] = enrich_descriptions
         params_kwargs.pop("radius", None)
         params = SearchParams(**{k: v for k, v in params_kwargs.items() if v is not None})
         if not params.query:
             return {"error": "query or profile is required"}
-        return await _run_search(params, response_policy)
+        return await _run_search(params, response_policy, attach_search_id=search_id)
 
     @mcp.tool()
     async def get_job(
@@ -761,15 +997,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         response_profile: ResponseProfile = "auto",
         context_window: int | None = None,
     ) -> dict:
-        """Details for selected jobs with adaptive batch sizing. Pass the same
-        context_window/response_profile used for search_jobs. Compact returns up
-        to 5 summaries or 2 full descriptions; balanced 12/5; wide 30/12.
-        Request full descriptions only for plausible finalists. No job is deleted
-        when a supplied job_ids list is truncated; request the remainder later."""
+        """Details for selected jobs with adaptive batch sizing."""
         out_jobs = []
-        response_policy = _resolve_response_policy(
-            response_profile, context_window, None
-        )
+        response_policy = _resolve_response_policy(response_profile, context_window, None)
         caps = {
             "compact": {False: 5, True: 2},
             "balanced": {False: 12, True: 5},
@@ -784,6 +1014,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     continue
                 srcs = await db.job_sources(conn, job["content_hash"])
                 method, apply_url, cautions = tracker_mod._apply_method(job)
+                channels = tracker_mod._apply_channels(job)
                 try:
                     extra = json.loads(job.pop("extra") or "{}")
                 except (TypeError, ValueError):
@@ -793,36 +1024,36 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "apply_method": method,
                     "apply_url_resolved": apply_url,
                     "apply_cautions": cautions,
-                    "site_playbook": tracker_mod.PLAYBOOKS.get(
-                        method, tracker_mod.PLAYBOOKS["website_form"]),
+                    "channels": channels,
+                    "site_playbook": tracker_mod.PLAYBOOKS.get(method, tracker_mod.PLAYBOOKS["website_form"]),
                     "work_mode": extra.get("work_mode"),
+                    "office_days_per_week": extra.get("office_days_per_week"),
+                    "expenses_paid": extra.get("expenses_paid"),
                     "distance_miles": extra.get("distance_miles"),
+                    "distance_type": extra.get("distance_type"),
                     "location_status": extra.get("location_status"),
                     "location_reason": extra.get("location_reason"),
                     "posted_by": extra.get("posted_by"),
+                    "posted_by_confidence": extra.get("posted_by_confidence"),
                     "posted_by_reason": extra.get("posted_by_reason"),
+                    "salary_source": extra.get("salary_source"),
                     "training_offer": extra.get("training_offer", False),
-                    "requirements_status": extra.get("requirements_status"),
+                    "requirements_status": extra.get("requirements_status") or "unknown",
                     "requirements_unmet": extra.get("requirements_unmet"),
+                    "vacancy_closed": extra.get("vacancy_closed"),
+                    "closed_checked_at": extra.get("closed_checked_at"),
                 })
                 if statement_mod.is_civil_service(job):
                     job["assessment"] = "statement_assessed_civil_service"
-                    job["assessment_note"] = (
-                        "Graded on written statements, not a CV upload. Read "
-                        "'Selection process details' in the advert before "
-                        "writing; start_application returns the full protocol, "
-                        "check_statement gates each text.")
                     if include_description:
-                        criteria = statement_mod.extract_criteria(
-                            job.get("description"))
+                        criteria = statement_mod.extract_criteria(job.get("description"))
                         if criteria:
                             job["essential_criteria_from_advert"] = criteria
                 if not include_description:
-                    job["description"] = (job.get("description") or "")[:400] + "…"
+                    job["description"] = (job.get("description") or "")[:400] + ("…" if len(job.get("description") or "") > 400 else "")
                 app = await db.application_for_job(conn, jid)
                 if app:
-                    job["application"] = {k: app[k] for k in
-                                          ("id", "status", "submitted_at", "updated_at")}
+                    job["application"] = {k: app[k] for k in ("id", "status", "submitted_at", "updated_at")}
                 out_jobs.append(job)
         metadata = {
             "profile": response_policy["profile"],
@@ -840,95 +1071,109 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         return out_jobs[0]
 
     @mcp.tool()
-    async def manage_blocklist(action: str = "list", kind: str = "company",
-                               value: str | None = None,
-                               reason: str | None = None) -> dict:
-        """Employer/recruiter exclusion memory. When the user says 'never apply
-        to <company>' → action=add, kind=company, value=<name>, reason=<quote>.
-        kind=keyword blocks any vacancy whose title/description contains it.
-        action: add | remove | list. Blocked jobs are hidden from search
-        results and start_application refuses them until removed."""
+    async def manage_blocklist(
+        action: str = "list",
+        kind: str = "company",
+        value: str | None = None,
+        reason: str | None = None,
+    ) -> dict:
+        """Employer/recruiter exclusion memory (action: add | remove | list)."""
         async with db.connect(settings.db_path) as conn:
             if action == "add" and value:
                 added = await db.blocklist_add(conn, kind, value, reason)
                 await conn.commit()
-                return {"ok": True, "added": added,
-                        "note": "" if added else "already blocklisted",
-                        "blocklist": await db.blocklist_list(conn)}
+                return {
+                    "ok": True, "added": added,
+                    "note": "" if added else "already blocklisted",
+                    "blocklist": await db.blocklist_list(conn),
+                }
             if action == "remove" and value:
                 removed = await db.blocklist_remove(conn, kind, value)
                 await conn.commit()
-                return {"ok": removed, "removed": removed,
-                        "blocklist": await db.blocklist_list(conn)}
+                return {
+                    "ok": removed, "removed": removed,
+                    "blocklist": await db.blocklist_list(conn),
+                }
             return {"blocklist": await db.blocklist_list(conn)}
 
     @mcp.tool()
-    async def fetch_job_description(job_ids: list[str]) -> dict:
-        """Fetch FULL job descriptions by opening pages in the browser.
-        Accepts 1-10 job_ids (BATCH - prefer batching to save round-trips).
-        Use for jobs where the parser returned null/short descriptions
-        (common on Totaljobs/Reed). Stores descriptions back and re-runs the
-        requirements check against your CVs. Also detects closed vacancies
-        ("no longer accepting applications")."""
+    async def fetch_job_description(job_ids: list[str], cv_id: str | None = None) -> dict:
+        """Fetch FULL job descriptions in small batches (recommended 2-3 IDs per call).
+
+        Uses structured main-content extraction (excluding nav/footer/cookies/similar jobs),
+        never overwrites a good description with a cookie stub, enforces a 24s batch budget
+        returning partial results + `remaining_job_ids`, and re-runs seller, geo/work_mode,
+        and requirements checks."""
+        from . import geo as geo_mod
         from . import requirements as req_mod
+        from . import seller as seller_mod
         from .browser import BrowserError, get_session
 
         if not job_ids:
             return {"error": "job_ids list is empty"}
-        job_ids = [j for j in job_ids if j][:10]
-        if not job_ids:
+        clean_ids = [j for j in job_ids if j]
+        if not clean_ids:
             return {"error": "job_ids contained no valid ids"}
-        results = []
-        jobs = []
+        batch_ids = clean_ids[:10]
+        deferred_ids = clean_ids[10:]
+
+        results: list[dict[str, Any]] = []
+        jobs: list[dict[str, Any]] = []
         async with db.connect(settings.db_path) as conn:
-            for jid in job_ids:
+            for jid in batch_ids:
                 job = await db.get_job(conn, jid)
                 if not job:
                     results.append({"job_id": jid, "error": "unknown"})
                 else:
                     jobs.append(job)
         if not jobs:
-            return {"results": results}
+            return {"results": results, "remaining_job_ids": deferred_ids}
+
         sess = get_session(settings)
-        for job in jobs:
+        batch_start = time.monotonic()
+        batch_budget_s = 24.0
+        remaining_ids: list[str] = list(deferred_ids)
+
+        for idx, job in enumerate(jobs):
+            if idx > 0 and (time.monotonic() - batch_start) >= batch_budget_s:
+                remaining_ids = [j["id"] for j in jobs[idx:]] + deferred_ids
+                break
             jid = job["id"]
             url = job.get("apply_url") or job.get("url")
             if not url:
                 results.append({"job_id": jid, "error": "no URL"})
                 continue
             try:
-                await asyncio.wait_for(sess.open(url), timeout=25)
-                await sess._active().wait_for_timeout(1500)
-                result = await sess.evaluate(
-                    "() => (document.body.innerText || '').replace(/\\s+/g, ' ')")
-                full_text = (result.get("result") or "")
-                desc_start = full_text.find("Job description")
-                if desc_start == -1:
-                    desc_start = full_text.find("About the role")
-                if desc_start == -1:
-                    desc_start = 500
-                desc_end = full_text.rfind("Apply")
-                if desc_end == -1 or desc_end <= desc_start:
-                    desc_end = len(full_text)
-                description = full_text[desc_start:desc_end].strip()[:8000]
-                closed = any(marker in full_text.lower() for marker in
-                             ("no longer accepting", "can no longer apply",
-                              "vacancy has been closed", "position has been filled",
-                              "closing date has passed"))
-            except (BrowserError, asyncio.TimeoutError, Exception) as exc:
-                results.append({"job_id": jid,
-                                "error": f"{type(exc).__name__}: {str(exc)[:120]}"})
+                per_url_timeout = min(15.0, max(5.0, batch_budget_s - (time.monotonic() - batch_start)))
+                await asyncio.wait_for(sess.open(url), timeout=per_url_timeout)
+                await sess._active().wait_for_timeout(900)
+                eval_res = await sess.evaluate(_EXTRACT_JD_JS)
+                payload = eval_res.get("result") or {}
+                raw_desc = (payload.get("text") or "").strip()[:8000]
+                body_sample = (payload.get("body_text_sample") or "").lower()
+                is_stub = req_mod.is_stub_or_cookie_text(raw_desc)
+                closed = any(
+                    marker in body_sample
+                    for marker in (
+                        "no longer accepting", "can no longer apply",
+                        "vacancy has been closed", "position has been filled",
+                        "closing date has passed", "this job has expired",
+                    )
+                )
+                page_url = payload.get("url") or url
+            except (BrowserError, asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
+                results.append({
+                    "job_id": jid,
+                    "error": f"{type(exc).__name__}: {str(exc)[:120]}",
+                })
                 continue
 
+            checked_at = now_iso()
             async with db.connect(settings.db_path) as conn:
-                await conn.execute(
-                    "UPDATE jobs SET description=? WHERE id=?", (description, jid))
-                cur = await conn.execute(
-                    "SELECT full_text FROM cvs ORDER BY length(full_text) DESC LIMIT 3")
-                cv_rows = await cur.fetchall()
-                cv_text = "\n".join((r["full_text"] or "") for r in cv_rows)
-                reqs = req_mod.extract_requirements(description)
-                match = req_mod.match_requirements(reqs, cv_text)
+                old_desc = job.get("description") or ""
+                kept_old = is_stub and len(old_desc) > len(raw_desc)
+                final_desc = old_desc if kept_old else raw_desc
+
                 cur2 = await conn.execute("SELECT extra FROM jobs WHERE id=?", (jid,))
                 row = await cur2.fetchone()
                 extra = {}
@@ -936,20 +1181,66 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     extra = json.loads(row["extra"] or "{}")
                 except (TypeError, ValueError):
                     pass
-                extra["requirements_status"] = match["status"]
-                extra["requirements_unmet"] = [r["value"] for r in match["unmet"]]
-                await conn.execute("UPDATE jobs SET extra=? WHERE id=?",
-                                   (json.dumps(extra, ensure_ascii=False), jid))
+
+                selected_cvs, cv_pick = await _pick_cvs(conn, {**job, "description": final_desc}, cv_id=cv_id)
+                cv_text = "\n".join((c.get("full_text") or "") for c in selected_cvs)
+                reqs = req_mod.extract_requirements(final_desc)
+                match = req_mod.match_requirements(reqs, cv_text)
+
+                pb, pb_reason, pb_conf = seller_mod.classify_detailed(
+                    job.get("company"), final_desc, extra.get("recruiter"), page_url
+                )
+                wm = geo_mod.classify_work_mode(job.get("title"), final_desc)
+                office_days = geo_mod.extract_office_days(final_desc)
+                expenses = geo_mod.has_paid_expenses(final_desc)
+
+                extra.update({
+                    "requirements_status": match["status"],
+                    "requirements_unmet": [r["value"] for r in match["unmet"]],
+                    "posted_by": pb,
+                    "posted_by_reason": pb_reason,
+                    "posted_by_confidence": pb_conf,
+                    "work_mode": wm or extra.get("work_mode"),
+                    "office_days_per_week": office_days if office_days is not None else extra.get("office_days_per_week"),
+                    "expenses_paid": expenses if expenses is not None else extra.get("expenses_paid"),
+                    "vacancy_closed": closed or False,
+                    "closed_checked_at": checked_at,
+                    "jd_is_stub": is_stub,
+                })
+                await conn.execute(
+                    "UPDATE jobs SET description=?, fetched_at=?, extra=? WHERE id=?",
+                    (final_desc, checked_at, json.dumps(extra, ensure_ascii=False), jid),
+                )
                 await conn.commit()
+
             results.append({
                 "job_id": jid,
-                "description_length": len(description),
-                "description_preview": description[:400],
+                "url": page_url,
+                "selector": payload.get("selector"),
+                "description_length": len(final_desc),
+                "description_preview": final_desc[:400],
+                "kept_previous_description": kept_old,
+                "jd_is_stub": is_stub,
                 "requirements_status": match["status"],
                 "requirements_unmet": [r["value"] for r in match["unmet"]],
-                "vacancy_closed": closed or None,
+                "posted_by": pb,
+                "posted_by_confidence": pb_conf,
+                "work_mode": extra.get("work_mode"),
+                "office_days_per_week": extra.get("office_days_per_week"),
+                "expenses_paid": extra.get("expenses_paid"),
+                "vacancy_closed": closed or False,
+                "closed_checked_at": checked_at,
+                "cv_used": cv_pick,
             })
-        return {"results": results}
+
+        return {
+            "results": results,
+            "remaining_job_ids": remaining_ids,
+            "note": (
+                f"Batch budget ({batch_budget_s:.0f}s) reached; call again for remaining_job_ids"
+                if remaining_ids else "ok"
+            ),
+        }
 
     @mcp.tool()
     async def list_stored_jobs(
@@ -957,54 +1248,111 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         company: str | None = None,
         location: str | None = None,
         source: str | None = None,
-        days_old: int = 7,
+        search_id: str | None = None,
+        job_id: str | None = None,
+        url: str | None = None,
+        app_status: str | None = None,
+        posted_by: str | None = None,
+        requirements_status: str | None = None,
+        location_status: str | None = None,
+        days_old: int = 30,
+        offset: int = 0,
         limit: int = 20,
     ) -> dict:
-        """Search the LOCAL job database by criteria (no board calls). Use
-        INSTEAD of Bash/sqlite: find all jobs from a company, filter by title
-        keyword, location, source board, or freshness. Returns job_ids +
-        titles + requirements status - then get_job / fetch_job_description
-        for detail."""
+        """Search the LOCAL job database without board calls (use INSTEAD of SQL/Bash)."""
+        limit = max(1, min(int(limit), 100))
+        offset = max(0, int(offset))
         async with db.connect(settings.db_path) as conn:
-            sql = ("SELECT id, title, company, location_text, salary_raw, "
-                   "posted_at, source, extra, description FROM jobs "
-                   "WHERE last_seen >= datetime('now', ?)")
-            args: list = [f"-{days_old} days"]
+            joins = ""
+            where = ["1=1"]
+            args: list[Any] = []
+            if search_id:
+                joins = " JOIN search_results sr ON sr.job_id = j.id"
+                where.append("sr.search_id = ?")
+                args.append(search_id)
+            else:
+                where.append("j.last_seen >= datetime('now', ?)")
+                args.append(f"-{int(days_old)} days")
+            if job_id:
+                where.append("j.id = ?")
+                args.append(job_id)
             if query:
-                sql += " AND (title LIKE ? OR description LIKE ?)"
-                args += [f"%{query}%", f"%{query}%"]
+                where.append("(lower(j.title) LIKE ? OR lower(COALESCE(j.description,'')) LIKE ?)")
+                q_low = f"%{query.lower()}%"
+                args.extend([q_low, q_low])
             if company:
-                sql += " AND company LIKE ?"
-                args.append(f"%{company}%")
+                where.append("lower(COALESCE(j.company,'')) LIKE ?")
+                args.append(f"%{company.lower()}%")
             if location:
-                sql += " AND location_text LIKE ?"
-                args.append(f"%{location}%")
+                where.append("lower(COALESCE(j.location_text,'')) LIKE ?")
+                args.append(f"%{location.lower()}%")
             if source:
-                sql += " AND source = ?"
-                args.append(source)
-            sql += " ORDER BY posted_at DESC LIMIT ?"
-            args.append(limit)
+                where.append("lower(j.source) = ?")
+                args.append(source.lower())
+            if url:
+                u_key = dedup._url_key(url) or url.lower()
+                where.append("(lower(COALESCE(j.url,'')) LIKE ? OR lower(COALESCE(j.apply_url,'')) LIKE ?)")
+                args.extend([f"%{u_key.split('::')[-1]}%", f"%{u_key.split('::')[-1]}%"])
+
+            sql = (
+                "SELECT j.id, j.title, j.company, j.location_text, j.salary_raw, "
+                "j.posted_at, j.source, j.url, j.extra, j.description, "
+                "(SELECT a.status FROM applications a WHERE a.job_id=j.id ORDER BY a.updated_at DESC LIMIT 1) AS app_status "
+                f"FROM jobs j{joins} WHERE {' AND '.join(where)} "
+                + ("ORDER BY sr.rank ASC" if search_id else "ORDER BY j.last_seen DESC")
+                + " LIMIT 500"
+            )
             cur = await conn.execute(sql, args)
-            rows = []
+            filtered: list[dict[str, Any]] = []
             for r in await cur.fetchall():
                 extra = {}
                 try:
                     extra = json.loads(r["extra"] or "{}")
                 except (TypeError, ValueError):
                     pass
-                rows.append({
-                    "job_id": r["id"], "title": r["title"],
-                    "company": r["company"], "location": r["location_text"],
-                    "salary": r["salary_raw"], "posted_at": r["posted_at"],
+                pb = extra.get("posted_by")
+                rs = extra.get("requirements_status") or "unknown"
+                ls = extra.get("location_status")
+                ast = r["app_status"]
+                if posted_by and (pb or "").lower() != posted_by.lower():
+                    continue
+                if requirements_status and rs.lower() != requirements_status.lower():
+                    continue
+                if location_status and (ls or "").lower() != location_status.lower():
+                    continue
+                if app_status:
+                    if app_status.lower() == "none" and ast is not None:
+                        continue
+                    if app_status.lower() != "none" and (ast or "").lower() != app_status.lower():
+                        continue
+                desc = (r["description"] or "").strip()
+                filtered.append({
+                    "job_id": r["id"],
+                    "title": r["title"],
+                    "company": r["company"],
+                    "location": r["location_text"],
+                    "salary": r["salary_raw"],
+                    "posted_at": r["posted_at"],
                     "source": r["source"],
-                    "requirements_status": extra.get("requirements_status"),
+                    "url": r["url"],
+                    "app_status": ast,
+                    "posted_by": pb,
+                    "posted_by_confidence": extra.get("posted_by_confidence"),
+                    "work_mode": extra.get("work_mode"),
+                    "location_status": ls,
+                    "requirements_status": rs,
                     "requirements_unmet": extra.get("requirements_unmet"),
-                    "has_description": bool(r["description"]
-                                            and len(r["description"]) > 200),
+                    "has_description": len(desc) > 200,
+                    "description_excerpt": re.sub(r"\s+", " ", desc)[:200] if desc else None,
                 })
-            return {"jobs": rows, "count": len(rows),
-                    "note": "get_job for full records; fetch_job_description "
-                            "to enrich missing ones"}
+            page = filtered[offset:offset + limit]
+            return {
+                "jobs": page,
+                "count": len(page),
+                "total": len(filtered),
+                "offset": offset,
+                "next_offset": offset + limit if offset + limit < len(filtered) else None,
+            }
 
     @mcp.tool()
     async def submit_job_observations(
@@ -1012,68 +1360,184 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         observation_type: str = "search_cards",
         task_id: str | None = None,
         search_id: str | None = None,
+        query: str | None = None,
+        location_policy: str = "auto",
     ) -> dict:
-        """Feed jobs found via the harness's own browser (Indeed, CV-Library,
-        LinkedIn, Glassdoor) into the same dedup + ranking store. Each
-        observation: {source, url, title, company, location_text, salary_raw,
-        description, posted_at?}. Returns stored count + duplicates merged."""
+        """Feed browser-discovered jobs into the SAME unified dedup, seller, geo,
+        requirements, and ranking pipeline as HTTP providers.
+
+        Validates per item (one invalid row never discards valid rows), preserves
+        each item's real `source`, and returns detailed per-item results."""
         from .domain import ObservationIn
         from .textutils import parse_salary
 
-        cards = []
-        for o in observations:
+        valid_cards: list[JobCard] = []
+        valid_indices: list[int] = []
+        errors: list[dict[str, Any]] = []
+        for idx, o in enumerate(observations):
+            if not isinstance(o, dict):
+                errors.append({"index": idx, "error": "observation must be an object"})
+                continue
             try:
                 obs = ObservationIn(**o)
             except Exception as exc:  # noqa: BLE001
-                return {"error": f"invalid observation {o.get('title')!r}: {exc}"}
+                errors.append({
+                    "index": idx,
+                    "title": o.get("title"),
+                    "source": o.get("source"),
+                    "error": str(exc)[:200],
+                })
+                continue
+            if not (obs.title or obs.url):
+                errors.append({"index": idx, "error": "observation needs title or url"})
+                continue
             sal = parse_salary(obs.salary_raw)
-            cards.append(JobCard(
-                source=obs.source, source_job_id=obs.source_job_id, url=obs.url,
-                apply_url=obs.url, title=obs.title, company=obs.company,
-                location_text=obs.location_text, salary_raw=obs.salary_raw,
-                salary_min=sal[0], salary_max=sal[1], salary_period=sal[2],
-                contract_type=obs.contract_type, work_from_home=obs.work_from_home,
-                description=obs.description, posted_at=obs.posted_at,
-                extra={"observed": True},
+            valid_cards.append(JobCard(
+                source=obs.source.strip().lower(),
+                source_job_id=obs.source_job_id,
+                url=obs.url,
+                apply_url=obs.url,
+                title=obs.title,
+                company=obs.company,
+                location_text=obs.location_text,
+                salary_raw=obs.salary_raw,
+                salary_min=sal[0],
+                salary_max=sal[1],
+                salary_period=sal[2],
+                contract_type=obs.contract_type,
+                work_from_home=obs.work_from_home,
+                description=obs.description,
+                posted_at=obs.posted_at,
+                extra={"observed": True, "discovered_via": "browser_observation"},
             ))
+            valid_indices.append(idx)
+
+        if not valid_cards:
+            return {
+                "stored": 0,
+                "invalid": len(errors),
+                "duplicates_merged": 0,
+                "search_id": search_id,
+                "items": errors,
+            }
+
+        eff_query = query or (valid_cards[0].title or "browser observation")
+        params = SearchParams(
+            query=eff_query,
+            location=settings.default_location,
+            radius_miles=settings.default_radius_miles,
+            max_days_old=settings.default_max_days_old,
+            location_policy=location_policy,
+            exclude_training=settings.exclude_training,
+            drop_mismatch=False,
+            drop_req_gap=False,
+        )
+        per_source_counts: dict[str, int] = {}
+        for c in valid_cards:
+            per_source_counts[c.source] = per_source_counts.get(c.source, 0) + 1
+        src_reports = [
+            {"provider": src, "ok": True, "status": "ok", "jobs": cnt, "new_jobs": 0, "error": None, "duration_ms": 0}
+            for src, cnt in per_source_counts.items()
+        ]
+
         async with db.connect(settings.db_path) as conn:
-            pool = await dedup.load_pool(conn)
-            resolution, merged = dedup.resolution_map(cards, pool)
-            await db.upsert_jobs(conn, cards, resolution)
-            await db.log_observation(conn, task_id, observation_type,
-                                     observations[0].get("source") if observations else None,
-                                     len(cards), search_id)
+            ev_summary = await _evaluate_and_store_cards(
+                conn,
+                valid_cards,
+                params=params,
+                search_id=search_id,
+                source_reports=src_reports,
+                observation_mode=True,
+            )
+            for src, cnt in per_source_counts.items():
+                await db.log_observation(conn, task_id, observation_type, src, cnt, ev_summary["search_id"])
             await conn.commit()
-        return {"stored": len(cards), "duplicates_merged": merged,
-                "note": "rank them together with HTTP sources via search_jobs; "
-                        "details via get_job"}
+
+        items: list[dict[str, Any]] = list(errors)
+        for orig_idx, detail in zip(valid_indices, ev_summary["per_item"], strict=True):
+            detail["index"] = orig_idx
+            items.append(detail)
+        items.sort(key=lambda x: x["index"])
+
+        return {
+            "search_id": ev_summary["search_id"],
+            "stored": len(valid_cards),
+            "invalid": len(errors),
+            "new_jobs": ev_summary["new_jobs"],
+            "duplicates_merged": ev_summary["duplicates_merged"],
+            "by_source": per_source_counts,
+            "items": items,
+        }
 
     # ----------------------------------------------------------------- cv ----
     @mcp.tool()
-    async def list_cvs(job_id: str | None = None) -> dict:
-        """CVs indexed from the active profile's local folder.
-        Pass job_id to get per-CV recommendation scores for that job."""
+    async def list_cvs(
+        job_id: str | None = None,
+        cv_id: str | None = None,
+        include_text: bool = False,
+        include_non_cv: bool = False,
+    ) -> dict:
+        """List indexed documents for the active profile.
+
+        By default returns ONLY confirmed `doc_type='cv'` documents (plus a
+        summary count of cover letters / supporting statements / certificates).
+        Pass `cv_id` with `include_text=true` to read the FULL text of one CV."""
         async with db.connect(settings.db_path) as conn:
-            cvs = await db.list_cvs(conn)
+            if cv_id:
+                doc = await db.get_cv(conn, cv_id)
+                if not doc:
+                    return {"error": f"unknown cv_id {cv_id}"}
+                out = {
+                    "active_profile": settings.profile_id,
+                    "cv": {
+                        "id": doc["id"],
+                        "filename": doc["filename"],
+                        "path": doc["path"],
+                        "doc_type": doc.get("doc_type") or "cv",
+                        "purpose": doc.get("purpose"),
+                        "tags": doc.get("tags"),
+                        "language": doc.get("language"),
+                        "indexed_at": doc.get("indexed_at"),
+                        "text_preview": doc.get("text_preview"),
+                    },
+                }
+                if include_text:
+                    out["cv"]["full_text"] = doc.get("full_text") or ""
+                return out
+
+            all_docs = await db.list_cvs(conn, include_non_cv=True)
+            cvs_only = [d for d in all_docs if (d.get("doc_type") or "cv") == "cv"]
+            non_cv_counts: dict[str, int] = {}
+            for d in all_docs:
+                dt = d.get("doc_type") or "cv"
+                if dt != "cv":
+                    non_cv_counts[dt] = non_cv_counts.get(dt, 0) + 1
+
             recs = []
             if job_id:
                 job = await db.get_job(conn, job_id)
                 if not job:
                     return {"error": f"unknown job_id {job_id}"}
                 recs = await _recommend_cv(conn, job, limit=5)
+
             return {
                 "active_profile": settings.profile_id,
                 "cv_dir": str(settings.cv_dir),
-                "cvs": cvs,
+                "cvs": all_docs if include_non_cv else cvs_only,
+                "cv_count": len(cvs_only),
+                "excluded_non_cv_counts": non_cv_counts or None,
                 "recommendations_for_job": recs or None,
-                "note": "Copy CV files into cv_dir manually; call sync_cvs after changes",
+                "note": "Read one CV completely via list_cvs(cv_id='<id>', include_text=true)",
             }
 
     @mcp.tool()
-    async def sync_cvs(force: bool = False) -> dict:
-        """Index CV files manually copied into the active profile's cv_dir.
-        Unchanged files are skipped unless force=true. There is no cloud sync."""
-        result = await _index_cvs(settings, force=force)
+    async def sync_cvs(
+        force: bool = False,
+        doc_type_overrides: dict[str, str] | None = None,
+    ) -> dict:
+        """Index CV files from the active profile's cv_dir and classify doc_type.
+        Optionally pass `doc_type_overrides={filename_or_id: 'cv'|'cover_letter'|'supporting_statement'|'certificate'|'unknown'}`."""
+        result = await _index_cvs(settings, force=force, doc_type_overrides=doc_type_overrides)
         return {
             "active_profile": settings.profile_id,
             "cv_dir": str(settings.cv_dir),
@@ -1083,13 +1547,13 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
     # ------------------------------------------------------------- apply ----
     @mcp.tool()
-    async def start_application(job_id: str, cv_id: str | None = None,
-                                notes: str | None = None) -> dict:
-        """Begin applying to a job. Returns the full plan: URL, apply method +
-        site playbook, chosen CV (+alternatives), applicant profile values,
-        step list, cautions (location mismatch, LinkedIn ToS…). REFUSES to
-        create a second application for a job that already has one — that is
-        the anti-double-apply memory (works across boards via dedup)."""
+    async def start_application(
+        job_id: str,
+        cv_id: str | None = None,
+        notes: str | None = None,
+    ) -> dict:
+        """Begin applying to a job (refuses double-apply on confirmed applications;
+        allows updating `cv_id` on an existing draft)."""
         async with db.connect(settings.db_path) as conn:
             result = await tracker_mod.start_application(conn, settings, job_id, cv_id, notes)
             await conn.commit()
@@ -1103,18 +1567,27 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
     @mcp.tool()
     async def record_application(
         application_id: str,
-        status: str,
+        status: str | None = None,
         notes: str | None = None,
         evidence: dict | None = None,
         cover_letter: str | None = None,
+        cv_id: str | None = None,
+        actual_cv_id: str | None = None,
+        actual_cv_filename: str | None = None,
     ) -> dict:
-        """Update an application: status planned|applying|submitted|interview|
-        offer|rejected|withdrawn|failed; notes; evidence {screenshot: path,…};
-        cover_letter text."""
+        """Update an application (status, cv_id on draft, actual_cv_id/filename, notes, evidence)."""
         async with db.connect(settings.db_path) as conn:
+            if cv_id:
+                doc = await db.get_cv(conn, cv_id)
+                if not doc:
+                    return {"error": f"unknown cv_id {cv_id}"}
+                if (doc.get("doc_type") or "cv") != "cv":
+                    return {"error": f"document {doc['filename']} is '{doc.get('doc_type')}', not a CV"}
             try:
-                app = await db.update_application(conn, application_id, status, notes,
-                                                  cover_letter, evidence)
+                app = await db.update_application(
+                    conn, application_id, status, notes, cover_letter, evidence,
+                    cv_id=cv_id, actual_cv_id=actual_cv_id, actual_cv_filename=actual_cv_filename,
+                )
             except ValueError as exc:
                 return {"error": str(exc)}
             if app is None:
@@ -1124,8 +1597,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
     @mcp.tool()
     async def list_applications(status: str | None = None, limit: int = 50) -> dict:
-        """Application history (job, company, status, dates) — the long-term
-        memory of everything already applied to."""
+        """Application history (job, company, status, dates)."""
         async with db.connect(settings.db_path) as conn:
             apps = await db.list_applications(conn, status, limit)
             for a in apps:
@@ -1135,26 +1607,41 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
     @mcp.tool()
     async def check_applied(
-        job_id: str | None = None, url: str | None = None,
-        title: str | None = None, company: str | None = None,
+        job_id: str | None = None,
+        url: str | None = None,
+        title: str | None = None,
+        company: str | None = None,
+        source: str | None = None,
+        source_job_id: str | None = None,
     ) -> dict:
-        """'Have we already applied here?' — by job_id, exact URL, or fuzzy
-        title+company (catches the same vacancy re-found on another board).
-        ALWAYS call before a manual browser application."""
+        """Check whether an application already exists using the unified identity rules.
+
+        Separates `confirmed_matches` (same job_id, board ID, requisition ID, or URL)
+        from `possible_matches` (fuzzy similarity only). Never reports ALREADY APPLIED
+        on fuzzy similarity alone."""
         async with db.connect(settings.db_path) as conn:
-            if job_id:
-                app = await db.application_for_job(conn, job_id)
-                matches = [app] if app else []
+            cat = await db.find_applications_categorized(
+                conn, url=url, title=title, company=company,
+                source=source, source_job_id=source_job_id, job_id=job_id,
+            )
+            confirmed = cat["confirmed"]
+            possible = cat["possible"]
+            if any(m.get("status") in ("submitted", "interview", "offer") for m in confirmed):
+                verdict = "ALREADY APPLIED — do not submit again"
+            elif any(m.get("status") in ("planned", "applying") for m in confirmed):
+                verdict = "in progress (planned/applying)"
+            elif any(m.get("status") in ("rejected", "withdrawn", "failed") for m in confirmed):
+                verdict = "prior attempt (rejected/withdrawn/failed)"
+            elif possible:
+                verdict = "no confirmed application (review possible_matches manually)"
             else:
-                matches = await db.find_applications_like(conn, url, title, company)
-                for m in matches:
-                    m.pop("evidence", None)
+                verdict = "no prior application"
             return {
-                "matches": matches,
-                "verdict": ("ALREADY APPLIED — do not submit again"
-                            if any(m.get("submitted_at") for m in matches)
-                            else ("in progress (planned/applying)" if matches
-                                  else "no prior application")),
+                "verdict": verdict,
+                "confirmed_matches": confirmed,
+                "possible_matches": possible,
+                # Legacy key kept for backward compatibility (confirmed only!)
+                "matches": confirmed,
             }
 
     @mcp.tool()
@@ -1168,47 +1655,28 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         ai_score: float | None = None,
         ai_score_required: bool = False,
     ) -> dict:
-        """Quality gate for STATEMENT-ASSESSED applications (Civil Service /
-        DWP and any form graded on written statements). Run it on every text
-        BEFORE submitting and fix every block and warning.
-
-        kind: personal_statement | technical_statement | employment_history.
-        word_limit: the limit shown on the form (PS often 750-1250, technical 250).
-        criteria: the advert's essential criteria, verbatim.
-        other_text: the sibling statement — catches a story reused across two
-        separately-scored texts.
-        ai_score: optional AI-detector percentage for THIS text, when a
-        detector happens to be available. No detector is installed here, so
-        leave it unset and ai_score_required at its default False. Every text
-        we submit must still read as human-written: plain phrasing, varied
-        sentence length, concrete detail, no stock AI filler.
-        Returns verdict pass|revise|block, word count vs budget, and concrete
-        fixes (unfilled budget, missing quantification, missing STAR verbs,
-        uncovered criteria, name-blind violations, filler/AI phrasing,
-        AI-detector score).
-
-        The 2026-08-30 DWP Data Engineer Level I rejection: personal statement
-        3/7 against a 4/7 bar (441 of 750 words used), technical 4/7 (no
-        margin), employment history not assessed."""
+        """Quality gate for STATEMENT-ASSESSED applications (Civil Service / DWP)."""
         forbidden = [t for t in (forbidden_terms or []) if t]
         applicant = settings.applicant or {}
         name = str(applicant.get("full_name") or "")
-        # Auto-derived terms are blocked, so single name tokens must be
-        # distinctive: a short first name could collide with ordinary words.
         name_tokens = [t for t in name.split() if len(t) >= 5]
-        for value in (name, *name_tokens, applicant.get("email"),
-                      applicant.get("phone"), applicant.get("home_location"),
-                      applicant.get("home_postcode"), applicant.get("linkedin")):
+        for value in (
+            name, *name_tokens, applicant.get("email"),
+            applicant.get("phone"), applicant.get("home_location"),
+            applicant.get("home_postcode"), applicant.get("linkedin"),
+        ):
             v = str(value or "").strip()
             if len(v) >= 3 and v not in forbidden:
                 forbidden.append(v)
         review = statement_mod.review_statement(
             text, kind=kind, word_limit=word_limit, criteria=criteria,
             other_text=other_text, forbidden_terms=forbidden,
-            ai_score=ai_score, ai_score_required=ai_score_required)
+            ai_score=ai_score, ai_score_required=ai_score_required,
+        )
         review["next_step"] = (
             "rewrite the flagged parts and re-run check_statement"
-            if review["verdict"] != "pass" else "safe to paste into the form")
+            if review["verdict"] != "pass" else "safe to paste into the form"
+        )
         return review
 
     @mcp.tool()
@@ -1221,21 +1689,18 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         outcome: str | None = None,
         comments: str | None = None,
     ) -> dict:
-        """Store a sift panel's scores on an application and turn them into
-        fixes for the NEXT statement. Civil Service bands run 1-7 (Not
-        demonstrated → Outstanding); `threshold` is the pass mark the panel
-        states in its comments (DWP: 4)."""
+        """Store a sift panel's scores on an application and turn them into lessons."""
         lessons = statement_mod.lessons_from_scores(
             technical=technical_score,
             personal_statement=personal_statement_score,
-            cv=cv_score, threshold=threshold)
+            cv=cv_score, threshold=threshold,
+        )
         evidence = {
             "sift_feedback": {
                 "technical_score": technical_score,
                 "technical_band": statement_mod.band_name(technical_score),
                 "personal_statement_score": personal_statement_score,
-                "personal_statement_band": statement_mod.band_name(
-                    personal_statement_score),
+                "personal_statement_band": statement_mod.band_name(personal_statement_score),
                 "cv_score": cv_score,
                 "threshold": threshold,
                 "outcome": outcome,
@@ -1247,37 +1712,33 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             app = await db.get_application(conn, application_id)
             if app is None:
                 return {"error": f"unknown application_id {application_id}"}
-            note = (app.get("notes") or "")
+            note = app.get("notes") or ""
             note = (note + "\n\n" if note else "") + (
                 f"SIFT FEEDBACK {outcome or ''}: technical={technical_score}, "
                 f"personal_statement={personal_statement_score}, cv={cv_score}, "
-                f"threshold={threshold}. {comments or ''}").strip()
+                f"threshold={threshold}. {comments or ''}"
+            ).strip()
             app = await db.update_application(
                 conn, application_id,
-                status="rejected" if (outcome or "").lower().startswith("reject")
-                else None,
-                notes=note, evidence=evidence)
+                status="rejected" if (outcome or "").lower().startswith("reject") else None,
+                notes=note, evidence=evidence,
+            )
             await conn.commit()
-        return {"ok": True, "application_id": application_id,
-                "scores": evidence["sift_feedback"], "lessons": lessons}
+        return {
+            "ok": True, "application_id": application_id,
+            "scores": evidence["sift_feedback"], "lessons": lessons,
+        }
 
     @mcp.tool()
     async def make_cover_letter(text: str, name: str = "Cover_Letter") -> dict:
-        """Write a cover letter as a DOCX file into CV_collection and return
-        its path — ready for browser_upload as a supporting file. Boards like
-        Totaljobs reject files smaller than 8KB, so the document is padded
-        through metadata if the text alone is too short. Prefer DOCX over PDF
-        here (PDFs from minimal text are usually under the limit).
-
-        Every text we send must read as human-written: plain phrasing,
-        varied sentence length, concrete detail, no stock AI filler."""
-        import re as _re
-
+        """Write a cover letter as a DOCX file into `data/cover_letters/` (never
+        polluting CV_collection/) and return its path."""
         from docx import Document
 
-        safe = _re.sub(r"[^A-Za-z0-9_-]+", "_", name)[:50] or "Cover_Letter"
-        out = settings.cv_dir / f"{safe}.docx"
-        settings.cv_dir.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", name)[:50] or "Cover_Letter"
+        out_dir = settings.data_dir / "cover_letters"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / f"{safe}.docx"
 
         def _build():
             doc = Document()
@@ -1289,152 +1750,131 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 elif ln.strip():
                     doc.add_paragraph(ln.strip())
             doc.save(str(out))
-            # Totaljobs minimum: supporting files must be > 8KB. DOCX
-            # properties cap at 255 chars, so pad with empty paragraphs.
             while out.stat().st_size < 9_000:
                 doc.add_paragraph("")
                 doc.save(str(out))
             return out.stat().st_size
 
         size = await asyncio.to_thread(_build)
-        return {"path": str(out), "size_bytes": size,
-                "min_board_limit": 8192,
-                "note": "upload with browser_upload as a supporting file",
-                "humanise": "plain phrasing, varied sentence length, no stock "
-                            "AI filler before uploading"}
+        return {
+            "path": str(out), "size_bytes": size,
+            "min_board_limit": 8192,
+            "note": "saved outside CV_collection; upload with browser_upload as a supporting file",
+        }
 
     # ---------------------------------------------------------- browser ----
     @mcp.tool()
     async def browser_login(url: str) -> dict:
-        """Ensure we're signed in on a job board before applying. Opens the
-        site; if signed out, walks 'Continue with Google' and picks the
-        pre-approved account (active profile auth.google_account — the user allows
-        this WITHOUT asking). Returns logged_in; needs_user=true on 2FA/
-        captcha/consent — then stop and ask the user to finish in the window."""
-        account = settings.auth.get("google_account") \
-            if settings.auth.get("auto_google_signin", True) else None
+        """Ensure signed in on a job board before applying."""
+        account = settings.auth.get("google_account") if settings.auth.get("auto_google_signin", True) else None
         try:
             return await get_session(settings).login_flow(url, account)
-        except Exception as exc:  # noqa: BLE001 - browser errors must not kill the tool call
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @mcp.tool()
     async def browser_open(url: str, headless: bool | None = None) -> dict:
-        """Open a URL in the persistent application browser; returns the first
-        snapshot. Logins survive between runs. Headed by default so the user
-        can handle 2FA/captcha."""
+        """Open a URL in the persistent application browser; returns first snapshot."""
         try:
             return await get_session(settings).open(url, headless)
-        except Exception as exc:  # noqa: BLE001 - browser errors must not kill the tool call
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @mcp.tool()
-    async def browser_snapshot(focus: str | None = None,
-                               filter_text: str | None = None,
-                               text_chars: int = 800,
-                               modal_only: bool = False) -> dict:
-        """Look at the page: numbered interactive elements + text. focus:
-        'inputs'|'buttons'|'links'; filter_text narrows by name (find 'Apply');
-        text_chars=0 → elements only, 6000 → reading mode. modal_only=true →
-        ONLY the active dialog/wizard (question text + controls, hidden
-        templates excluded) — use for apply wizards, then browser_set/click
-        by number."""
+    async def browser_snapshot(
+        focus: str | None = None,
+        filter_text: str | None = None,
+        text_chars: int = 800,
+        modal_only: bool = False,
+    ) -> dict:
+        """Look at the page: numbered interactive elements + text."""
         try:
             return await get_session(settings).snapshot(focus, filter_text, text_chars, modal_only)
-        except Exception as exc:  # noqa: BLE001 - browser errors must not kill the tool call
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @mcp.tool()
     async def browser_form() -> dict:
-        """The dominant form with human labels per field (n, tag, type, label,
-        required, options) + likely submit buttons. Use once per application
-        page, then browser_set fields by number."""
+        """The dominant form with human labels per field + submit buttons."""
         try:
             return await get_session(settings).form()
-        except Exception as exc:  # noqa: BLE001 - browser errors must not kill the tool call
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @mcp.tool()
     async def browser_click(n: int, timeout_ms: int | None = None) -> dict:
-        """Click element #n → returns the FRESH snapshot (popups become the
-        active tab automatically)."""
+        """Click element #n -> returns the fresh snapshot."""
         try:
             return await get_session(settings).click(n, timeout_ms)
-        except Exception as exc:  # noqa: BLE001 - browser errors must not kill the tool call
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @mcp.tool()
     async def browser_set(n: int, value: str | list[str] | bool) -> dict:
-        """Set element #n to a value — one verb for every control: inputs →
-        fill; selects → pick option value; checkboxes/radios → true/false →
-        returns fresh snapshot."""
+        """Set element #n to a value (input/select/checkbox/radio) -> fresh snapshot."""
         try:
             return await get_session(settings).set(n, value)
-        except Exception as exc:  # noqa: BLE001 - browser errors must not kill the tool call
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @mcp.tool()
     async def browser_type(n: int, text: str, submit: bool = False) -> dict:
-        """Type into #n key-by-key (fires JS handlers); submit=true presses
-        Enter → fresh snapshot. Use for search boxes and chat fields."""
+        """Type into #n key-by-key -> fresh snapshot."""
         try:
             return await get_session(settings).type_text(n, text, submit)
-        except Exception as exc:  # noqa: BLE001 - browser errors must not kill the tool call
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @mcp.tool()
     async def browser_upload(n: int, file_path: str) -> dict:
-        """Click upload control #n and send a local file (the CV path from
-        start_application) → fresh snapshot."""
+        """Send a local file to upload control #n -> fresh snapshot."""
         try:
             return await get_session(settings).upload(n, file_path)
-        except Exception as exc:  # noqa: BLE001 - browser errors must not kill the tool call
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @mcp.tool()
     async def browser_press(key: str) -> dict:
-        """Press a page-level key (Enter, Tab, Escape) → fresh snapshot."""
+        """Press a page-level key (Enter, Tab, Escape) -> fresh snapshot."""
         try:
             return await get_session(settings).press(key)
-        except Exception as exc:  # noqa: BLE001 - browser errors must not kill the tool call
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @mcp.tool()
-    async def browser_wait(seconds: float | None = None, text: str | None = None,
-                           text_gone: str | None = None) -> dict:
-        """Wait for time / text to appear ('Application submitted') / text to
-        disappear (spinners) → returns a snapshot."""
+    async def browser_wait(
+        seconds: float | None = None,
+        text: str | None = None,
+        text_gone: str | None = None,
+    ) -> dict:
+        """Wait for time / text to appear / text to disappear -> snapshot."""
         try:
             return await get_session(settings).wait(seconds, text, text_gone)
-        except Exception as exc:  # noqa: BLE001 - browser errors must not kill the tool call
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @mcp.tool()
-    async def browser_screenshot(name: str | None = None,
-                                 full_page: bool = False) -> dict:
-        """Save a PNG to data/screenshots — pass the path as evidence to
-        record_application."""
+    async def browser_screenshot(name: str | None = None, full_page: bool = False) -> dict:
+        """Save a PNG to data/screenshots."""
         try:
             return await get_session(settings).screenshot(name, full_page)
-        except Exception as exc:  # noqa: BLE001 - browser errors must not kill the tool call
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @mcp.tool()
     async def browser_eval(js: str) -> dict:
-        """Evaluate JS on the page (extract hidden JSON, scroll, dismiss cookie
-        banners)."""
+        """Evaluate JS on the page. When calling via DeferredToolCall, pass input as a JSON object {\"js\": \"...\"} (never a string)."""
         try:
             return await get_session(settings).evaluate(js)
-        except Exception as exc:  # noqa: BLE001 - browser errors must not kill the tool call
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @mcp.tool()
     async def browser_tabs(action: str = "list", index: int | None = None) -> dict:
-        """Tabs: list / select / close. Click-opened popups become active
-        automatically — use this to switch back."""
+        """Tabs: list / select / close."""
         try:
             return await get_session(settings).tabs(action, index)
-        except Exception as exc:  # noqa: BLE001 - browser errors must not kill the tool call
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @mcp.tool()

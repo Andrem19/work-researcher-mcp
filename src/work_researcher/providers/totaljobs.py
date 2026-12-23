@@ -126,7 +126,24 @@ def parse_jobs(html: str, query: SearchQuery) -> list[JobCard]:
     return cards
 
 
+def is_challenge_page(html: str) -> bool:
+    """Detect Akamai/bot-manager challenge shells returned with HTTP 200."""
+    if not html:
+        return True
+    low = html.lower()
+    if len(html) < 8000 and any(
+        m in low for m in (
+            "challenge validation", "cp_clge_done", "just a moment",
+            "access denied", "verify you are human", "akamai", "captcha",
+        )
+    ):
+        return True
+    return False
+
+
 async def fetch(query: SearchQuery, cfg: dict) -> list[JobCard]:
+    from .base import ProviderError, ProviderSkip
+
     slug = slugify(query.query)
     loc = query.location.strip()
     if loc and loc.upper() not in ("UK", "UNITED KINGDOM", "ENGLAND", "GREAT BRITAIN", ""):
@@ -136,17 +153,24 @@ async def fetch(query: SearchQuery, cfg: dict) -> list[JobCard]:
     cards: list[JobCard] = []
     async with html_client() as client:
         resp = await client.get(url)
+        if resp.status_code in (403, 429):
+            raise ProviderSkip(
+                f"Totaljobs blocked HTTP {resp.status_code} — use browser_* tools for {url}",
+                status="blocked",
+            )
         if resp.status_code != 200:
-            from .base import ProviderError
-
             raise ProviderError(f"HTTP {resp.status_code} for {url}")
+        if is_challenge_page(resp.text):
+            raise ProviderSkip(
+                f"Totaljobs returned anti-bot Challenge Validation shell — use browser_* tools for {url}",
+                status="blocked",
+            )
         cards = parse_jobs(resp.text, query)
         for alt in query.alt_queries:
             if len(cards) >= 5:
                 break
             resp2 = await client.get(f"{BASE}/jobs/{slugify(alt)}")
-            if resp2.status_code == 200:
+            if resp2.status_code == 200 and not is_challenge_page(resp2.text):
                 seen = {c.url for c in cards}
                 cards.extend(c for c in parse_jobs(resp2.text, query) if c.url not in seen)
-    # 0 cards is a legitimate empty result (narrow query) — not an error
     return cards

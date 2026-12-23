@@ -63,6 +63,12 @@ async def run_search(settings: Settings, params_dict: dict[str, Any]) -> tuple[d
 
     async def _run_one(name: str, mod) -> tuple[str, list[JobCard], ProviderReport]:
         start = time.monotonic()
+        if not hasattr(mod, "fetch"):
+            return name, [], ProviderReport(
+                provider=name, ok=True, status="browser_required", jobs=0,
+                error="browser-only source — search via browser_* tools and submit_job_observations",
+                duration_ms=0,
+            )
         try:
             cfg = dict(settings.provider_cfg(name))
             for secret_key in ("api_key", "app_id", "app_key"):
@@ -73,20 +79,24 @@ async def run_search(settings: Settings, params_dict: dict[str, Any]) -> tuple[d
                 mod.fetch(query, cfg), timeout=settings.provider_timeout_s
             )
             dur = int((time.monotonic() - start) * 1000)
+            status = "ok" if jobs else "empty"
             return name, jobs, ProviderReport(
-                provider=name, ok=True, jobs=len(jobs), duration_ms=dur
+                provider=name, ok=True, status=status, jobs=len(jobs), duration_ms=dur
             )
         except ProviderSkip as exc:
             dur = int((time.monotonic() - start) * 1000)
+            st = getattr(exc, "status", "skipped_by_domain")
             return name, [], ProviderReport(
-                provider=name, ok=True, jobs=0, duration_ms=dur,
-                error=f"skipped: {exc}",
+                provider=name, ok=st in ("ok", "empty", "skipped_by_domain", "not_configured", "browser_required"),
+                status=st, jobs=0, duration_ms=dur,
+                error=str(exc)[:300],
             )
         except (ProviderError, asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
             dur = int((time.monotonic() - start) * 1000)
             msg = f"{type(exc).__name__}: {exc}"
+            st = "blocked" if "blocked" in msg.lower() or "403" in msg or "429" in msg else "error"
             return name, [], ProviderReport(
-                provider=name, ok=False, error=msg[:300], duration_ms=dur
+                provider=name, ok=False, status=st, error=msg[:300], duration_ms=dur
             )
 
     results = await asyncio.gather(*[_run_one(n, m) for n, m in modules.items()])

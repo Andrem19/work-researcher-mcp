@@ -6,7 +6,7 @@ from datetime import datetime
 
 from ..domain import JobCard
 from ..textutils import clean, parse_salary
-from .base import ProviderError, SearchQuery, make_client
+from .base import ProviderError, ProviderSkip, SearchQuery, make_client
 
 API = "https://jooble.org/api/{key}"
 
@@ -23,7 +23,10 @@ def _dt(value) -> datetime | None:
 async def fetch(query: SearchQuery, cfg: dict) -> list[JobCard]:
     api_key = cfg.get("api_key")
     if not api_key:
-        raise ProviderError("missing api_key — request a free key at jooble.org/api (see SETUP.md)")
+        raise ProviderSkip(
+            "not_configured: missing api_key — request a free key at jooble.org/api (see SETUP.md)",
+            status="not_configured",
+        )
     body = {"keywords": query.query, "page": 1}
     loc = query.location.strip()
     if loc and loc.upper() not in ("UK", "UNITED KINGDOM"):
@@ -53,6 +56,4 @@ async def fetch(query: SearchQuery, cfg: dict) -> list[JobCard]:
         ))
         if len(cards) >= query.limit:
             break
-    if not cards:
-        raise ProviderError("jooble returned 0 results")
     return cards

@@ -1,17 +1,15 @@
-"""Location intelligence: home base, geocoding, commute checks.
+"""Location intelligence: home base, geocoding, commute & work-mode checks.
 
-Rules the agent relies on:
-- remote / UK-wide-travel jobs: distance is irrelevant — searched UK-wide;
-- hybrid / on-site / field jobs: must be within max_commute_miles of home
-  (or explicitly relocatable), otherwise flagged location_status=mismatch
-  and heavily penalised in ranking;
-- each candidate's home/relocate settings live in the active profile's
-  config.toml [applicant] and can change any time.
-
-Geocoding: postcodes.io (free, no key) — places endpoint for town/city
-names, postcode endpoint when the text carries a postcode. Results cached
-in the locations table; unknown places degrade to location_status=unknown
-(never a hard failure).
+v0.3.0 fixes:
+- Separates search breadth (`uk_wide`) from candidate suitability: `uk_wide`
+  allows querying UK-wide but STILL computes distance (explicitly tagged
+  `distance_type='straight_line'`) and flags far/unknown-mode roles honestly.
+- `work from home` inside a benefits list or hybrid clause does NOT produce
+  `remote`.
+- Unknown `work_mode` beyond daily_commute_miles returns `location_status='unknown'`
+  (needs clarification) instead of assuming occasional commute (50 mi).
+- Supports optional profile-level field thresholds (`field_min_salary`,
+  `field_requires_expenses`) without hardcoding personal limits for all users.
 """
 
 from __future__ import annotations
@@ -23,20 +21,48 @@ import httpx
 
 from .config import Settings
 
-UA = "work-researcher-mcp/0.1 (job-search agent; contact via config)"
+UA = "work-researcher-mcp/0.3.0 (job-search agent; contact via config)"
 
-REMOTE_PAT = re.compile(
-    r"\b(remote|work from home|wfh|home[ -]based|fully remote|100% remote|"
-    r"anywhere in the uk|uk[ -]wide|nationwide|national coverage)\b", re.I)
-HYBRID_PAT = re.compile(r"\b(hybrid|part[ -]remote|2 days? (?:a week|per week) (?:in|office)|"
-                        r"mixed (?:home|office))\b", re.I)
-ONSITE_PAT = re.compile(r"\b(on[ -]site|office[ -]based|site[ -]based|in[ -]person|"
-                        r"full[ -]time on site)\b", re.I)
-FIELD_PAT = re.compile(r"\b(field[ -]based|site walk|site visits|fieldwork|"
-                       r"field engineer|site investigation|travel(?:ling)? (?:across|"
-                       r"throughout) (?:the )?(?:uk|region|country))\b", re.I)
-POSTCODE_RE = re.compile(
-    r"\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b", re.I)
+# Strong remote markers (not bare "work from home" buried in benefits).
+FULL_REMOTE_PAT = re.compile(
+    r"\b(fully\s+remote|100%\s+remote|remote[\s-]only|work\s+from\s+anywhere|"
+    r"anywhere\s+in\s+the\s+uk|permanent(?:ly)?\s+remote|home[\s-]based\s+role|"
+    r"remote\s+within\s+the\s+uk|uk\s+remote|remote\s+\(uk\))\b",
+    re.I,
+)
+REMOTE_TITLE_PAT = re.compile(r"\b(remote|home[\s-]based|wfh)\b", re.I)
+BENEFITS_WFH_PAT = re.compile(
+    r"(benefits|perks|we\s+offer|package)\s*[:\-]?.{0,250}\b(work(?:ing)?\s+from\s+home|wfh|remote\s+working|flexible\s+working)\b",
+    re.I | re.S,
+)
+HYBRID_PAT = re.compile(
+    r"\b(hybrid|part[\s-]remote|flexible\s+hybrid|\d\s*(?:-\s*\d\s*)?days?\s*(?:a|per)\s*week\s*(?:in(?:\s+the)?\s+)?office|"
+    r"\d\s*days?\s*(?:in\s+)?office|mixed\s+(?:home|office)|on[\s-]?site\s+\d\s*days?)\b",
+    re.I,
+)
+OFFICE_DAYS_RE = re.compile(
+    r"\b(\d)(?:\s*(?:-|to)\s*(\d))?\s*days?\s*(?:a|per)\s*week\s*(?:in(?:\s+the)?\s+)?(?:office|on[\s-]?site)\b",
+    re.I,
+)
+ONSITE_PAT = re.compile(
+    r"\b(on[\s-]?site|office[\s-]?based|site[\s-]?based|in[\s-]?person|"
+    r"full[\s-]?time\s+on[\s-]?site|5\s*days?\s*(?:in\s+)?office)\b",
+    re.I,
+)
+FIELD_PAT = re.compile(
+    r"\b(field[\s-]?based|site\s+walk|site\s+visits?|fieldwork|"
+    r"field\s+engineer|field\s+geologist|site\s+investigation|"
+    r"ground\s+investigation|travel(?:ling)?\s+(?:across|throughout|uk[\s-]?wide)|"
+    r"peripatetic|uk[\s-]?wide\s+travel|overnight\s+stays?)\b",
+    re.I,
+)
+EXPENSES_PAT = re.compile(
+    r"\b(expenses\s+(?:paid|covered|reimbursed)|paid\s+expenses|mileage\s+(?:paid|allowance)|"
+    r"travel\s+(?:and\s+)?subsistence|accommodation\s+(?:paid|provided|covered)|"
+    r"overnight\s+allowance|lodge\s+allowance|company\s+van|company\s+vehicle|car\s+allowance)\b",
+    re.I,
+)
+POSTCODE_RE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b", re.I)
 OUTCODE_RE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?)\b")
 
 UK_REGIONS = {
@@ -49,18 +75,55 @@ UK_REGIONS = {
 
 
 def classify_work_mode(title: str | None, description: str | None) -> str | None:
-    text = f"{title or ''} {description or ''}"
-    if REMOTE_PAT.search(text):
-        # "hybrid (2 days remote)" also matches remote-ish words — check hybrid first
-        if HYBRID_PAT.search(text):
+    """Classify work mode accurately without treating benefits-section WFH as remote."""
+    t = title or ""
+    d = description or ""
+    text = f"{t} {d}".strip()
+    if not text:
+        return None
+
+    has_hybrid = bool(HYBRID_PAT.search(text))
+    has_field = bool(FIELD_PAT.search(text))
+    has_onsite = bool(ONSITE_PAT.search(text))
+    has_full_remote = bool(FULL_REMOTE_PAT.search(text))
+    has_title_remote = bool(REMOTE_TITLE_PAT.search(t))
+
+    # Strip benefits-only WFH mentions before testing generic remote words.
+    d_no_benefits = BENEFITS_WFH_PAT.sub(" ", d)
+    text_no_benefits = f"{t} {d_no_benefits}"
+    has_generic_remote = bool(re.search(r"\b(remote|home[\s-]based|work\s+from\s+home|wfh)\b", text_no_benefits, re.I))
+
+    if has_hybrid:
+        return "hybrid"
+    if has_full_remote or has_title_remote:
+        if has_field:
             return "hybrid"
         return "remote"
-    if HYBRID_PAT.search(text):
-        return "hybrid"
-    if FIELD_PAT.search(text):
+    if has_field:
         return "field"
-    if ONSITE_PAT.search(text):
+    if has_onsite:
         return "on_site"
+    if has_generic_remote and not re.search(r"\b(occasional|ad[\s-]?hoc|benefit|perk)\b.{0,20}\b(remote|wfh|work\s+from\s+home)\b", d_no_benefits, re.I):
+        return "remote"
+    return None
+
+
+def extract_office_days(description: str | None) -> int | None:
+    """Return max required office days/week if explicitly stated, else None."""
+    if not description:
+        return None
+    m = OFFICE_DAYS_RE.search(description)
+    if not m:
+        return None
+    hi = m.group(2) or m.group(1)
+    return int(hi)
+
+
+def has_paid_expenses(description: str | None) -> bool | None:
+    if not description:
+        return None
+    if EXPENSES_PAT.search(description):
+        return True
     return None
 
 
@@ -72,13 +135,8 @@ def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.asin(math.sqrt(a))
 
 
-async def geocode(settings: Settings, place: str | None,
-                  conn=None) -> dict | None:
-    """Best-effort UK geocode: {lat, lon, name}. Cached in the locations table.
-
-    Tries: full postcode → outcode (district) → cleaned place name (parentheses
-    like 'Glasgow (G1)' are stripped first).
-    """
+async def geocode(settings: Settings, place: str | None, conn=None) -> dict | None:
+    """Best-effort UK geocode: {lat, lon, name}. Cached in the locations table."""
     if not place or not place.strip():
         return None
     place = re.sub(r"\s+", " ", place).strip()
@@ -106,7 +164,6 @@ async def geocode(settings: Settings, place: str | None,
     outcode = OUTCODE_RE.search(place) if not full_pc else None
 
     def _district_name(res: dict) -> str:
-        # /postcodes returns admin_district as str; /outcodes as list
         d = res.get("admin_district")
         if isinstance(d, list):
             return d[0] if d else place
@@ -126,8 +183,7 @@ async def geocode(settings: Settings, place: str | None,
                     if res:
                         name = _district_name(res)
                         await _store(res["latitude"], res["longitude"], name)
-                        return {"lat": res["latitude"], "lon": res["longitude"],
-                                "name": name}
+                        return {"lat": res["latitude"], "lon": res["longitude"], "name": name}
             if outcode and len(outcode.group(1)) >= 2:
                 code = outcode.group(1).upper()
                 if re.fullmatch(r"[A-Z]{1,2}\d[A-Z\d]?", code):
@@ -137,8 +193,7 @@ async def geocode(settings: Settings, place: str | None,
                         if res:
                             name = _district_name(res)
                             await _store(res["latitude"], res["longitude"], name)
-                            return {"lat": res["latitude"], "lon": res["longitude"],
-                                    "name": name}
+                            return {"lat": res["latitude"], "lon": res["longitude"], "name": name}
             for candidate in (cleaned, cleaned.split(",")[0].strip()):
                 if not candidate:
                     continue
@@ -150,13 +205,11 @@ async def geocode(settings: Settings, place: str | None,
                     places = results.get("result") if isinstance(results, dict) else results
                     if places:
                         p0 = places[0] if isinstance(places, list) else places
-                        await _store(p0["latitude"], p0["longitude"],
-                                     p0.get("name_1") or place)
-                        return {"lat": p0["latitude"], "lon": p0["longitude"],
-                                "name": p0.get("name_1") or place}
+                        await _store(p0["latitude"], p0["longitude"], p0.get("name_1") or place)
+                        return {"lat": p0["latitude"], "lon": p0["longitude"], "name": p0.get("name_1") or place}
     except Exception:  # noqa: BLE001 - geocoding is best-effort
         pass
-    return None  # failures are NOT cached — retry on the next search
+    return None
 
 
 def region_distance_hint(location_text: str, home_region_hints: list[str]) -> int | None:
@@ -183,64 +236,175 @@ def evaluate_location(
     location_policy: str = "auto",
     daily_commute_miles: int = 25,
     occasional_commute_miles: int = 50,
+    salary_min: float | None = None,
+    salary_max: float | None = None,
+    salary_source: str | None = None,
+    office_days_per_week: int | None = None,
+    expenses_paid: bool | None = None,
+    field_min_salary: int | None = None,
+    field_requires_expenses: bool = False,
 ) -> dict:
-    """Return {work_mode, distance_miles, location_status, reason}.
+    """Evaluate candidate location suitability.
 
-    The commute limit is work-mode-aware (the user's rule from the real run):
-    - remote: distance irrelevant, searched UK-wide
-    - on_site (daily office): must be within daily_commute_miles (default 25)
-    - hybrid / field / unknown: within occasional_commute_miles (default 50)
-    - 'uk_wide' policy ignores distance; 'commute_only' drops far non-remote jobs
+    `uk_wide` controls search breadth, NOT suitability: distance and work-mode
+    checks still run honestly and return straight_line distance metadata.
     """
     relocate_areas = relocate_areas or []
-    if work_mode in ("remote",):
-        return {"work_mode": work_mode, "distance_miles": None, "location_status": "ok",
-                "reason": "remote — location irrelevant, searched UK-wide"}
-    if location_policy == "uk_wide":
-        dist = None
-        if job_lat is not None and home_lat is not None:
-            dist = round(_haversine(home_lat, home_lon, job_lat, job_lon))
-        return {"work_mode": work_mode, "distance_miles": dist,
-                "location_status": "ok", "reason": "uk_wide policy — distance ignored"}
-
-    # pick the commute threshold by work mode
-    if work_mode == "on_site":
-        limit = daily_commute_miles
-        limit_label = f"daily commute {daily_commute_miles}"
-    else:  # hybrid, field, unknown → occasional (1-2 days/week or travel)
-        limit = occasional_commute_miles
-        limit_label = f"occasional commute {occasional_commute_miles}"
-
     dist = None
+    distance_type = None
     if job_lat is not None and home_lat is not None:
         dist = round(_haversine(home_lat, home_lon, job_lat, job_lon))
+        distance_type = "straight_line"
     else:
-        dist = region_distance_hint(job_location, [home_location or ""])
+        hint = region_distance_hint(job_location, [home_location or ""])
+        if hint is not None:
+            dist = hint
+            distance_type = "region_estimate"
+
+    base = {
+        "work_mode": work_mode,
+        "distance_miles": dist,
+        "distance_type": distance_type,
+        "office_days_per_week": office_days_per_week,
+        "expenses_paid": expenses_paid,
+    }
+
+    if work_mode == "remote":
+        return {
+            **base,
+            "location_status": "ok",
+            "reason": "remote — distance irrelevant",
+        }
+
+    # Field roles beyond daily commute: check optional profile field thresholds
+    if work_mode == "field":
+        if dist is not None and dist <= daily_commute_miles:
+            return {
+                **base,
+                "location_status": "ok",
+                "reason": f"{dist} mi ({distance_type}) from {home_location} — local field role",
+            }
+        # Far field role: check configurable threshold (e.g. > £35,000 + expenses)
+        if field_min_salary is not None:
+            is_estimate = salary_source == "aggregator_estimate"
+            salary_ok = bool(salary_min is not None and salary_min > field_min_salary and not is_estimate)
+            if salary_min is None or is_estimate:
+                return {
+                    **base,
+                    "location_status": "unknown",
+                    "reason": f"field role ({dist or '?'} mi) — confirmed salary > £{field_min_salary:,} "
+                              f"{'and expenses ' if field_requires_expenses else ''}not yet verified",
+                }
+            if not salary_ok:
+                return {
+                    **base,
+                    "location_status": "mismatch",
+                    "reason": f"field role ({dist or '?'} mi) salary_min £{int(salary_min):,} does not exceed £{field_min_salary:,}",
+                }
+        if field_requires_expenses and expenses_paid is not True:
+            return {
+                **base,
+                "location_status": "unknown",
+                "reason": f"field role ({dist or '?'} mi) — paid expenses/subsistence not confirmed",
+            }
+        if dist is not None and dist <= occasional_commute_miles:
+            return {
+                **base,
+                "location_status": "ok",
+                "reason": f"field role {dist} mi ({distance_type}) from {home_location}",
+            }
+        if location_policy == "uk_wide":
+            return {
+                **base,
+                "location_status": "caution",
+                "reason": f"uk_wide field role ({dist or '?'} mi, {distance_type}) — confirm travel/expenses",
+            }
+        return {
+            **base,
+            "location_status": "caution",
+            "reason": f"field role ({dist or '?'} mi, {distance_type}) — confirm travel & expenses",
+        }
 
     if dist is None:
-        return {"work_mode": work_mode, "distance_miles": None,
-                "location_status": "unknown",
-                "reason": "could not geocode job location — ask the user if unsure"}
+        return {
+            **base,
+            "location_status": "unknown",
+            "reason": "could not geocode job location — verify manually",
+        }
 
-    near = dist <= limit
-    if near:
-        return {"work_mode": work_mode, "distance_miles": dist, "location_status": "ok",
-                "reason": f"{dist} mi from {home_location} (within {limit_label})"}
+    # Unknown work_mode: do NOT assume occasional commute beyond daily limit!
+    if work_mode is None:
+        if dist <= daily_commute_miles:
+            return {
+                **base,
+                "location_status": "ok",
+                "reason": f"{dist} mi ({distance_type}) from {home_location} (within daily {daily_commute_miles} mi; work_mode unknown)",
+            }
+        return {
+            **base,
+            "location_status": "unknown",
+            "reason": f"{dist} mi ({distance_type}) from {home_location}, work_mode unknown — confirm remote/hybrid days",
+        }
+
+    # Hybrid: far commute requires confirmed <= 2 office days/week
+    if work_mode == "hybrid":
+        if dist <= daily_commute_miles:
+            return {
+                **base,
+                "location_status": "ok",
+                "reason": f"{dist} mi ({distance_type}) from {home_location} (within daily {daily_commute_miles} mi)",
+            }
+        if office_days_per_week is not None and office_days_per_week <= 2:
+            if dist <= occasional_commute_miles:
+                return {
+                    **base,
+                    "location_status": "ok",
+                    "reason": f"{dist} mi ({distance_type}) from {home_location}, {office_days_per_week} office day(s)/week",
+                }
+            return {
+                **base,
+                "location_status": "caution",
+                "reason": f"{dist} mi ({distance_type}) from {home_location}, {office_days_per_week} office day(s)/week — beyond {occasional_commute_miles} mi, confirm commute",
+            }
+        if office_days_per_week is not None and office_days_per_week > 2:
+            return {
+                **base,
+                "location_status": "mismatch",
+                "reason": f"{dist} mi ({distance_type}) from {home_location} with {office_days_per_week} office days/week exceeds daily {daily_commute_miles} mi",
+            }
+        # Office days not specified for hybrid beyond daily commute
+        return {
+            **base,
+            "location_status": "unknown",
+            "reason": f"hybrid {dist} mi ({distance_type}) from {home_location} — office days/week not confirmed",
+        }
+
+    # on_site (daily office)
+    if dist <= daily_commute_miles:
+        return {
+            **base,
+            "location_status": "ok",
+            "reason": f"{dist} mi ({distance_type}) from {home_location} (within daily commute {daily_commute_miles} mi)",
+        }
     if relocate_areas:
         low = (job_location or "").lower()
         if any(a.lower() in low for a in relocate_areas):
-            return {"work_mode": work_mode, "distance_miles": dist,
-                    "location_status": "ok",
-                    "reason": f"{dist} mi but in a planned relocation area"}
-    if willing_to_relocate and work_mode in ("hybrid", "on_site", "field", None):
-        return {"work_mode": work_mode, "distance_miles": dist,
-                "location_status": "caution",
-                "reason": f"{dist} mi from {home_location} — relocation required "
-                          f"(beyond {limit_label}; user is willing, confirm)"}
-    return {"work_mode": work_mode, "distance_miles": dist,
-            "location_status": "mismatch",
-            "reason": f"{dist} mi from {home_location} exceeds {limit_label} "
-                      f"and job is not remote"}
+            return {
+                **base,
+                "location_status": "ok",
+                "reason": f"{dist} mi ({distance_type}) but in a planned relocation area",
+            }
+    if willing_to_relocate:
+        return {
+            **base,
+            "location_status": "caution",
+            "reason": f"{dist} mi ({distance_type}) from {home_location} — relocation required (confirm)",
+        }
+    return {
+        **base,
+        "location_status": "mismatch",
+        "reason": f"{dist} mi ({distance_type}) from {home_location} exceeds daily commute {daily_commute_miles} mi and job is on-site",
+    }
 
 
 async def home_geo(settings: Settings, conn=None) -> dict | None:
