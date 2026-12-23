@@ -245,7 +245,8 @@ def _protocol_steps(job: dict, apply_url: str | None,
 
 async def start_application(conn: aiosqlite.Connection, settings: Settings,
                             job_id: str, cv_id: str | None = None,
-                            notes: str | None = None) -> dict:
+                            notes: str | None = None,
+                            user_confirmed: bool = False) -> dict:
     """Create (or return the existing) application with a full apply plan.
 
     Never creates a second application for a job that already has one in a
@@ -287,6 +288,51 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
             ],
             "application": existing,
         }
+
+    # Cross-row history guard: the same vacancy may already have an application
+    # on another board/agency row (same canonical URL/ID or verified evidence
+    # identity stored by migration). Never offer/start a duplicate silently.
+    cat = await db.find_applications_categorized(
+        conn, url=job.get("apply_url") or job.get("url"), title=job.get("title"),
+        company=job.get("company"), source=job.get("source"),
+        source_job_id=job.get("source_job_id"), job_id=None,
+    )
+    prior_matches = [
+        m for m in (cat.get("confirmed") or []) + (cat.get("evidence") or [])
+        if m.get("id") != (existing or {}).get("id")
+        and m.get("id") is not None
+    ]
+    blocking = [m for m in prior_matches if m.get("status") not in ("withdrawn", "failed")]
+    if blocking:
+        first = blocking[0]
+        return {
+            "ok": False,
+            "already_exists": True,
+            "prior_application": {
+                "id": first.get("id"),
+                "job_id": first.get("job_id"),
+                "status": first.get("status"),
+                "submitted_at": first.get("submitted_at"),
+                "match_reason": first.get("match_reason"),
+                "evidence_source": first.get("evidence_source"),
+                "verdict": "prior application on record — do not submit again without explicit user confirmation",
+            },
+            "prior_matches": [{
+                "id": m.get("id"), "job_id": m.get("job_id"), "status": m.get("status"),
+                "match_reason": m.get("match_reason"), "evidence_source": m.get("evidence_source"),
+            } for m in blocking[:5]],
+            "error": (
+                "A prior application for this vacancy exists on another record "
+                f"({first.get('id')}, status={first.get('status')}, "
+                f"match={first.get('match_reason')}) — do NOT submit again; "
+                "confirm with the user whether this is truly a different vacancy."
+            ),
+        }
+    if prior_matches:
+        cautions.append(
+            "Earlier failed/withdrawn attempt(s) exist for a matching vacancy: "
+            + ", ".join(f"{m.get('id')} ({m.get('status')})" for m in prior_matches[:3])
+        )
     from .cvmanager import recommend_cv
 
     import json as _json
@@ -312,6 +358,35 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
                 "error": "this listing is a paid training/course ad "
                          f"({extra.get('training_reason')}) — not a real job; "
                          "do not apply"}
+    if user_confirmed is not True:
+        return {
+            "ok": False,
+            "needs_user_permission": True,
+            "error": (
+                "Explicit user permission for THIS specific vacancy is required before an "
+                "application draft can be created. Ask the user to select and approve this "
+                "exact role, then call start_application(user_confirmed=true)."
+            ),
+            "job": {
+                "id": job.get("id"), "title": job.get("title"),
+                "company": job.get("company"),
+                "url": job.get("apply_url") or job.get("url"),
+                "location_text": job.get("location_text"),
+                "posted_at": job.get("posted_at"),
+            },
+            "history_preflight": {
+                "confirmed": [
+                    {"id": m.get("id"), "status": m.get("status"), "match_reason": m.get("match_reason")}
+                    for m in (cat.get("confirmed") or [])[:3]
+                ],
+                "evidence": [
+                    {"id": m.get("id"), "status": m.get("status"), "match_reason": m.get("match_reason")}
+                    for m in (cat.get("evidence") or [])[:3]
+                ],
+                "possible_matches": len(cat.get("possible") or []),
+            },
+            "next_action": "Ask the user to confirm this specific job; then call start_application with user_confirmed=true and the chosen cv_id.",
+        }
     loc_status = extra.get("location_status")
     if loc_status == "mismatch":
         cautions.append(
@@ -352,9 +427,15 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
     for field_key, label in (
         ("right_to_work_docs", "Right-to-work document type"),
         ("salary_expectation", "Salary expectation"),
+        ("notice_period", "Notice period"),
     ):
         if not settings.applicant.get(field_key):
-            questions_for_user.append(f"{label} is not set in config.toml — confirm before submitting if the form asks.")
+            questions_for_user.append(
+                f"{label} is not set in config.toml — ask the user before answering this screening question; do not invent it."
+            )
+    questions_for_user.append(
+        "Do not invent right-to-work, education, experience, notice-period, salary or equal-opportunities/demographic answers: use only confirmed profile values or ask the user in ONE consolidated message."
+    )
 
     app_id = await db.create_application(conn, job_id,
                                          (chosen or {}).get("id") if chosen else cv_id,
@@ -374,7 +455,7 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
         "PRE-SUBMIT CHECK: confirm employer, job title, requisition ID, attached CV filename (accounting for truncation / DOCX→PDF conversion), and review the summary screen before final Submit",
         "Write a short tailored cover letter referencing the job's key requirements (if requested)",
         "Screenshot the confirmation page (browser_screenshot)",
-        "Call record_application with status='submitted', actual_cv_id/actual_cv_filename, and the screenshot as evidence",
+        "Call record_application with status='submitted', user_confirmed=true, confirmation_text/URL, confirmed_employer, confirmed_job_title, confirmed_requisition_id if shown, actual_cv_id/actual_cv_filename, idempotency_key and evidence. If the confirmation is ambiguous/timeout -> record status pending_verification; NEVER resubmit or mark submitted.",
     ]
     protocol = statement_mod.protocol_for(job)
     criteria = statement_mod.extract_criteria(job.get("description")) if protocol else []
@@ -402,6 +483,20 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
     result["plan"]["playbook"] = PLAYBOOKS.get(method, PLAYBOOKS["website_form"])
     result["plan"]["channels"] = channels
     result["plan"]["questions_for_user"] = questions_for_user
+    result["plan"]["planned_cv"] = result["plan"].get("cv")
+    result["plan"]["history_check"] = {
+        "confirmed": [
+            {"id": m.get("id"), "job_id": m.get("job_id"), "status": m.get("status"),
+             "match_reason": m.get("match_reason")}
+            for m in (cat.get("confirmed") or [])[:5]
+        ],
+        "evidence": [
+            {"id": m.get("id"), "job_id": m.get("job_id"), "status": m.get("status"),
+             "match_reason": m.get("match_reason")}
+            for m in (cat.get("evidence") or [])[:5]
+        ],
+        "possible_count": len(cat.get("possible") or []),
+    }
     if protocol:
         result["plan"]["assessment_protocol"] = protocol
         result["plan"]["statement_plan"] = statement_mod.statement_plan(

@@ -21,7 +21,7 @@ import httpx
 
 from .config import Settings
 
-UA = "work-researcher-mcp/0.3.0 (job-search agent; contact via config)"
+UA = "work-researcher-mcp/0.3.1 (job-search agent; contact via config)"
 
 # Strong remote markers (not bare "work from home" buried in benefits).
 FULL_REMOTE_PAT = re.compile(
@@ -36,13 +36,26 @@ BENEFITS_WFH_PAT = re.compile(
     re.I | re.S,
 )
 HYBRID_PAT = re.compile(
-    r"\b(hybrid|part[\s-]remote|flexible\s+hybrid|\d\s*(?:-\s*\d\s*)?days?\s*(?:a|per)\s*week\s*(?:in(?:\s+the)?\s+)?office|"
-    r"\d\s*days?\s*(?:in\s+)?office|mixed\s+(?:home|office)|on[\s-]?site\s+\d\s*days?)\b",
+    r"\b(hybrid|part[\s-]remote|flexible\s+hybrid|[1-4]\s*(?:-\s*[1-4]\s*)?days?\s*(?:a|per)\s*week\s*(?:in(?:\s+the)?\s+)?(?:office|studio)|"
+    r"[1-4]\s*days?\s*(?:in\s+)?office|mixed\s+(?:home|office)|on[\s-]?site\s+[1-4]\s*days?)\b",
+    re.I,
+)
+# "based from our office ... could also support remote working" is a hybrid /
+# office-first arrangement needing confirmation, NEVER fully remote.
+OFFICE_WITH_REMOTE_PAT = re.compile(
+    r"\b(?:based\s+from|based\s+in|office[\s-]?based|from\s+our)[^.]{0,90}"
+    r"\b(?:could\s+also\s+support|may\s+also\s+support|can\s+also\s+support|support|allow(?:s)?|some)\b[^.]{0,40}"
+    r"\b(?:remote\s+working|working\s+remotely|work\s+from\s+home|home\s+working)\b",
     re.I,
 )
 OFFICE_DAYS_RE = re.compile(
-    r"\b(\d)(?:\s*(?:-|to)\s*(\d))?\s*days?\s*(?:a|per)\s*week\s*(?:in(?:\s+the)?\s+)?(?:office|on[\s-]?site)\b",
+    r"\b(\d)(?:\s*(?:-|to|–)\s*(\d))?\s*days?\s*(?:a|per)\s*week\s*(?:in(?:\s+the)?\s+)?(?:office|on[\s-]?site|studio)\b",
     re.I,
+)
+OFFICE_DAYS_EXTRA = (
+    re.compile(r"\b(\d)(?:\s*(?:-|to|–)\s*(\d))?\s*(?:office|studio|onsite|on[\s-]?site)\s+days?\s*(?:a|per)?\s*week\b", re.I),
+    re.compile(r"\b(?:office|studio)\s+days?\s*[:=]\s*(\d)(?:\s*(?:-|–)\s*(\d))?\b", re.I),
+    re.compile(r"\b(\d)\s*(?:-|to|–)\s*(\d)\s*days?\s*(?:a|per)\s*week\s*(?:in|at)\s*(?:the\s+)?(?:office|studio)\b", re.I),
 )
 ONSITE_PAT = re.compile(
     r"\b(on[\s-]?site|office[\s-]?based|site[\s-]?based|in[\s-]?person|"
@@ -52,8 +65,9 @@ ONSITE_PAT = re.compile(
 FIELD_PAT = re.compile(
     r"\b(field[\s-]?based|site\s+walk|site\s+visits?|fieldwork|"
     r"field\s+engineer|field\s+geologist|site\s+investigation|"
-    r"ground\s+investigation|travel(?:ling)?\s+(?:across|throughout|uk[\s-]?wide)|"
-    r"peripatetic|uk[\s-]?wide\s+travel|overnight\s+stays?)\b",
+    r"ground\s+investigation|travel(?:ling)?\s+(?:across|throughout|uk[\s-]?wide|nationwide)|"
+    r"nationwide\s+travel|travel\s+nationwide|"
+    r"peripatetic|uk[\s-]?wide\s+travel|overnight\s+stays?|working\s+away)\b",
     re.I,
 )
 EXPENSES_PAT = re.compile(
@@ -82,7 +96,7 @@ def classify_work_mode(title: str | None, description: str | None) -> str | None
     if not text:
         return None
 
-    has_hybrid = bool(HYBRID_PAT.search(text))
+    has_hybrid = bool(HYBRID_PAT.search(text) or OFFICE_WITH_REMOTE_PAT.search(text))
     has_field = bool(FIELD_PAT.search(text))
     has_onsite = bool(ONSITE_PAT.search(text))
     has_full_remote = bool(FULL_REMOTE_PAT.search(text))
@@ -99,10 +113,16 @@ def classify_work_mode(title: str | None, description: str | None) -> str | None
         if has_field:
             return "hybrid"
         return "remote"
+    explicit_onsite = bool(
+        re.search(r"\bon-site\b", text, re.I)
+        or re.search(r"\b(office[\s-]?based|5\s*days?\s*(?:in\s+)?office)\b", text, re.I)
+    )
+    if re.search(r"\bfield\b", t, re.I) and not explicit_onsite:
+        return "field"
+    if has_onsite and (explicit_onsite or not has_field):
+        return "on_site"
     if has_field:
         return "field"
-    if has_onsite:
-        return "on_site"
     if has_generic_remote and not re.search(r"\b(occasional|ad[\s-]?hoc|benefit|perk)\b.{0,20}\b(remote|wfh|work\s+from\s+home)\b", d_no_benefits, re.I):
         return "remote"
     return None
@@ -112,11 +132,14 @@ def extract_office_days(description: str | None) -> int | None:
     """Return max required office days/week if explicitly stated, else None."""
     if not description:
         return None
-    m = OFFICE_DAYS_RE.search(description)
-    if not m:
-        return None
-    hi = m.group(2) or m.group(1)
-    return int(hi)
+    candidates = []
+    for pat in (OFFICE_DAYS_RE, *OFFICE_DAYS_EXTRA):
+        m = pat.search(description)
+        if m:
+            vals = [int(g) for g in m.groups() if g and str(g).isdigit()]
+            if vals:
+                candidates.append(max(vals))
+    return max(candidates) if candidates else None
 
 
 def has_paid_expenses(description: str | None) -> bool | None:
@@ -243,6 +266,7 @@ def evaluate_location(
     expenses_paid: bool | None = None,
     field_min_salary: int | None = None,
     field_requires_expenses: bool = False,
+    max_office_days_far: int = 2,
 ) -> dict:
     """Evaluate candidate location suitability.
 
@@ -354,7 +378,7 @@ def evaluate_location(
                 "location_status": "ok",
                 "reason": f"{dist} mi ({distance_type}) from {home_location} (within daily {daily_commute_miles} mi)",
             }
-        if office_days_per_week is not None and office_days_per_week <= 2:
+        if office_days_per_week is not None and office_days_per_week <= max_office_days_far:
             if dist <= occasional_commute_miles:
                 return {
                     **base,
@@ -366,7 +390,7 @@ def evaluate_location(
                 "location_status": "caution",
                 "reason": f"{dist} mi ({distance_type}) from {home_location}, {office_days_per_week} office day(s)/week — beyond {occasional_commute_miles} mi, confirm commute",
             }
-        if office_days_per_week is not None and office_days_per_week > 2:
+        if office_days_per_week is not None and office_days_per_week > max_office_days_far:
             return {
                 **base,
                 "location_status": "mismatch",

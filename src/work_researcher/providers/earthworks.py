@@ -97,6 +97,26 @@ def _posting_to_card(p: dict) -> JobCard:
     )
 
 
+# The site's WAF disconnects Chrome/131 and non-browser UAs without a response
+# (verified 2026-12-23); Firefox 128 works over HTTP/2 and HTTP/1.1.
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) "
+    "Gecko/20100101 Firefox/128.0"
+)
+
+
+def _http2_available() -> bool:
+    """HTTP/2 is optional at runtime even though h2 is a declared dependency.
+
+    A minimal/clean environment must still return live results over HTTP/1.1
+    instead of failing every search with an ImportError."""
+    try:
+        import h2  # noqa: F401
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 async def fetch(query: SearchQuery, cfg: dict) -> list[JobCard]:
     import httpx
 
@@ -149,28 +169,39 @@ async def fetch(query: SearchQuery, cfg: dict) -> list[JobCard]:
                 break
 
     # Bounded single retry (HTTP/1.1 fallback) on connection reset/disconnect.
+    use_h2 = _http2_available()
     for attempt in range(2):
         try:
             async with httpx.AsyncClient(
                 headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "User-Agent": BROWSER_UA,
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Accept-Language": "en-GB,en;q=0.9",
                 },
                 follow_redirects=True,
-                http2=(attempt == 0),
+                http2=(attempt == 0 and use_h2),
                 timeout=httpx.Timeout(12.0),
             ) as client:
                 await _scan_with_client(client)
             break
         except ProviderSkip:
             raise
-        except (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadTimeout) as exc:
+        except (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadTimeout,
+                httpx.ConnectTimeout, httpx.WriteError, httpx.ProtocolError) as exc:
             if attempt == 1:
                 raise ProviderSkip(
                     f"earthworks connection reset ({type(exc).__name__}) — check {BASE} manually in browser",
                     status="blocked",
                 ) from exc
+        except ImportError as exc:
+            # Defensive: if an old environment requests HTTP/2 before _http2_available
+            if attempt == 0:
+                use_h2 = False
+                continue
+            raise ProviderSkip(
+                f"earthworks HTTP/2 dependency unavailable ({exc}) — check {BASE} manually in browser",
+                status="blocked",
+            ) from exc
 
     cards = list(collected.values())
     if not cards:

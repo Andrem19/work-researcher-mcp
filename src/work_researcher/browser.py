@@ -26,13 +26,14 @@ from pathlib import Path
 from .config import Settings
 
 _TAGGER_JS = r"""
-() => {
+(offset = 0) => {
   const sel = 'a[href], button, input, select, textarea, [role="button"], '
             + '[role="link"], [role="tab"], [role="checkbox"], [role="radio"], '
             + '[role="dialog"], [role="listbox"], [role="option"], '
             + '[contenteditable="true"], [onclick]';
   const els = Array.from(document.querySelectorAll(sel));
   const out = [];
+  let nextRef = offset;
   const visible = (el) => {
     // file inputs are ALWAYS included even when display:none — boards hide
     // them behind custom buttons and uploads must reach them directly
@@ -45,8 +46,11 @@ _TAGGER_JS = r"""
   };
   els.forEach((el) => {
     if (!visible(el)) return;
-    const n = out.length;
-    el.setAttribute('data-wr-n', String(n));
+    let n = parseInt(el.getAttribute('data-wr-n') || '', 10);
+    if (!Number.isFinite(n)) {
+      n = nextRef++;
+      el.setAttribute('data-wr-n', String(n));
+    }
     const name = (el.getAttribute('aria-label') || el.getAttribute('placeholder')
       || el.innerText || el.value || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 80);
     out.push({
@@ -59,7 +63,7 @@ _TAGGER_JS = r"""
         : undefined,
     });
   });
-  return {url: location.href, title: document.title, elements: out};
+  return {url: location.href, title: document.title, elements: out, next_ref: nextRef};
 }
 """
 
@@ -112,7 +116,7 @@ _FORM_JS = r"""
 
 
 _MODAL_TAGGER_JS = r"""
-() => {
+(offset = 0) => {
   // Modal element numbers must be the only active namespace. Without clearing
   // the background page, browser_set(0) can resolve the first page field with
   // data-wr-n="0" instead of the modal control the agent just observed.
@@ -136,6 +140,7 @@ _MODAL_TAGGER_JS = r"""
             + '[role="option"], a[href], [contenteditable="true"]';
   const els = Array.from(visibleDialog.querySelectorAll(sel));
   const out = [];
+  let nextRef = offset;
   els.forEach((el) => {
     const isFileInput = el.tagName === 'INPUT' && el.type === 'file';
     if (!isFileInput) {
@@ -145,8 +150,11 @@ _MODAL_TAGGER_JS = r"""
       if (r.width === 0 && r.height === 0
           && el.tagName !== 'INPUT' && el.tagName !== 'SELECT') return;
     }
-    const n = out.length;
-    el.setAttribute('data-wr-n', String(n));
+    let n = parseInt(el.getAttribute('data-wr-n') || '', 10);
+    if (!Number.isFinite(n)) {
+      n = nextRef++;
+      el.setAttribute('data-wr-n', String(n));
+    }
     const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder')
       || el.innerText || el.value || el.title || '').trim()
       .replace(/\s+/g, ' ').slice(0, 90);
@@ -164,9 +172,21 @@ _MODAL_TAGGER_JS = r"""
   const q = (visibleDialog.innerText || '')
     .replace(/\s+/g, ' ').trim().slice(0, 600);
   return {url: location.href, title: document.title,
-          modal_question: q, elements: out};
+          modal_question: q, elements: out, next_ref: nextRef};
 }
 """
+
+
+def candidate_browser_channels(configured: str | None,
+                               platform_name: str | None = None) -> list[str | None]:
+    """Ordered Playwright channels for the current OS/config (no hardcoded paths)."""
+    plat = platform_name if platform_name is not None else os.name
+    ch = str(configured or "").strip()
+    if not ch or ch.lower() == "auto":
+        if plat == "nt":
+            return ["msedge", "chrome", None]
+        return [None, "chrome", "msedge"]
+    return [ch, None]
 
 
 class BrowserError(RuntimeError):
@@ -182,6 +202,8 @@ class BrowserSession:
         self._lock = asyncio.Lock()
         self._last_click = 0.0  # popups are adopted only right after a click
         self._trace_path: Path | None = None
+        self._ref_frames: dict[int, Any] = {}
+        self._next_ref: int = 0
 
     @property
     def running(self) -> bool:
@@ -203,13 +225,7 @@ class BrowserSession:
                 self._pw = await async_playwright().start()
             headless = self.settings.browser.get("headless", False) if headless is None else headless
             configured_channel = str(self.settings.browser.get("channel", "") or "").strip()
-            if not configured_channel or configured_channel.lower() == "auto":
-                if os.name == "nt":
-                    candidate_channels: list[str | None] = ["msedge", "chrome", None]
-                else:
-                    candidate_channels = [None, "chrome", "msedge"]
-            else:
-                candidate_channels = [configured_channel, None]
+            candidate_channels = candidate_browser_channels(configured_channel)
             self.settings.browser_profile_dir.mkdir(parents=True, exist_ok=True)
             launch = dict(
                 user_data_dir=str(self.settings.browser_profile_dir),
@@ -321,19 +337,47 @@ class BrowserSession:
     async def _snap(self, text_chars: int = 0, focus: str | None = None,
                     filter_text: str | None = None) -> dict:
         page = self._active()
-        data = None
-        for attempt in range(3):
-            try:
-                data = await page.evaluate(_TAGGER_JS)
-                break
-            except Exception as exc:  # noqa: BLE001
-                msg = str(exc)
-                if attempt == 2 or not (
-                        "destroyed" in msg or "Target closed" in msg
-                        or "Execution context" in msg):
-                    raise
-                await page.wait_for_timeout(1200)
-        elements = data["elements"]
+        collected: list[dict] = []
+        ref_map: dict[int, Any] = {}
+        meta: dict = {"url": page.url, "title": ""}
+        for frame in self._page_frames(page):
+            data = None
+            for attempt in range(2):
+                try:
+                    data = await frame.evaluate(_TAGGER_JS, self._next_ref)
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    msg = str(exc)
+                    if attempt == 1 or not (
+                            "destroyed" in msg or "Target closed" in msg
+                            or "Execution context" in msg or "detached" in msg.lower()):
+                        data = None
+                        break
+                    try:
+                        await page.wait_for_timeout(150)
+                    except Exception:  # noqa: BLE001
+                        pass
+            if not isinstance(data, dict):
+                continue
+            nr = data.get("next_ref")
+            if isinstance(nr, int) and nr > self._next_ref:
+                self._next_ref = nr
+            if frame == page.main_frame:
+                meta["url"] = data.get("url") or meta["url"]
+                meta["title"] = data.get("title") or meta["title"]
+            for el in data.get("elements") or []:
+                if len(collected) >= 180:
+                    break
+                n = el.get("n")
+                if not isinstance(n, int):
+                    n = len(collected)
+                    el["n"] = n
+                el["frame_url"] = str(data.get("url") or "")
+                ref_map[n] = frame
+                collected.append(el)
+        data = meta
+        elements = collected
+        self._ref_frames = ref_map
         if focus:
             groups = {
                 "inputs": {"input", "select", "textarea"},
@@ -348,13 +392,42 @@ class BrowserSession:
             elements = [e for e in elements
                         if low in (e.get("name") or "").lower()
                         or low in (e.get("value") or "").lower()]
-        data["elements"] = elements[:140]
+        data["elements"] = elements[:180]
+        data["frame_count"] = len(self._page_frames(page))
         if text_chars:
-            text = await page.evaluate(
-                "() => (document.body.innerText || '').replace(/\\s+/g, ' ')"
-            )
-            data["text"] = text[:text_chars]
+            try:
+                text = await page.main_frame.evaluate(
+                    "() => (document.body.innerText || '').replace(/\\s+/g, ' ')"
+                )
+            except Exception:  # noqa: BLE001
+                text = ""
+            # Include frame text when content lives inside an iframe.
+            frame_texts = []
+            for frame in self._page_frames(page):
+                if frame == page.main_frame:
+                    continue
+                try:
+                    ft = await frame.evaluate(
+                        "() => (document.body && document.body.innerText || '').replace(/\\s+/g, ' ')"
+                    )
+                    if ft and ft.strip():
+                        frame_texts.append(ft.strip())
+                except Exception:  # noqa: BLE001
+                    continue
+            full_text = " ".join([text] + frame_texts).strip()
+            data["text"] = full_text[:text_chars]
         return data
+
+    def _page_frames(self, page) -> list:
+        frames = []
+        try:
+            frames.append(page.main_frame)
+            for f in page.frames:
+                if f is not page.main_frame and not f.is_detached():
+                    frames.append(f)
+        except Exception:  # noqa: BLE001
+            pass
+        return frames
 
     # ------------------------------------------------------------- actions ----
     async def open(self, url: str, headless: bool | None = None) -> dict:
@@ -385,7 +458,30 @@ class BrowserSession:
         confirmation dialogs). Hidden templates (display:none 'Session
         expired' etc.) are filtered out by visibility checks."""
         page = self._active()
-        data = await page.evaluate(_MODAL_TAGGER_JS)
+        data: dict = {"url": page.url, "title": "", "elements": [], "modal_question": ""}
+        ref_map: dict[int, Any] = {}
+        for frame in self._page_frames(page):
+            try:
+                fdata = await frame.evaluate(_MODAL_TAGGER_JS, self._next_ref)
+            except Exception:  # noqa: BLE001
+                continue
+            nr = fdata.get("next_ref")
+            if isinstance(nr, int) and nr > self._next_ref:
+                self._next_ref = nr
+            els = fdata.get("elements") or []
+            if not els:
+                continue
+            for el in els:
+                n = el.get("n")
+                if isinstance(n, int):
+                    ref_map[n] = frame
+            data["elements"].extend(els)
+            data["modal_question"] = fdata.get("modal_question") or data["modal_question"]
+            data["url"] = fdata.get("url") or data["url"]
+            data["title"] = fdata.get("title") or data["title"]
+            if data["elements"]:
+                break
+        self._ref_frames = ref_map
         elements = data["elements"]
         if filter_text:
             low = filter_text.lower()
@@ -405,13 +501,7 @@ class BrowserSession:
         page = self._active()
         tag = ""
         if isinstance(ref, int):
-            el = page.locator(f'[data-wr-n="{ref}"]')
-            if await el.count() == 0:
-                raise BrowserError(
-                    f"element #{ref} not found — the page changed; the snapshot "
-                    "returned by your last action has fresh numbers"
-                )
-            el = el.first
+            el = await self._locate(ref)
             tag = (await el.evaluate("e => e.tagName.toLowerCase()")) or ""
             typ = (await el.get_attribute("type") or "").lower()
         else:
@@ -434,23 +524,63 @@ class BrowserSession:
     async def _locate(self, ref: int | str):
         page = self._active()
         if isinstance(ref, int):
-            el = page.locator(f'[data-wr-n="{ref}"]')
-            if await el.count() == 0:
-                raise BrowserError(
-                    f"element #{ref} not found — the page changed; the snapshot "
-                    "returned by your last action has fresh numbers"
-                )
-            return el.first
+            mapped = self._ref_frames.get(ref)
+            frames = []
+            if mapped is not None and not mapped.is_detached():
+                frames.append(mapped)
+            for frame in self._page_frames(page):
+                if frame not in frames:
+                    frames.append(frame)
+            for frame in frames:
+                try:
+                    el = frame.locator(f'[data-wr-n="{ref}"]')
+                    if await el.count() > 0:
+                        return el.first
+                except Exception:  # noqa: BLE001
+                    continue
+            available = await self._describe_file_inputs()
+            raise BrowserError(
+                f"element #{ref} not found — the page/DOM changed or a popup/tab/iframe "
+                "navigated; take a fresh snapshot (browser_snapshot or the fresh snapshot "
+                "returned by the last action) and use its new ref. "
+                + (f"File inputs available: {available}" if available else "")
+            )
         return page.locator(ref).first
+
+    async def _describe_file_inputs(self) -> list[dict]:
+        page = self._active()
+        out: list[dict] = []
+        for frame in self._page_frames(page):
+            try:
+                loc = frame.locator('input[type="file"]')
+                count = await loc.count()
+                for i in range(min(count, 6)):
+                    el = loc.nth(i)
+                    info = await el.evaluate(
+                        "e => ({ref: e.getAttribute('data-wr-n'), id: e.id || null, "
+                        "name: e.name || null, hidden: e.offsetParent === null, "
+                        "accept: e.accept || null})"
+                    )
+                    info["frame_url"] = frame.url
+                    out.append(info)
+            except Exception:  # noqa: BLE001
+                continue
+        return out
 
     async def click(self, ref: int | str, timeout_ms: int | None = None) -> dict:
         import time as _time
 
         el = await self._locate(ref)
         self._last_click = _time.monotonic()
+        old_page = self._page
         await el.click(timeout=timeout_ms)
+        if self._page is not None and self._page is not old_page:
+            try:
+                await self._page.wait_for_load_state("domcontentloaded", timeout=5000)
+            except Exception:  # noqa: BLE001
+                pass
         await self._settle()
-        return await self._snap()
+        return await self._snap(text_chars=400)
 
     async def fill(self, ref: int | str, value: str, snapshot_after: bool = True) -> dict:
         el = await self._locate(ref)
@@ -478,44 +608,161 @@ class BrowserSession:
         await (el.check() if state else el.uncheck())
         return await self._snap()
 
-    async def upload(self, ref: int | str, file_path: str) -> dict:
-        """Attach a local file. Works two ways, in order:
-        1. DIRECT set on input[type=file] via Playwright set_input_files —
-           works even when the input is HIDDEN (Totaljobs/StepStone style);
-           no native file chooser is involved.
-        2. Fallback: click the element and catch the native file chooser.
-        """
-        page = self._active()
-        p = Path(file_path)
+    def _validate_upload_file(self, file_path: str) -> tuple[Path, dict]:
+        """Validate ONE concrete allowed local file (never a directory)."""
+        import hashlib
+
+        p = Path(file_path).expanduser()
         if not p.exists():
             raise BrowserError(f"file not found: {file_path}")
+        if not p.is_file():
+            raise BrowserError(
+                f"refusing to upload non-regular path (directory/accepted: {file_path}); "
+                "specify ONE concrete CV/cover-letter file, not a folder"
+            )
+        ext = p.suffix.lower()
+        allowed = {".docx", ".pdf", ".doc", ".txt", ".rtf", ".odt"}
+        if ext not in allowed:
+            raise BrowserError(
+                f"unsupported upload file type '{ext or '(no extension)'}' for {p.name}; "
+                f"allowed: {', '.join(sorted(allowed))}"
+            )
+        size = p.stat().st_size
+        if size <= 0:
+            raise BrowserError(f"refusing empty file: {p.name}")
+        if size > 25 * 1024 * 1024:
+            raise BrowserError(f"file too large ({size} bytes > 25MB): {p.name}")
+        roots: list[Path] = []
+        for base in (self.settings.cv_dir, self.settings.data_dir):
+            try:
+                roots.append(Path(base).resolve())
+            except Exception:  # noqa: BLE001
+                continue
+        try:
+            resolved = p.resolve()
+        except Exception as exc:  # noqa: BLE001
+            raise BrowserError(f"cannot resolve file path {file_path}: {exc}") from None
+        if roots and not any(resolved == r or r in resolved.parents for r in roots):
+            raise BrowserError(
+                f"file {p.name} is outside the allowed local directories "
+                f"({', '.join(str(r) for r in roots)}); keep documents in the profile CV/data folder and retry"
+            )
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        return p, {"filename": p.name, "size": size, "sha256": digest}
+
+    async def _file_states(self) -> list[dict]:
+        page = self._active()
+        states: list[dict] = []
+        for frame in self._page_frames(page):
+            try:
+                items = await frame.evaluate(
+                    """() => Array.from(document.querySelectorAll('input[type=file]')).map(e => ({
+                        ref: e.getAttribute('data-wr-n'),
+                        id: e.id || null, name: e.name || null,
+                        accept: e.accept || null,
+                        files: Array.from(e.files || []).map(f => ({name: f.name, size: f.size}))
+                    }))"""
+                )
+                for item in items or []:
+                    item["frame_url"] = frame.url
+                    states.append(item)
+            except Exception:  # noqa: BLE001
+                continue
+        return states
+
+    async def upload(self, ref: int | str, file_path: str) -> dict:
+        """Attach ONE concrete allowed local file and verify it was accepted by
+        a real file input. Order:
+        1. direct set_input_files on input[type=file] (hidden inputs work);
+        2. click the target (button) and catch the native file chooser;
+        3. only if exactly one file input exists in the tab/frames, use it once.
+        The result includes `upload` {ok, confirmed, filename, sha256, method,
+        input_files}; failures are diagnosable and bounded (no blind retry loop)."""
+        page = self._active()
+        p, meta = self._validate_upload_file(file_path)
         el = await self._locate(ref)
+        target_frame = None
+        if isinstance(ref, int):
+            target_frame = self._ref_frames.get(ref)
+        if target_frame is None or target_frame.is_detached():
+            target_frame = page.main_frame
         is_file_input = False
         try:
             is_file_input = await el.evaluate(
-                "e => e.tagName === 'INPUT' && (e.type === 'file')")
-        except Exception:  # noqa: BLE001 - element may not support evaluate
+                "e => e.tagName === 'INPUT' && (e.type === 'file')"
+            )
+        except Exception:  # noqa: BLE001
             is_file_input = False
+
+        method = None
         if is_file_input:
             await el.set_input_files(str(p))
-            await self._settle()
-            return await self._snap()
-        # fallback: click → native chooser
-        try:
-            async with page.expect_file_chooser(timeout=8000) as fc_info:
-                await el.click()
-            chooser = await fc_info.value
-            await chooser.set_files(str(p))
-        except Exception:  # noqa: BLE001 - last resort: first file input on page
-            inputs = page.locator('input[type="file"]')
-            count = await inputs.count()
-            if count == 0:
-                raise BrowserError(
-                    "no file chooser and no input[type=file] on the page — "
-                    "open the upload dialog first, then retry") from None
-            await inputs.first.set_input_files(str(p))
+            method = "set_input_files"
+        else:
+            chooser_error = None
+            try:
+                async with page.expect_file_chooser(timeout=5000) as fc_info:
+                    await el.click()
+                chooser = await fc_info.value
+                await chooser.set_files(str(p))
+                method = "file_chooser"
+            except Exception as exc:  # noqa: BLE001
+                chooser_error = exc
+            if method is None:
+                states = await self._file_states()
+                if len(states) != 1:
+                    raise BrowserError(
+                        f"could not open a file chooser for element #{ref} "
+                        f"({type(chooser_error).__name__ if chooser_error else 'no chooser'}); "
+                        f"file inputs available: {states or 'none'}. Take a fresh snapshot and target "
+                        "the exact input[type=file]; if the portal needs a native/manual dialog, stop and ask the user."
+                    )
+                # Use the single available input in its own frame.
+                target_frame = None
+                for frame in self._page_frames(page):
+                    try:
+                        loc = frame.locator('input[type="file"]')
+                        if await loc.count() == 1:
+                            await loc.first.set_input_files(str(p))
+                            target_frame = frame
+                            method = "single_file_input_fallback"
+                            break
+                    except Exception:  # noqa: BLE001
+                        continue
+                if method is None:
+                    raise BrowserError(
+                        "file input disappeared before upload could be attached; take a fresh snapshot and retry"
+                    )
+
         await self._settle()
-        return await self._snap()
+        states = await self._file_states()
+        matched = [
+            s for s in states
+            if any(f.get("name") == p.name and int(f.get("size") or 0) == meta["size"] for f in s.get("files") or [])
+        ]
+        if not matched:
+            raise BrowserError(
+                f"upload NOT confirmed for {p.name}: no file input reports the expected file/size. "
+                f"Inputs now: {states or 'none'}. Refresh the snapshot; if the page reset the input, retry once with the fresh ref."
+            )
+        snap = await self._snap()
+        snap["upload"] = {
+            "ok": True,
+            "confirmed": True,
+            "method": method,
+            "filename": p.name,
+            "size": meta["size"],
+            "sha256": meta["sha256"],
+            "input_files": matched[0].get("files") or [],
+            "input_ref": matched[0].get("ref"),
+            "input_id": matched[0].get("id"),
+            "frame_url": matched[0].get("frame_url"),
+            "message": (
+                f"File '{p.name}' attached and verified in the upload control "
+                "(name+size confirmed); do not upload it again."
+            ),
+        }
+        return snap
 
     async def press(self, key: str) -> dict:
         page = self._active()
@@ -523,15 +770,50 @@ class BrowserSession:
         await self._settle()
         return await self._snap()
 
-    async def wait(self, seconds: float | None = None, text: str | None = None,
-                   text_gone: str | None = None) -> dict:
+    async def _wait_text(self, needle: str, *, gone: bool = False, timeout_ms: int = 10000) -> None:
         page = self._active()
+        deadline = asyncio.get_running_loop().time() + timeout_ms / 1000.0
+        while True:
+            found = False
+            for frame in self._page_frames(page):
+                try:
+                    found = bool(await frame.evaluate(
+                        "(t) => !!((document.body && document.body.innerText) || '').includes(t)",
+                        needle,
+                    ))
+                    if found:
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+            if found != gone:
+                return
+            if asyncio.get_running_loop().time() >= deadline:
+                raise BrowserError(
+                    f"timed out after {timeout_ms}ms waiting for text "
+                    f"{needle!r} to {'disappear' if gone else 'appear'}"
+                )
+            await asyncio.sleep(0.08)
+
+    async def wait(self, seconds: float | None = None, text: str | None = None,
+                   text_gone: str | None = None, selector: str | None = None,
+                   url_contains: str | None = None, state: str = "visible",
+                   timeout_ms: int = 10000) -> dict:
+        """Targeted state wait (text/selector/url) -> fresh snapshot.
+
+        Prefer state waits (text/selector/url_contains) over fixed seconds.
+        `seconds` remains only for short legacy pacing when no state is observable."""
+        page = self._active()
+        timeout_ms = max(500, min(int(timeout_ms), 30000))
+        if selector:
+            await page.wait_for_selector(selector, state=state, timeout=timeout_ms)
+        if url_contains:
+            await page.wait_for_url(f"**/*{url_contains}*", timeout=timeout_ms)
+        if text:
+            await self._wait_text(text, gone=False, timeout_ms=timeout_ms)
+        if text_gone:
+            await self._wait_text(text_gone, gone=True, timeout_ms=timeout_ms)
         if seconds:
             await page.wait_for_timeout(int(seconds * 1000))
-        if text:
-            await page.wait_for_selector(f"text={text}", timeout=30000)
-        if text_gone:
-            await page.wait_for_selector(f"text={text_gone}", state="detached", timeout=30000)
         return await self._snap(text_chars=400)
 
     async def screenshot(self, name: str | None = None, full_page: bool = False) -> dict:

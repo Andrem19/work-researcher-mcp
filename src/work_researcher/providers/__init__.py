@@ -20,16 +20,46 @@ REGISTRY: dict[str, str] = {
     "findajob": "work_researcher.providers.govuk_workhub",
 }
 
+# Browser-only / restricted boards are part of the coverage contract even
+# though the HTTP server does not fetch them itself. They get an explicit
+# status per search_id; the agent performs the browser pass with browser_* tools.
+BROWSER_BOARDS: dict[str, dict[str, str]] = {
+    "indeed": {
+        "status": "browser_required",
+        "fallback": "browser_open https://uk.indeed.com/jobs?q=<keywords>&l=<location> → scrape cards → submit_job_observations(search_id=...)",
+    },
+    "cv-library": {
+        "status": "browser_required",
+        "fallback": "browser_open https://www.cv-library.co.uk/search-jobs?keywords=<keywords> → submit_job_observations(search_id=...)",
+    },
+    "glassdoor": {
+        "status": "browser_required",
+        "fallback": "browser_open https://www.glassdoor.co.uk → select UK country/region → search → submit_job_observations(search_id=...)",
+    },
+    "linkedin": {
+        "status": "skipped_by_domain",
+        "fallback": "LinkedIn ToS restrict automated applying; manual/read-only links via submit_job_observations only",
+    },
+}
+
+# Sources whose prior failure must not be re-requested for every synonym in the
+# same search_id run (prevents repeated blocked/not-configured HTTP calls).
+NON_RETRYABLE_PRIOR = frozenset({
+    "blocked", "browser_required", "not_configured", "skipped_by_domain",
+})
+
 BROWSER_ONLY_NOTES = {
     "indeed": "Indeed blocks non-browser clients. Use the harness browser "
               "(or work-researcher browser tools) and submit_job_observations.",
     "cv-library": "CV-Library blocks non-browser clients. Same as Indeed.",
     "linkedin": "LinkedIn aggressively blocks automation and its ToS forbid it. "
                 "Manual or careful browser use only.",
-    "glassdoor": "Glassdoor blocks non-browser clients. Browser only.",
-    "findajob": "GOV.UK Work Hub (jobs.service.gov.uk/jobs) renders results as "
-                "a JS SPA — HTTP returns a shell. Search with browser_open → "
-                "fill keywords input (id=keywordsInput) → Search → run the "
+    "glassdoor": "Glassdoor blocks non-browser clients. Browser only — select the UK "
+                 "country/region (default may be US → 0 results); never bypass CAPTCHA/paywall.",
+    "findajob": "GOV.UK Work Hub (jobs.service.gov.uk/jobs/search?keywords=...) renders results as "
+                "a JS SPA — HTTP returns a shell. Search with browser_open on "
+                "https://www.jobs.service.gov.uk/jobs/search?keywords=<query>&locationId=&location=<place> "
+                "(or open /jobs, fill #keywordsInput, click Search) → run the "
                 "SCRAPE_LINKS_JS from providers/govuk_workhub.py via "
                 "browser_eval → submit_job_observations. Filters: "
                 "REMOTE/ONSITE/HYBRID/FIELD_BASED checkboxes map to work_mode. "
@@ -38,6 +68,40 @@ BROWSER_ONLY_NOTES = {
                 "host its own application form). Login: GOV.UK One Login "
                 "(email + confirmation code, NOT Google SSO).",
 }
+
+
+def _method_for(name: str, settings: Settings) -> str:
+    if name == "reed":
+        return "api" if settings.secret("reed", "api_key") else "html"
+    if name in ("adzuna", "jooble"):
+        return "api"
+    if name == "earthworks":
+        return "html"
+    if name in ("findajob",) or name in BROWSER_BOARDS:
+        return "browser"
+    return "html"
+
+
+def _fallback_for(name: str, query: SearchQuery) -> str | None:
+    if name in BROWSER_BOARDS:
+        return BROWSER_BOARDS[name]["fallback"]
+    if name == "findajob":
+        from .govuk_workhub import search_url
+
+        return (
+            "browser_open "
+            + search_url(query.query, query.location)
+            + " → extract job links → submit_job_observations(search_id=...)"
+        )
+    if name == "totaljobs":
+        from ..textutils import slugify
+
+        loc = query.location.strip()
+        suffix = f"-in-{slugify(loc)}" if loc and loc.upper() not in ("UK", "UNITED KINGDOM") else ""
+        return f"browser_open https://www.totaljobs.com/jobs/{slugify(query.query)}{suffix} → submit_job_observations(search_id=...)"
+    if name == "earthworks":
+        return "browser_open https://www.earthworks-jobs.com/ → submit_job_observations(search_id=...)"
+    return None
 
 
 def provider_modules(settings: Settings) -> dict[str, Any]:
@@ -52,22 +116,52 @@ def provider_modules(settings: Settings) -> dict[str, Any]:
     return out
 
 
-async def run_search(settings: Settings, params_dict: dict[str, Any]) -> tuple[dict[str, list[JobCard]], list[ProviderReport]]:
-    """Run all enabled providers in parallel with per-provider timeout."""
+async def run_search(
+    settings: Settings,
+    params_dict: dict[str, Any],
+    prior_reports: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, list[JobCard]], list[ProviderReport]]:
+    """Run all enabled providers in parallel with per-provider timeout.
+
+    `prior_reports` (provider -> last report in this search_id) prevents
+    repeating blocked/not-configured/browser-required sources for every synonym.
+    """
     query = SearchQuery(params_dict)
     modules = provider_modules(settings)
     requested = params_dict.get("sources")
-    if requested:
-        requested_l = {s.lower() for s in requested}
+    requested_l = {s.lower() for s in requested} if requested else None
+    if requested_l:
         modules = {k: v for k, v in modules.items() if k in requested_l}
+    prior_reports = prior_reports or {}
 
     async def _run_one(name: str, mod) -> tuple[str, list[JobCard], ProviderReport]:
         start = time.monotonic()
+        method = _method_for(name, settings)
+        fallback = _fallback_for(name, query)
+        prior = prior_reports.get(name)
+        if isinstance(prior, dict) and prior.get("status") in NON_RETRYABLE_PRIOR:
+            rep = ProviderReport(
+                provider=name,
+                ok=bool(prior.get("ok", False)),
+                status=str(prior.get("status")),
+                jobs=int(prior.get("jobs") or 0),
+                new_jobs=0,
+                error=prior.get("error"),
+                fetched_url=prior.get("fetched_url"),
+                duration_ms=0,
+                method=str(prior.get("method") or method),
+                query=query.query,
+                browser_required=prior.get("status") == "browser_required",
+                browser_fallback=prior.get("browser_fallback") or fallback,
+                reused=True,
+            )
+            return name, [], rep
         if not hasattr(mod, "fetch"):
             return name, [], ProviderReport(
                 provider=name, ok=True, status="browser_required", jobs=0,
                 error="browser-only source — search via browser_* tools and submit_job_observations",
-                duration_ms=0,
+                duration_ms=0, method=method, query=query.query,
+                browser_required=True, browser_fallback=fallback,
             )
         try:
             cfg = dict(settings.provider_cfg(name))
@@ -81,7 +175,8 @@ async def run_search(settings: Settings, params_dict: dict[str, Any]) -> tuple[d
             dur = int((time.monotonic() - start) * 1000)
             status = "ok" if jobs else "empty"
             return name, jobs, ProviderReport(
-                provider=name, ok=True, status=status, jobs=len(jobs), duration_ms=dur
+                provider=name, ok=True, status=status, jobs=len(jobs), duration_ms=dur,
+                method=method, query=query.query, browser_fallback=None,
             )
         except ProviderSkip as exc:
             dur = int((time.monotonic() - start) * 1000)
@@ -89,17 +184,57 @@ async def run_search(settings: Settings, params_dict: dict[str, Any]) -> tuple[d
             return name, [], ProviderReport(
                 provider=name, ok=st in ("ok", "empty", "skipped_by_domain", "not_configured", "browser_required"),
                 status=st, jobs=0, duration_ms=dur,
-                error=str(exc)[:300],
+                error=str(exc)[:300], method=method, query=query.query,
+                browser_required=(st == "browser_required"),
+                browser_fallback=fallback if st in ("blocked", "browser_required") else None,
             )
         except (ProviderError, asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
             dur = int((time.monotonic() - start) * 1000)
             msg = f"{type(exc).__name__}: {exc}"
             st = "blocked" if "blocked" in msg.lower() or "403" in msg or "429" in msg else "error"
             return name, [], ProviderReport(
-                provider=name, ok=False, status=st, error=msg[:300], duration_ms=dur
+                provider=name, ok=False, status=st, error=msg[:300], duration_ms=dur,
+                method=method, query=query.query,
+                browser_required=False,
+                browser_fallback=fallback if st == "blocked" else None,
             )
 
     results = await asyncio.gather(*[_run_one(n, m) for n, m in modules.items()])
     cards_by_provider = {name: jobs for name, jobs, _ in results}
     reports = [rep for _, _, rep in results]
+
+    # Explicit status for browser-only boards in the same search_id coverage.
+    browser_names = (
+        [n for n in BROWSER_BOARDS if n in requested_l]
+        if requested_l else list(BROWSER_BOARDS)
+    )
+    for name in browser_names:
+        if name in modules:
+            continue
+        spec = BROWSER_BOARDS[name]
+        st = spec["status"]
+        reports.append(ProviderReport(
+            provider=name,
+            ok=(st == "skipped_by_domain"),
+            status=st,
+            jobs=0,
+            new_jobs=0,
+            error=(
+                "browser pass required — search via browser_* tools and submit_job_observations"
+                if st == "browser_required"
+                else spec["fallback"]
+            ),
+            duration_ms=0,
+            method="browser",
+            query=query.query,
+            browser_required=(st == "browser_required"),
+            browser_fallback=spec["fallback"],
+        ))
+    if requested_l:
+        for name in sorted(requested_l - set(REGISTRY) - set(BROWSER_BOARDS)):
+            reports.append(ProviderReport(
+                provider=name, ok=False, status="skipped_by_domain", jobs=0,
+                error="unknown source (not configured) — check get_status source_plan",
+                duration_ms=0, method="none", query=query.query,
+            ))
     return cards_by_provider, reports

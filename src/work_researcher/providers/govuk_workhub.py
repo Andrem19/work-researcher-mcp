@@ -5,8 +5,10 @@ searches it with the browser_* tools and feeds findings back through
 submit_job_observations. This module provides a scrape helper and the
 parsing logic so the agent can call it from a single browser_eval.
 
-Search URL (GET, works in the browser):
-  https://www.jobs.service.gov.uk/jobs?keywords=<query>&location=<place>&locationId=<id>
+Search URL (GET, renders results in the browser, verified 2026-12-23):
+  https://www.jobs.service.gov.uk/jobs/search?keywords=<query>&locationId=&location=<place>
+  (or open https://www.jobs.service.gov.uk/jobs, fill #keywordsInput, press the Search button).
+  The old /jobs?keywords=... URL lands on the homepage with 0 results.
 
 Card structure (from the page text, space-joined):
   "Data Analyst NHS Jobs - Manchester £32,073 to £39,043 a year HybridPermanentFull time
@@ -105,12 +107,19 @@ SCRAPE_LINKS_JS = r"""
 
 def search_url(query: str, location: str | None = None,
                work_pattern: str | None = None) -> str:
-    """Build a Work Hub search URL (works as GET in the browser)."""
-    params = {"keywords": query}
+    """Build a Work Hub search URL (renders results directly in the browser).
+
+    The public site moved results to /jobs/search?... (verified 2026-12-23);
+    /jobs?keywords=... now lands on the homepage and silently returns 0 cards.
+    """
+    params: dict[str, str] = {"keywords": query}
+    loc = ""
     if location and location.upper() not in ("UK", "UNITED KINGDOM"):
-        params["location"] = location
+        loc = location
+    params["locationId"] = ""
+    params["location"] = loc
     qs = "&".join(f"{k}={quote_plus(v)}" for k, v in params.items())
-    url = f"{BASE}/jobs?{qs}"
+    url = f"{BASE}/jobs/search?{qs}"
     if work_pattern:
         url += f"&workingPattern={work_pattern}"
     return url

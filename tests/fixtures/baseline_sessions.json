@@ -1,0 +1,850 @@
+{
+  "new_v030_geo": {
+    "session": "sess_067b9233-6560-4838-bde2-0814c3638016",
+    "title": "Поиск работы по геологии через WorkResearcher",
+    "start_ms": 1798058704148,
+    "end_ms": 1798061343528,
+    "duration_min": 44.0,
+    "messages": 499,
+    "tool_calls_total": 431,
+    "all_by_name": {
+      "Skill": 1,
+      "ToolSearch": 4,
+      "mcp__work-researcher__get_status": 1,
+      "mcp__work-researcher__list_cvs": 2,
+      "mcp__work-researcher__search_jobs": 11,
+      "mcp__work-researcher__list_stored_jobs": 9,
+      "mcp__work-researcher__browser_open": 20,
+      "TodoWrite": 5,
+      "mcp__work-researcher__browser_set": 2,
+      "mcp__work-researcher__browser_click": 16,
+      "mcp__work-researcher__browser_eval": 225,
+      "mcp__work-researcher__browser_wait": 5,
+      "DeferredToolCall": 24,
+      "mcp__work-researcher__submit_job_observations": 2,
+      "mcp__work-researcher__fetch_job_description": 6,
+      "mcp__work-researcher__get_job": 7,
+      "mcp__work-researcher__check_applied": 6,
+      "mcp__work-researcher__start_application": 1,
+      "mcp__work-researcher__browser_tabs": 1,
+      "mcp__work-researcher__browser_snapshot": 14,
+      "mcp__work-researcher__browser_upload": 7,
+      "Bash": 49,
+      "mcp__work-researcher__browser_login": 1,
+      "mcp__work-researcher__list_applications": 1,
+      "mcp__work-researcher__browser_form": 1,
+      "Read": 4,
+      "DeferredTurn": 1,
+      "AskUserQuestion": 1,
+      "DeferredCall": 2,
+      "mcp__work-researcher__browser_screenshot": 1,
+      "mcp__work-researcher__record_application": 1
+    },
+    "all_errors": {
+      "DeferredToolCall": 24,
+      "mcp__work-researcher__browser_eval": 1,
+      "DeferredTurn": 1,
+      "DeferredCall": 2
+    },
+    "all_timeouts": 1,
+    "list_message": {
+      "index": 133,
+      "created": "20:56:40",
+      "completed": "20:57:04",
+      "start_to_created_s": 696.8,
+      "start_to_completed_s": 720.0
+    },
+    "search_phase": {
+      "start": "20:45:04",
+      "end": "20:57:04",
+      "duration_s": 720.0,
+      "tool_calls": 123,
+      "by_name": {
+        "Skill": 1,
+        "ToolSearch": 3,
+        "mcp__work-researcher__get_status": 1,
+        "mcp__work-researcher__list_cvs": 2,
+        "mcp__work-researcher__search_jobs": 11,
+        "mcp__work-researcher__list_stored_jobs": 9,
+        "mcp__work-researcher__browser_open": 13,
+        "TodoWrite": 2,
+        "mcp__work-researcher__browser_set": 2,
+        "mcp__work-researcher__browser_click": 4,
+        "mcp__work-researcher__browser_eval": 45,
+        "mcp__work-researcher__browser_wait": 4,
+        "DeferredToolCall": 5,
+        "mcp__work-researcher__submit_job_observations": 2,
+        "mcp__work-researcher__fetch_job_description": 6,
+        "mcp__work-researcher__get_job": 7,
+        "mcp__work-researcher__check_applied": 6
+      },
+      "search_calls": 36,
+      "browser_calls": 68,
+      "bash_calls": 0,
+      "deferred_calls": 8,
+      "errors": 5,
+      "error_by_name": {
+        "DeferredToolCall": 5
+      },
+      "timeouts": 0
+    },
+    "user_approval": {
+      "index": 134,
+      "time": "20:57:59"
+    },
+    "wait_for_user_min": 0.9,
+    "final_message": {
+      "index": 498,
+      "completed": "21:29:03"
+    },
+    "apply_phase": {
+      "start": "20:57:59",
+      "end": "21:29:03",
+      "duration_s": 1863.9,
+      "tool_calls": 308,
+      "by_name": {
+        "ToolSearch": 1,
+        "mcp__work-researcher__start_application": 1,
+        "mcp__work-researcher__browser_tabs": 1,
+        "mcp__work-researcher__browser_open": 7,
+        "mcp__work-researcher__browser_click": 12,
+        "mcp__work-researcher__browser_snapshot": 14,
+        "mcp__work-researcher__browser_eval": 180,
+        "TodoWrite": 3,
+        "mcp__work-researcher__browser_upload": 7,
+        "mcp__work-researcher__browser_wait": 1,
+        "Bash": 49,
+        "DeferredToolCall": 19,
+        "mcp__work-researcher__browser_login": 1,
+        "mcp__work-researcher__list_applications": 1,
+        "mcp__work-researcher__browser_form": 1,
+        "Read": 4,
+        "DeferredTurn": 1,
+        "AskUserQuestion": 1,
+        "DeferredCall": 2,
+        "mcp__work-researcher__browser_screenshot": 1,
+        "mcp__work-researcher__record_application": 1
+      },
+      "search_calls": 0,
+      "browser_calls": 225,
+      "bash_calls": 49,
+      "deferred_calls": 23,
+      "errors": 23,
+      "error_by_name": {
+        "DeferredToolCall": 19,
+        "mcp__work-researcher__browser_eval": 1,
+        "DeferredTurn": 1,
+        "DeferredCall": 2
+      },
+      "timeouts": 1
+    },
+    "error_details": [
+      {
+        "tool": "DeferredToolCall",
+        "at": "20:49:45",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "20:50:34",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "20:51:08",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "20:55:38",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "20:55:44",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "20:59:28",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:00:17",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "mcp__work-researcher__browser_eval",
+        "at": "21:06:41",
+        "err_type": "tool_timeout",
+        "err_code": "TOOL_TIMEOUT",
+        "duration_ms": 120003,
+        "msg": "Tool execution timed out after 120000ms"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:10:10",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:14:56",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredTurn",
+        "at": "21:15:06",
+        "err_type": "tool_not_found",
+        "err_code": "TOOL_NOT_FOUND",
+        "duration_ms": 0,
+        "msg": "Tool not found: DeferredTurn"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:19:58",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:20:05",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredCall",
+        "at": "21:20:17",
+        "err_type": "tool_not_found",
+        "err_code": "TOOL_NOT_FOUND",
+        "duration_ms": 0,
+        "msg": "Tool not found: DeferredCall"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:20:55",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:23:12",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:23:21",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:23:44",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:24:06",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:24:15",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:24:29",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:24:47",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:24:58",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:25:18",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:25:50",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:26:26",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredToolCall",
+        "at": "21:27:13",
+        "err_type": "tool_execution_failed",
+        "err_code": "TOOL_EXECUTION_FAILED",
+        "duration_ms": 0,
+        "msg": "Tool input failed inputSchema validation"
+      },
+      {
+        "tool": "DeferredCall",
+        "at": "21:27:53",
+        "err_type": "tool_not_found",
+        "err_code": "TOOL_NOT_FOUND",
+        "duration_ms": 0,
+        "msg": "Tool not found: DeferredCall"
+      }
+    ]
+  },
+  "old_geo": {
+    "session": "sess_526a02b0-2257-4693-aad8-e9425247555a",
+    "title": "Поиск геологических вакансий через WorkResearcher",
+    "start_ms": 1798035746703,
+    "end_ms": 1798038434729,
+    "duration_min": 44.8,
+    "messages": 371,
+    "tool_calls_total": 325,
+    "all_by_name": {
+      "ToolSearch": 6,
+      "mcp__work-researcher__get_status": 1,
+      "mcp__work-researcher__manage_profiles": 1,
+      "mcp__work-researcher__list_cvs": 1,
+      "mcp__work-researcher__manage_blocklist": 1,
+      "Bash": 48,
+      "Read": 2,
+      "mcp__work-researcher__list_applications": 1,
+      "mcp__work-researcher__list_stored_jobs": 2,
+      "mcp__work-researcher__search_jobs": 9,
+      "TodoWrite": 5,
+      "mcp__work-researcher__browser_open": 19,
+      "mcp__work-researcher__browser_eval": 134,
+      "DeferredToolCall": 30,
+      "WebFetch": 12,
+      "mcp__work-researcher__browser_click": 23,
+      "mcp__work-researcher__submit_job_observations": 1,
+      "mcp__work-researcher__start_application": 2,
+      "mcp__work-researcher__browser_tabs": 4,
+      "mcp__work-researcher__browser_form": 5,
+      "mcp__work-researcher__browser_set": 9,
+      "mcp__work-researcher__make_cover_letter": 2,
+      "mcp__work-researcher__browser_upload": 3,
+      "mcp__work-researcher__browser_screenshot": 2,
+      "mcp__work-researcher__record_application": 2
+    },
+    "all_errors": {
+      "DeferredToolCall": 30
+    },
+    "all_timeouts": 0,
+    "list_message": {
+      "index": 177,
+      "created": "14:46:37",
+      "completed": "14:47:54",
+      "start_to_created_s": 1450.5,
+      "start_to_completed_s": 1527.5
+    },
+    "search_phase": {
+      "start": "14:22:26",
+      "end": "14:47:54",
+      "duration_s": 1527.5,
+      "tool_calls": 162,
+      "by_name": {
+        "ToolSearch": 4,
+        "mcp__work-researcher__get_status": 1,
+        "mcp__work-researcher__manage_profiles": 1,
+        "mcp__work-researcher__list_cvs": 1,
+        "mcp__work-researcher__manage_blocklist": 1,
+        "Bash": 32,
+        "Read": 2,
+        "mcp__work-researcher__list_applications": 1,
+        "mcp__work-researcher__list_stored_jobs": 2,
+        "mcp__work-researcher__search_jobs": 9,
+        "TodoWrite": 2,
+        "mcp__work-researcher__browser_open": 13,
+        "mcp__work-researcher__browser_eval": 71,
+        "DeferredToolCall": 8,
+        "WebFetch": 12,
+        "mcp__work-researcher__browser_click": 1,
+        "mcp__work-researcher__submit_job_observations": 1
+      },
+      "search_calls": 14,
+      "browser_calls": 85,
+      "bash_calls": 32,
+      "deferred_calls": 12,
+      "errors": 8,
+      "error_by_name": {
+        "DeferredToolCall": 8
+      },
+      "timeouts": 0
+    },
+    "user_approval": {
+      "index": 178,
+      "time": "14:50:11"
+    },
+    "wait_for_user_min": 2.3,
+    "final_message": {
+      "index": 370,
+      "completed": "15:07:14"
+    },
+    "apply_phase": {
+      "start": "14:50:11",
+      "end": "15:07:14",
+      "duration_s": 1023.1,
+      "tool_calls": 163,
+      "by_name": {
+        "Bash": 16,
+        "mcp__work-researcher__start_application": 2,
+        "TodoWrite": 3,
+        "mcp__work-researcher__browser_open": 6,
+        "mcp__work-researcher__browser_click": 22,
+        "mcp__work-researcher__browser_eval": 63,
+        "ToolSearch": 2,
+        "mcp__work-researcher__browser_tabs": 4,
+        "mcp__work-researcher__browser_form": 5,
+        "DeferredToolCall": 22,
+        "mcp__work-researcher__browser_set": 9,
+        "mcp__work-researcher__make_cover_letter": 2,
+        "mcp__work-researcher__browser_upload": 3,
+        "mcp__work-researcher__browser_screenshot": 2,
+        "mcp__work-researcher__record_application": 2
+      },
+      "search_calls": 0,
+      "browser_calls": 114,
+      "bash_calls": 16,
+      "deferred_calls": 24,
+      "errors": 22,
+      "error_by_name": {
+        "DeferredToolCall": 22
+      },
+      "timeouts": 0
+    }
+  },
+  "old_it": {
+    "session": "sess_bc44df01-830f-4445-9463-05a0e0c01499",
+    "title": "Поиск работы Data Engineer рядом с Blackpool",
+    "start_ms": 1798038452980,
+    "end_ms": 1798039936601,
+    "duration_min": 24.7,
+    "messages": 179,
+    "tool_calls_total": 173,
+    "all_by_name": {
+      "ToolSearch": 4,
+      "mcp__work-researcher__get_status": 1,
+      "mcp__work-researcher__manage_profiles": 1,
+      "mcp__work-researcher__list_cvs": 1,
+      "Bash": 13,
+      "mcp__work-researcher__list_stored_jobs": 10,
+      "mcp__work-researcher__search_jobs": 21,
+      "mcp__work-researcher__get_job": 4,
+      "mcp__work-researcher__fetch_job_description": 7,
+      "mcp__work-researcher__browser_open": 25,
+      "mcp__work-researcher__browser_eval": 36,
+      "DeferredToolCall": 5,
+      "mcp__work-researcher__browser_set": 7,
+      "mcp__work-researcher__browser_click": 11,
+      "mcp__work-researcher__browser_wait": 2,
+      "Read": 1,
+      "WebFetch": 2,
+      "mcp__work-researcher__check_applied": 2,
+      "mcp__work-researcher__list_applications": 1,
+      "mcp__work-researcher__submit_job_observations": 1,
+      "mcp__work-researcher__start_application": 3,
+      "mcp__work-researcher__browser_tabs": 2,
+      "mcp__work-researcher__browser_snapshot": 7,
+      "mcp__work-researcher__browser_upload": 2,
+      "mcp__work-researcher__browser_screenshot": 2,
+      "mcp__work-researcher__record_application": 2
+    },
+    "all_errors": {
+      "mcp__work-researcher__fetch_job_description": 1,
+      "DeferredToolCall": 5,
+      "Read": 1
+    },
+    "all_timeouts": 1,
+    "list_message": {
+      "index": 123,
+      "created": "15:21:48",
+      "completed": "15:23:10",
+      "start_to_created_s": 855.6,
+      "start_to_completed_s": 937.9
+    },
+    "search_phase": {
+      "start": "15:07:32",
+      "end": "15:23:10",
+      "duration_s": 937.9,
+      "tool_calls": 118,
+      "by_name": {
+        "ToolSearch": 2,
+        "mcp__work-researcher__get_status": 1,
+        "mcp__work-researcher__manage_profiles": 1,
+        "mcp__work-researcher__list_cvs": 1,
+        "Bash": 8,
+        "mcp__work-researcher__list_stored_jobs": 8,
+        "mcp__work-researcher__search_jobs": 21,
+        "mcp__work-researcher__get_job": 4,
+        "mcp__work-researcher__fetch_job_description": 7,
+        "mcp__work-researcher__browser_open": 22,
+        "mcp__work-researcher__browser_eval": 29,
+        "DeferredToolCall": 5,
+        "mcp__work-researcher__browser_set": 4,
+        "mcp__work-researcher__browser_click": 2,
+        "mcp__work-researcher__browser_wait": 1,
+        "Read": 1,
+        "WebFetch": 1
+      },
+      "search_calls": 42,
+      "browser_calls": 58,
+      "bash_calls": 8,
+      "deferred_calls": 7,
+      "errors": 7,
+      "error_by_name": {
+        "mcp__work-researcher__fetch_job_description": 1,
+        "DeferredToolCall": 5,
+        "Read": 1
+      },
+      "timeouts": 1
+    },
+    "user_approval": {
+      "index": 124,
+      "time": "15:26:35"
+    },
+    "wait_for_user_min": 3.4,
+    "final_message": {
+      "index": 178,
+      "completed": "15:32:16"
+    },
+    "apply_phase": {
+      "start": "15:26:35",
+      "end": "15:32:16",
+      "duration_s": 341.0,
+      "tool_calls": 55,
+      "by_name": {
+        "ToolSearch": 2,
+        "mcp__work-researcher__check_applied": 2,
+        "mcp__work-researcher__list_applications": 1,
+        "mcp__work-researcher__list_stored_jobs": 2,
+        "mcp__work-researcher__submit_job_observations": 1,
+        "mcp__work-researcher__start_application": 3,
+        "mcp__work-researcher__browser_open": 3,
+        "Bash": 5,
+        "mcp__work-researcher__browser_click": 9,
+        "mcp__work-researcher__browser_tabs": 2,
+        "mcp__work-researcher__browser_snapshot": 7,
+        "mcp__work-researcher__browser_eval": 7,
+        "WebFetch": 1,
+        "mcp__work-researcher__browser_upload": 2,
+        "mcp__work-researcher__browser_wait": 1,
+        "mcp__work-researcher__browser_screenshot": 2,
+        "mcp__work-researcher__record_application": 2,
+        "mcp__work-researcher__browser_set": 3
+      },
+      "search_calls": 2,
+      "browser_calls": 36,
+      "bash_calls": 5,
+      "deferred_calls": 2,
+      "errors": 0,
+      "error_by_name": {},
+      "timeouts": 0
+    }
+  },
+  "muse1": {
+    "session": "sess_91045051-0e21-438a-b1f7-90befc4b98e6",
+    "title": "Поиск работы геологу рядом с Blackpool",
+    "start_ms": 1798034709371,
+    "end_ms": 1798035461386,
+    "duration_min": 12.5,
+    "messages": 103,
+    "tool_calls_total": 97,
+    "all_by_name": {
+      "ToolSearch": 4,
+      "mcp__work-researcher__get_status": 1,
+      "mcp__work-researcher__manage_profiles": 1,
+      "mcp__work-researcher__list_cvs": 1,
+      "mcp__work-researcher__search_jobs": 13,
+      "mcp__work-researcher__fetch_job_description": 1,
+      "mcp__work-researcher__get_job": 2,
+      "Skill": 1,
+      "TodoWrite": 4,
+      "mcp__work-researcher__browser_open": 15,
+      "mcp__work-researcher__browser_type": 5,
+      "mcp__work-researcher__browser_click": 11,
+      "mcp__work-researcher__browser_eval": 22,
+      "mcp__work-researcher__submit_job_observations": 1,
+      "mcp__work-researcher__list_stored_jobs": 5,
+      "mcp__work-researcher__start_application": 1,
+      "mcp__work-researcher__browser_form": 1,
+      "mcp__work-researcher__browser_set": 5,
+      "mcp__work-researcher__browser_upload": 1,
+      "mcp__work-researcher__browser_screenshot": 1,
+      "mcp__work-researcher__record_application": 1
+    },
+    "all_errors": {
+      "mcp__work-researcher__fetch_job_description": 1
+    },
+    "all_timeouts": 1,
+    "list_message": {
+      "index": 16,
+      "created": "14:06:20",
+      "completed": "14:06:37",
+      "start_to_created_s": 71.0,
+      "start_to_completed_s": 88.3
+    },
+    "search_phase": {
+      "start": "14:05:09",
+      "end": "14:06:37",
+      "duration_s": 88.3,
+      "tool_calls": 20,
+      "by_name": {
+        "ToolSearch": 1,
+        "mcp__work-researcher__get_status": 1,
+        "mcp__work-researcher__manage_profiles": 1,
+        "mcp__work-researcher__list_cvs": 1,
+        "mcp__work-researcher__search_jobs": 13,
+        "mcp__work-researcher__fetch_job_description": 1,
+        "mcp__work-researcher__get_job": 2
+      },
+      "search_calls": 18,
+      "browser_calls": 0,
+      "bash_calls": 0,
+      "deferred_calls": 1,
+      "errors": 1,
+      "error_by_name": {
+        "mcp__work-researcher__fetch_job_description": 1
+      },
+      "timeouts": 1
+    },
+    "user_approval": {
+      "index": 17,
+      "time": "14:08:37"
+    },
+    "wait_for_user_min": 2.0,
+    "final_message": {
+      "index": 102,
+      "completed": "14:17:41"
+    },
+    "apply_phase": {
+      "start": "14:08:37",
+      "end": "14:17:41",
+      "duration_s": 544.0,
+      "tool_calls": 77,
+      "by_name": {
+        "Skill": 1,
+        "ToolSearch": 3,
+        "TodoWrite": 4,
+        "mcp__work-researcher__browser_open": 15,
+        "mcp__work-researcher__browser_type": 5,
+        "mcp__work-researcher__browser_click": 11,
+        "mcp__work-researcher__browser_eval": 22,
+        "mcp__work-researcher__submit_job_observations": 1,
+        "mcp__work-researcher__list_stored_jobs": 5,
+        "mcp__work-researcher__start_application": 1,
+        "mcp__work-researcher__browser_form": 1,
+        "mcp__work-researcher__browser_set": 5,
+        "mcp__work-researcher__browser_upload": 1,
+        "mcp__work-researcher__browser_screenshot": 1,
+        "mcp__work-researcher__record_application": 1
+      },
+      "search_calls": 5,
+      "browser_calls": 61,
+      "bash_calls": 0,
+      "deferred_calls": 3,
+      "errors": 0,
+      "error_by_name": {},
+      "timeouts": 0
+    }
+  },
+  "muse2": {
+    "session": "sess_5c15fc79-d781-4db5-8b93-494925df8b69",
+    "title": "Поиск работы Software Data Engineering возле Blackpool",
+    "start_ms": 1798023387590,
+    "end_ms": 1798025321914,
+    "duration_min": 32.2,
+    "messages": 407,
+    "tool_calls_total": 353,
+    "all_by_name": {
+      "TodoWrite": 8,
+      "mcp__work-researcher__get_status": 1,
+      "mcp__work-researcher__manage_profiles": 1,
+      "mcp__work-researcher__list_cvs": 1,
+      "mcp__work-researcher__search_jobs": 10,
+      "mcp__work-researcher__browser_open": 7,
+      "mcp__work-researcher__fetch_job_description": 9,
+      "mcp__work-researcher__check_applied": 1,
+      "mcp__work-researcher__start_application": 1,
+      "mcp__work-researcher__browser_click": 13,
+      "mcp__work-researcher__browser_eval": 215,
+      "mcp__work-researcher__browser_login": 1,
+      "AskUserQuestion": 1,
+      "mcp__work-researcher__browser_form": 4,
+      "mcp__work-researcher__browser_set": 23,
+      "mcp__work-researcher__browser_snapshot": 17,
+      "mcp__work-researcher__browser_wait": 25,
+      "mcp__work-researcher__browser_type": 1,
+      "mcp__work-researcher__browser_screenshot": 2,
+      "mcp__work-researcher__browser_tabs": 3,
+      "mcp__work-researcher__browser_upload": 2,
+      "mcp__work-researcher__browser_press": 2,
+      "mcp__work-researcher__browser_close": 2,
+      "mcp__node_repl__js": 1,
+      "Bash": 1,
+      "mcp__work-researcher__record_application": 1
+    },
+    "all_errors": {
+      "mcp__work-researcher__fetch_job_description": 2,
+      "mcp__work-researcher__browser_eval": 4,
+      "mcp__work-researcher__browser_tabs": 1,
+      "mcp__work-researcher__browser_upload": 1,
+      "mcp__work-researcher__browser_press": 1
+    },
+    "all_timeouts": 9,
+    "list_message": {
+      "index": 23,
+      "created": "10:59:48",
+      "completed": "10:59:58",
+      "start_to_created_s": 200.9,
+      "start_to_completed_s": 211.3
+    },
+    "search_phase": {
+      "start": "10:56:27",
+      "end": "10:59:58",
+      "duration_s": 211.3,
+      "tool_calls": 27,
+      "by_name": {
+        "TodoWrite": 4,
+        "mcp__work-researcher__get_status": 1,
+        "mcp__work-researcher__manage_profiles": 1,
+        "mcp__work-researcher__list_cvs": 1,
+        "mcp__work-researcher__search_jobs": 10,
+        "mcp__work-researcher__browser_open": 1,
+        "mcp__work-researcher__fetch_job_description": 9
+      },
+      "search_calls": 21,
+      "browser_calls": 1,
+      "bash_calls": 0,
+      "deferred_calls": 0,
+      "errors": 2,
+      "error_by_name": {
+        "mcp__work-researcher__fetch_job_description": 2
+      },
+      "timeouts": 2
+    },
+    "user_approval": {
+      "index": 24,
+      "time": "11:00:57"
+    },
+    "wait_for_user_min": 1.0,
+    "final_message": {
+      "index": 406,
+      "completed": "11:28:41"
+    },
+    "apply_phase": {
+      "start": "11:00:57",
+      "end": "11:28:41",
+      "duration_s": 1664.1,
+      "tool_calls": 326,
+      "by_name": {
+        "TodoWrite": 4,
+        "mcp__work-researcher__check_applied": 1,
+        "mcp__work-researcher__start_application": 1,
+        "mcp__work-researcher__browser_open": 6,
+        "mcp__work-researcher__browser_click": 13,
+        "mcp__work-researcher__browser_eval": 215,
+        "mcp__work-researcher__browser_login": 1,
+        "AskUserQuestion": 1,
+        "mcp__work-researcher__browser_form": 4,
+        "mcp__work-researcher__browser_set": 23,
+        "mcp__work-researcher__browser_snapshot": 17,
+        "mcp__work-researcher__browser_wait": 25,
+        "mcp__work-researcher__browser_type": 1,
+        "mcp__work-researcher__browser_screenshot": 2,
+        "mcp__work-researcher__browser_tabs": 3,
+        "mcp__work-researcher__browser_upload": 2,
+        "mcp__work-researcher__browser_press": 2,
+        "mcp__work-researcher__browser_close": 2,
+        "mcp__node_repl__js": 1,
+        "Bash": 1,
+        "mcp__work-researcher__record_application": 1
+      },
+      "search_calls": 0,
+      "browser_calls": 316,
+      "bash_calls": 1,
+      "deferred_calls": 0,
+      "errors": 7,
+      "error_by_name": {
+        "mcp__work-researcher__browser_eval": 4,
+        "mcp__work-researcher__browser_tabs": 1,
+        "mcp__work-researcher__browser_upload": 1,
+        "mcp__work-researcher__browser_press": 1
+      },
+      "timeouts": 7
+    }
+  }
+}

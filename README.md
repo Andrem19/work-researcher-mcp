@@ -1,4 +1,4 @@
-# Work Researcher MCP
+# Work Researcher MCP v0.3.1
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -74,12 +74,12 @@ record_application ──► SQLite memory: never apply to the same job twice
   quantify the outcomes) and `check_statement` gates every text before it is
   pasted into the form. See below.
 
-## Tool surface (grouped, 31 tools)
+## Tool surface (grouped, 32 tools)
 
 | Group | Tools |
 |---|---|
 | profile | `manage_profiles` (list/switch candidate; live and persistent) |
-| search | `get_status`, `search_jobs`, `get_job`, `list_stored_jobs`, `fetch_job_description`, `submit_job_observations` |
+| search | `get_status`, `search_jobs`, `get_job`, `list_stored_jobs`, `fetch_job_description`, `submit_job_observations`, `evaluate_jobs` |
 | cv | `list_cvs`, `sync_cvs` (local files only) |
 | apply | `start_application`, `record_application`, `list_applications`, `check_applied`, `manage_blocklist`, `make_cover_letter` |
 | statements | `check_statement` (quality gate), `record_sift_feedback` (panel scores → fixes) |
@@ -110,21 +110,19 @@ uv run --directory /path/to/work-researcher-mcp work-researcher serve --transpor
 
 Board coverage and tiers: `JOB_SITES.md`. Full setup guide: `SETUP.md`.
 
-## Intended agent workflow
+## Intended agent workflow (v0.3.1)
 
-1. `search_jobs(query="…", context_window=<your model's context>)` — or a
-   saved `profile` from config.
-2. Present the ranked list to the user (dedup merged, `posted_by`,
-   `location_status`, `requirements_status`, short descriptions).
-3. User picks vacancies.
-4. `start_application(job_id)` per pick → apply plan: URL, method, site
-   playbook, best-matching CV, applicant profile, cautions.
-5. `browser_login(url)` if the board needs auth (one-time; the profile
-   persists).
-6. Complete the form: `browser_form` / `browser_snapshot(modal_only=true)` +
-   `browser_set` + `browser_upload` (cover letters via `make_cover_letter`).
-7. `browser_screenshot` the confirmation →
-   `record_application(status="submitted", evidence={…})`.
+See `WORKFLOW.md` for the single workflow diagram, invariants and Stage 1 lessons learned.
+Short version: confirm profile and pin the matching CV (`search_jobs(cv_id=..., role_domain=...)`,
+one `search_id`) → API + browser sources → `submit_job_observations(search_id=...)` BEFORE
+reporting → `fetch_job_description(search_id=..., job_ids=[2–3])` → `evaluate_jobs(...)`
+strict hard gates and three groups (`suitable_now` only when ALL gates are verified_match,
+unknown → needs_clarification, verified_fail → excluded) → Russian report with cards and
+source coverage. Search-only tasks never apply. Applications need a later explicit user
+request for the specific vacancy: `check_applied(job_ids=[…])` →
+`start_application(..., user_confirmed=true)` → verified form + `browser_upload` (one
+concrete allowed file, `upload.confirmed`) → `record_application(status="submitted", ...)`
+only on unambiguous positive confirmation (unknown → `pending_verification`, never resubmit).
 
 ## Statement-assessed applications (Civil Service / DWP)
 

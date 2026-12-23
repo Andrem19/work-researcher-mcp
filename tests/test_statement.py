@@ -278,7 +278,7 @@ def test_plan_for_dwp_job_carries_protocol_and_prepends_reading_steps(tmp_path) 
             job_id = (await cur.fetchone())[0]
             settings = Settings(db_path=tmp_path / "plan.db",
                                 applicant={"full_name": "Test Candidate"})
-            result = await start_application(conn, settings, job_id)
+            result = await start_application(conn, settings, job_id, user_confirmed=True)
             await conn.commit()
             return result
     result = asyncio.run(_run())
@@ -307,7 +307,7 @@ def test_plan_for_ordinary_job_carries_no_protocol(tmp_path) -> None:
             cur = await conn.execute("SELECT id FROM jobs LIMIT 1")
             job_id = (await cur.fetchone())[0]
             settings = Settings(db_path=tmp_path / "plan.db")
-            return await start_application(conn, settings, job_id)
+            return await start_application(conn, settings, job_id, user_confirmed=True)
     plan = asyncio.run(_run())["plan"]
     assert "assessment_protocol" not in plan
     assert "statement_plan" not in plan

@@ -81,7 +81,8 @@ _BOARD_HOSTS = (
 # Well-known direct employer wording inside JD.
 _DIRECT_DESC_RE = re.compile(
     r"\b(we are (?:an? )?(?:equal opportunity|proud to be)|join our team at|"
-    r"working directly (?:for|with) us|this is a direct (?:hire|role))\b",
+    r"working directly (?:for|with) us|this is a direct (?:hire|role)|"
+    r"direct\s+employer|hiring\s+directly|our\s+own\s+team)\b",
     re.I,
 )
 

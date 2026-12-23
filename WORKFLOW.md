@@ -1,0 +1,78 @@
+# Workflow and lessons learned (v0.3.1)
+
+One compact path from a request to a verified, honest answer:
+
+```
+get_status / manage_profiles list
+  → list_cvs() + list_cvs(cv_id, include_text=true)   (read the chosen CV once)
+  → search_jobs(query, cv_id, role_domain, context_window=1000000) → ONE search_id
+      ├─ API/HTML synonyms on the same search_id (page via next_cursor)
+      └─ browser pass: browser_open/browser_snapshot/browser_wait on applicable
+         browser or blocked sources → submit_job_observations(search_id, observations)
+  → list_stored_jobs(search_id) / get_job (no SQL, no Bash on the DB)
+  → fetch_job_description(search_id, job_ids=[2–3])  (24s budget; retry failed only)
+  → evaluate_jobs(search_id, job_ids, constraints=<current request>)
+      → hard gates verified_match / verified_fail / unknown + source URL + date
+      → groups: suitable_now (ALL verified_match) | needs_clarification | excluded
+  → Russian report: suitable cards + clarification questions + excluded/history
+    + source_coverage table (status, method, unique jobs, gaps)
+  → search-only stops here; no application, letter or profile change
+```
+
+## Invariants moved into the MCP (not model memory)
+
+- **Pinned CV/domain:** `search_id` stores `cv_pinning` (`cv_id`, `filename`, `purpose`,
+  `role_domain`). Synonyms reuse it; conflicting `cv_id`/`role_domain` returns
+  `cv_pin_conflict`/`domain_pin_conflict`; another role uses a NEW `search_id`.
+- **Provider coverage:** one `search_id` records every source's status
+  (`ok`/`empty`/`partial`/`browser_required`/`blocked`/`not_configured`/`skipped_by_domain`/
+  `error`), reason, method and query coverage; known blocked/not-configured/browser-required
+  sources are reused instead of re-requested on each synonym. Browser observations join the
+  same run with canonical job IDs, `observed_at` and `discovered_via`.
+- **Strict selection:** `evaluate_jobs` recomputes facts from the fetched/live text (not
+  stale cached fields), marks advertised vs aggregator-estimate salary, validates field
+  travel (`> £35k` strictly + paid expenses when requested), office days/commute, start
+  dates, prior history; unknown is never promoted to match or fail.
+- **Safe application:** `check_applied(job_ids=[…])` → `start_application(..., user_confirmed=true)`
+  (without permission: zero rows) → one consolidated question list for missing facts →
+  draft CV swap keeps the same application_id → `record_application(status='submitted')`
+  requires explicit permission, unambiguous positive `confirmation_text`, matching
+  `confirmed_employer`/`confirmed_job_title`/`confirmed_requisition_id`, and the real
+  `actual_cv_id`/`actual_cv_filename`. Unknown/ambiguous result → `pending_verification`
+  (never submit, never resubmit); repeats are idempotent; foreign/mismatched confirmations
+  are refused.
+- **Browser bridge:** `browser_upload` accepts one concrete file inside the profile
+  `cv_dir`/`data_dir` (hidden input, chooser, iframe and popup supported), verifies
+  filename+size and returns `upload.confirmed`/`sha256`; refs are stable per DOM node and
+  never reused after navigation/re-render; `browser_wait` supports state waits
+  (`text`/`text_gone`/`selector`/`url_contains`).
+
+## Lessons learned (Stage 1 audit)
+
+- ZCode `DeferredToolCall` failed 24 times because `input` was a JSON string, not an
+  object (client-side schema validation before the MCP). Pass a JSON object; never invent
+  `DeferredCall`/`DeferredTurn`.
+- Heavy tool responses were truncated at 50 KB. Default pages are now byte-bounded
+  (< 28 KB compact / < 50 KB rendered) with `total/returned/offset/has_more/next_cursor`
+  and full data reachable by pages; 240-char excerpts are explicitly not full JDs.
+- Missing `h2` broke Earthworks; beyond the dependency, the site's WAF drops Chrome/131 and
+  non-browser UAs (Firefox 128 works over HTTP/2 and HTTP/1.1 fallback).
+- GOV.UK Work Hub moved search results to `/jobs/search?keywords=…&locationId=&location=…`;
+  the old `/jobs?keywords=…` lands on the homepage with zero cards.
+- `geoscience` previously picked the Data Analytics CV because full-text keyword coverage
+  outweighed role purpose; role-domain + filename/purpose now dominates and every search
+  pins its CV.
+- Salary estimates never prove an advertised floor; strict `> £35,000` fails at exactly
+  £35,000; unknown location/office-days go to clarification, not suitable.
+- Repeated browser uploads and stale refs came from re-rendered DOM/new tabs and arbitrary
+  retries; stable refs, frame-aware snapshots and `upload.confirmed` fix the flow without
+  Bash/Base64/credential workarounds.
+- "Submitted" must never be written from an ambiguous portal response; keep
+  `pending_verification`, verify, then update the same row idempotently.
+
+## Verification map
+
+- `tests/test_v031_*` — identity/history, bounded responses, provider coverage,
+  evaluation fixtures, mock ATS browser scenarios, submission integrity, MCP stdio.
+- `scripts/migrate_v031_identities.py` — audited migration with backup/rollback.
+- Local reports/metrics live outside Git in `stage1/evidence` (no personal data in Git).

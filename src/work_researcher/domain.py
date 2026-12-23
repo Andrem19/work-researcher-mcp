@@ -32,12 +32,17 @@ class JobCard(BaseModel):
 class ProviderReport(BaseModel):
     provider: str
     ok: bool
-    status: str = "ok"  # ok | empty | not_configured | skipped_by_domain | blocked | browser_required | error
+    status: str = "ok"  # ok | empty | partial | not_configured | skipped_by_domain | blocked | browser_required | error
     jobs: int = 0
     new_jobs: int = 0
     error: str | None = None
     fetched_url: str | None = None
     duration_ms: int = 0
+    method: str = "http"  # http | browser | api
+    query: str | None = None
+    browser_required: bool = False
+    browser_fallback: str | None = None
+    reused: bool = False
 
 
 class SearchParams(BaseModel):
@@ -55,6 +60,8 @@ class SearchParams(BaseModel):
     exclude_training: bool = True  # drop paid-course ads (training offers)
     drop_mismatch: bool = True  # drop on_site+mismatch from results (auto)
     drop_req_gap: bool = True   # drop jobs with unmet hard requirements
+    cv_id: str | None = None
+    role_domain: str | None = None
 
 
 class JobBrief(BaseModel):
@@ -102,6 +109,8 @@ class ObservationIn(BaseModel):
     contract_type: str | None = None
     work_from_home: bool | None = None
     source_job_id: str | None = None
+    observed_at: datetime | None = None
+    discovered_via: str | None = None
 
 
 class ApplyPlan(BaseModel):

@@ -82,6 +82,22 @@ CREATE TABLE IF NOT EXISTS applications (
     cover_letter TEXT,
     evidence TEXT
 );
+CREATE TABLE IF NOT EXISTS application_identities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    application_id TEXT NOT NULL,
+    employer_display TEXT,
+    employer_norm TEXT,
+    role_title_display TEXT,
+    role_title_norm TEXT,
+    requisition_id TEXT,
+    external_url_key TEXT,
+    evidence_source TEXT,
+    evidence_text TEXT,
+    verified INTEGER DEFAULT 1,
+    created_at TEXT NOT NULL,
+    UNIQUE(application_id, employer_norm, role_title_norm, requisition_id)
+);
+CREATE INDEX IF NOT EXISTS idx_app_identities_app ON application_identities(application_id);
 CREATE TABLE IF NOT EXISTS cvs (
     id TEXT PRIMARY KEY,
     filename TEXT NOT NULL,
@@ -224,6 +240,16 @@ _COLS = (
 )
 
 
+_FACT_TTL_DAYS = 14
+_VOLATILE_FACT_KEYS = (
+    "work_mode", "office_days_per_week", "expenses_paid",
+    "location_status", "location_reason", "distance_miles", "distance_type",
+    "posted_by", "posted_by_reason", "posted_by_confidence",
+    "requirements_status", "requirements_unmet",
+    "vacancy_closed", "closed_checked_at",
+)
+
+
 async def upsert_jobs(
     conn: aiosqlite.Connection,
     cards: list[JobCard],
@@ -255,7 +281,7 @@ async def upsert_jobs(
             created_here[canon] = card
         rep = created_here[canon]
         cur = await conn.execute(
-            "SELECT id, company, description, extra FROM jobs WHERE content_hash=?",
+            "SELECT id, company, description, extra, fetched_at FROM jobs WHERE content_hash=?",
             (canon,),
         )
         existing = await cur.fetchone()
@@ -277,6 +303,18 @@ async def upsert_jobs(
                     old_extra = json.loads(existing["extra"])
                 except (TypeError, ValueError):
                     old_extra = {}
+            # Cached verified facts are reused only within their freshness TTL.
+            # Older derived fields must be re-derived from fresh text instead
+            # of silently treating stale facts as current.
+            fetched_at = existing["fetched_at"] if "fetched_at" in existing.keys() else None
+            if fetched_at:
+                try:
+                    age_days = (datetime.now(tz=UTC) - parse_dt(fetched_at)).total_seconds() / 86400
+                    if age_days > _FACT_TTL_DAYS:
+                        for k in _VOLATILE_FACT_KEYS:
+                            old_extra.pop(k, None)
+                except Exception:  # noqa: BLE001
+                    pass
             merged_extra = {**old_extra}
             for k, v in card.extra.items():
                 if v is None:
@@ -420,9 +458,15 @@ async def find_applications_categorized(
     source_job_id: str | None = None,
     job_id: str | None = None,
 ) -> dict[str, list[dict]]:
-    """Unified application lookup separating confirmed matches from fuzzy similarity.
+    """Unified application lookup separating confirmed from evidence-based history.
 
-    Uses the exact same URL/external-ID identity rules as `dedup.py`.
+    Uses the exact same URL/external-ID identity rules as `dedup.py`, plus
+    verified `application_identities` rows for prior applications whose vacancy
+    was submitted through a different board/agency row (structured evidence
+    stored by migration, never inferred from title alone). Fuzzy similarity
+    stays in `possible` and is never promoted.
+
+    Returns {confirmed, evidence, possible}.
     """
     from rapidfuzz import fuzz
 
@@ -432,11 +476,58 @@ async def find_applications_categorized(
         _external_ids_conflict,
         _url_key,
         extract_external_identity,
+        normalize_company_identity,
         seniority_conflicts,
     )
 
     def norm(s: str | None) -> str:
         return re.sub(r"[^a-z0-9 ]", " ", (s or "").lower()).strip()
+
+    def norm_title(s: str | None) -> str:
+        return re.sub(r"\s+", " ", norm(s)).strip()
+
+    def employer_match(a: str | None, b: str | None) -> bool:
+        na, nb = normalize_company_identity(a), normalize_company_identity(b)
+        if not na or not nb:
+            return False
+        if na == nb:
+            return True
+        short, long_ = sorted((na, nb), key=len)
+        return len(short) >= 5 and f" {short} " in f" {long_} "
+
+    def title_match(a: str | None, b: str | None) -> bool:
+        na, nb = norm_title(a), norm_title(b)
+        if not na or not nb:
+            return False
+        if na == nb:
+            return True
+        return (
+            fuzz.token_sort_ratio(na, nb) >= 96.0
+            and not seniority_conflicts(a, b)
+        )
+
+    # A check by job_id must also use that job's stored title/company/URL so
+    # prior evidence on another agency/board row is discoverable.
+    query_description = ""
+    query_vacancy_closed = None
+    if job_id:
+        cur_j = await conn.execute(
+            "SELECT title, company, url, apply_url, source, source_job_id, "
+            "COALESCE(description,'') AS description, extra FROM jobs WHERE id=?",
+            (job_id,),
+        )
+        jrow = await cur_j.fetchone()
+        if jrow:
+            title = title or jrow["title"]
+            company = company or jrow["company"]
+            url = url or jrow["apply_url"] or jrow["url"]
+            source = source or jrow["source"]
+            source_job_id = source_job_id or jrow["source_job_id"]
+            query_description = (jrow["description"] or "")[:2000]
+            try:
+                query_vacancy_closed = json.loads(jrow["extra"] or "{}").get("vacancy_closed")
+            except (TypeError, ValueError):
+                query_vacancy_closed = None
 
     cur = await conn.execute(
         """SELECT a.*, j.title AS job_title, j.company, j.url AS job_url,
@@ -467,19 +558,34 @@ async def find_applications_categorized(
                     pass
 
     query_id = extract_external_identity(
-        source=source, source_job_id=source_job_id, url=url, title=title
+        source=source, source_job_id=source_job_id, url=url, title=title,
+        description=query_description or None,
     )
     q_url_key = _url_key(url)
     t = norm(title)
 
+    identities_by_app: dict[str, list[dict]] = {}
+    try:
+        icur = await conn.execute(
+            "SELECT * FROM application_identities WHERE verified=1 ORDER BY id"
+        )
+        for irow in await icur.fetchall():
+            d = dict(irow)
+            identities_by_app.setdefault(d["application_id"], []).append(d)
+    except Exception:  # noqa: BLE001 - migration not applied yet on very old DB
+        identities_by_app = {}
+
     confirmed: list[dict] = []
+    evidence_matches: list[dict] = []
     possible: list[dict] = []
+    matched_app_ids: set[str] = set()
 
     for r in rows:
         row_clean = {k: v for k, v in r.items() if k not in ("evidence", "job_description")}
         if job_id and r.get("job_id") == job_id:
             row_clean["match_reason"] = "exact_job_id"
             confirmed.append(row_clean)
+            matched_app_ids.add(r["id"])
             continue
 
         row_id = extract_external_identity(
@@ -494,6 +600,7 @@ async def find_applications_categorized(
             if not _companies_conflict(company, r.get("company")):
                 row_clean["match_reason"] = "exact_external_id"
                 confirmed.append(row_clean)
+                matched_app_ids.add(r["id"])
                 continue
         if (query_id.get("requisition_id") and row_id.get("requisition_id")
                 and query_id["requisition_id"] == row_id["requisition_id"]
@@ -501,6 +608,7 @@ async def find_applications_categorized(
                 and not seniority_conflicts(title, r.get("job_title"))):
             row_clean["match_reason"] = "exact_requisition_id"
             confirmed.append(row_clean)
+            matched_app_ids.add(r["id"])
             continue
 
         # 2. Exact canonical URL match (primary, apply_url, or alternate URLs)
@@ -511,9 +619,41 @@ async def find_applications_categorized(
                 if not _companies_conflict(company, r.get("company")) and not _external_ids_conflict(query_id, row_id):
                     row_clean["match_reason"] = "exact_url"
                     confirmed.append(row_clean)
+                    matched_app_ids.add(r["id"])
                     continue
 
-        # 3. Fuzzy similarity ONLY (never promoted to confirmed!)
+        # 2b. Verified prior-application evidence identity (different board row).
+        if r["id"] not in matched_app_ids:
+            for ident in identities_by_app.get(r["id"], []):
+                reason = None
+                if q_url_key and ident.get("external_url_key") and q_url_key == ident["external_url_key"]:
+                    reason = "prior_application_url"
+                elif (query_id.get("requisition_id") and ident.get("requisition_id")
+                      and query_id["requisition_id"] == str(ident["requisition_id"]).lower()
+                      and (employer_match(company, ident.get("employer_display"))
+                           or _companies_match(company, r.get("company")))):
+                    reason = "prior_application_requisition"
+                elif (employer_match(company, ident.get("employer_display"))
+                      and title_match(title, ident.get("role_title_display"))):
+                    reason = "prior_application_employer_role"
+                if reason:
+                    ev_row = dict(row_clean)
+                    ev_row.update({
+                        "match_reason": reason,
+                        "identity_id": ident["id"],
+                        "employer": ident.get("employer_display"),
+                        "role_title": ident.get("role_title_display"),
+                        "requisition_id": ident.get("requisition_id"),
+                        "evidence_source": ident.get("evidence_source"),
+                        "evidence_text": (ident.get("evidence_text") or "")[:400],
+                    })
+                    evidence_matches.append(ev_row)
+                    matched_app_ids.add(r["id"])
+                    break
+            if r["id"] in matched_app_ids:
+                continue
+
+        # 3. Fuzzy similarity ONLY (never promoted to confirmed/evidence!)
         if t and not _external_ids_conflict(query_id, row_id):
             rt = norm(r.get("job_title"))
             title_r = fuzz.token_set_ratio(t, rt) if rt else 0
@@ -527,15 +667,91 @@ async def find_applications_categorized(
                 row_clean["match_reason"] = "fuzzy_title_only"
                 possible.append(row_clean)
 
-    return {"confirmed": confirmed[:20], "possible": possible[:10]}
+    return {
+        "confirmed": confirmed[:20],
+        "evidence": evidence_matches[:20],
+        "possible": possible[:10],
+        "query_vacancy_closed": query_vacancy_closed,
+    }
+
+
+async def upsert_application_identity(
+    conn: aiosqlite.Connection,
+    application_id: str,
+    *,
+    employer_display: str | None,
+    role_title_display: str | None,
+    requisition_id: str | None = None,
+    external_url_key: str | None = None,
+    evidence_source: str | None = None,
+    evidence_text: str | None = None,
+    verified: bool = True,
+) -> int:
+    """Store a verified cross-board identity for a prior application.
+
+    Only structured evidence with an explicit employer and role title may be
+    recorded. Returns the row id (existing row on repeat -> idempotent).
+    """
+    from .dedup import normalize_company_identity
+
+    def norm_title(s: str | None) -> str:
+        return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", (s or "").lower())).strip()
+
+    emp_disp = (employer_display or "").strip() or None
+    title_disp = (role_title_display or "").strip() or None
+    emp_norm = normalize_company_identity(emp_disp) or None
+    title_norm = norm_title(title_disp) or None
+    req = (requisition_id or "").strip().lower() or None
+    if not application_id or not emp_norm or not title_norm:
+        raise ValueError("application_id, employer and role title are required for a verified identity")
+    await conn.execute(
+        """INSERT INTO application_identities
+               (application_id, employer_display, employer_norm, role_title_display,
+                role_title_norm, requisition_id, external_url_key, evidence_source,
+                evidence_text, verified, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(application_id, employer_norm, role_title_norm, requisition_id)
+           DO UPDATE SET
+               employer_display=excluded.employer_display,
+               role_title_display=excluded.role_title_display,
+               external_url_key=COALESCE(excluded.external_url_key, application_identities.external_url_key),
+               evidence_source=excluded.evidence_source,
+               evidence_text=excluded.evidence_text,
+               verified=excluded.verified""",
+        (
+            application_id, emp_disp, emp_norm, title_disp, title_norm,
+            req, external_url_key, evidence_source,
+            (evidence_text or "")[:1000], 1 if verified else 0, now_iso(),
+        ),
+    )
+    cur = await conn.execute(
+        """SELECT id FROM application_identities
+           WHERE application_id=? AND employer_norm=? AND role_title_norm=?
+             AND COALESCE(requisition_id,'')=COALESCE(?, '')""",
+        (application_id, emp_norm, title_norm, req),
+    )
+    row = await cur.fetchone()
+    return int(row["id"]) if row else 0
+
+
+async def list_application_identities(conn: aiosqlite.Connection,
+                                      application_id: str | None = None) -> list[dict]:
+    if application_id:
+        cur = await conn.execute(
+            "SELECT * FROM application_identities WHERE application_id=? ORDER BY id",
+            (application_id,),
+        )
+    else:
+        cur = await conn.execute("SELECT * FROM application_identities ORDER BY id")
+    return [dict(r) for r in await cur.fetchall()]
 
 
 async def find_applications_like(conn: aiosqlite.Connection, url: str | None = None,
                                  title: str | None = None,
                                  company: str | None = None) -> list[dict]:
-    """Backward-compatible wrapper returning confirmed matches (plus possible)."""
+    """Backward-compatible wrapper returning confirmed + verified evidence + possible."""
     cat = await find_applications_categorized(conn, url=url, title=title, company=company)
-    return cat["confirmed"] + cat["possible"]
+    return cat["confirmed"] + cat["evidence"] + cat["possible"]
 
 
 def _url_norm(url: str | None) -> str | None:
@@ -600,6 +816,7 @@ async def sources_for_hashes(conn: aiosqlite.Connection,
 # -------------------------------------------------------- applications ----
 APP_STATUSES = {
     "planned", "applying", "submitted", "interview", "offer",
+    "pending_verification", "unknown",
     "rejected", "withdrawn", "failed",
 }
 
@@ -896,6 +1113,12 @@ def brief_from_row(row: dict, rank: int, is_new: bool, sources: list[str]) -> di
         "vacancy_closed": extra.get("vacancy_closed"),
         "closed_checked_at": extra.get("closed_checked_at"),
         "description_excerpt": (re.sub(r"\s+", " ", desc_text)[:240] or None) if desc_text else None,
+        "observed": bool(extra.get("observed")),
+        "observed_at": extra.get("observed_at"),
+        "discovered_via": extra.get("discovered_via"),
+        "first_seen": row.get("first_seen"),
+        "last_seen": row.get("last_seen"),
+        "facts_verified_at": extra.get("closed_checked_at") or row.get("fetched_at"),
     }
 
 

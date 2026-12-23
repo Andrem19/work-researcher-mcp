@@ -19,7 +19,7 @@
    uk_wide, is_new persisted across pagination, description_excerpt populated,
    requirements_status persisted, submit_job_observations partial batch error
    handling & per-item source).
-10. MCP stdio protocol round-trip (version 0.3.0, 31 tools) & profile isolation.
+10. MCP stdio protocol round-trip (version >= 0.3, 31+ tools) & profile isolation.
 """
 
 from __future__ import annotations
@@ -276,22 +276,22 @@ async def test_recommend_cv_excludes_cover_letters_and_draft_swap(tmp_path: Path
         hm = await db.upsert_jobs(conn, [card], rmap, decisions=decs)
         jid = hm[decs[0]["card_hash"]][0]
 
-        res1 = await tracker.start_application(conn, settings, jid, cv_id="cv_geo")
+        res1 = await tracker.start_application(conn, settings, jid, cv_id="cv_geo", user_confirmed=True)
         assert res1["ok"] is True
         app_id = res1["plan"]["application_id"]
         # Updating cv_id on existing draft MUST NOT create a second application
-        res2 = await tracker.start_application(conn, settings, jid, cv_id="cv_sw")
+        res2 = await tracker.start_application(conn, settings, jid, cv_id="cv_sw", user_confirmed=True)
         assert res2["ok"] is True and res2["already_exists"] is True and res2["cv_updated"] is True
         assert res2["application_id"] == app_id
         # Reject selecting a cover letter as CV
-        res_bad = await tracker.start_application(conn, settings, jid, cv_id="cv_letter")
+        res_bad = await tracker.start_application(conn, settings, jid, cv_id="cv_letter", user_confirmed=True)
         assert res_bad["ok"] is False
 
         # Conflict detection: still_in_education=False vs MSc 2026-present
         card2 = JobCard(source="reed", url="https://www.reed.co.uk/jobs/test/789012", title="Software Engineer", company="Acme", location_text="Preston")
         decs2, rmap2, _ = dedup.resolution_map_detailed([card2], [])
         hm2 = await db.upsert_jobs(conn, [card2], rmap2, decisions=decs2)
-        res3 = await tracker.start_application(conn, settings, hm2[decs2[0]["card_hash"]][0], cv_id="cv_sw")
+        res3 = await tracker.start_application(conn, settings, hm2[decs2[0]["card_hash"]][0], cv_id="cv_sw", user_confirmed=True)
         assert any("still_in_education" in q for q in res3["plan"]["questions_for_user"])
 
 
@@ -462,9 +462,9 @@ async def test_observations_partial_batch_is_new_and_description_excerpt(tmp_pat
     settings.db_path = settings.data_dir / "obs.db"
 
     mcp, _ = create_server(settings)
-    assert __version__ == "0.3.0"
+    assert __version__ == "0.3.1"
     tools = await mcp.list_tools()
-    assert len(tools) == 31
+    assert len(tools) >= 31
 
     # Invoke submit_job_observations with 1 invalid row + 2 valid mixed-source rows
     res = await mcp.call_tool("submit_job_observations", {

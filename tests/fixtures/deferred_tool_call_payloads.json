@@ -1,0 +1,10 @@
+{
+  "description": "Anonymized extract of DeferredToolCall payloads observed in sess_067b9233-6560-4838-bde2-0814c3638016. All 24 failures are client-side inputSchema validation: input was a JSON string while the DeferredToolCall contract requires a JSON object.",
+  "schema_expectation": {"name": "<tool name>", "input": {"js": "<javascript>"}},
+  "observed_error": "Tool input failed inputSchema validation (error_type=tool_execution_failed, duration_ms=0, server not reached)",
+  "examples": [
+    {"name": "mcp__work-researcher__browser_eval", "input": "{\"js\": \"JSON.stringify({u:location.href, t:document.body.innerText.replace(/\\s+/g,' ').slice(0,600)})\"}"},
+    {"name": "mcp__work-researcher__browser_eval", "input": "{\"js\": \"document.body.innerText.replace(/\\s+/g,' ').slice(0,700)\"}"},
+    {"name": "mcp__work-researcher__browser_eval", "input": "{\"js\": \"Array.from(document.querySelectorAll('input[type=radio]')).filter(r=>r.offsetParent!==null).apply(r=>r.value).join(',')\"}"}
+  ]
+}

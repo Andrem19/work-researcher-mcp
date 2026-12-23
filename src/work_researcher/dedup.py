@@ -69,7 +69,12 @@ _TOTALJOBS_ID_RE = re.compile(r"-job(\d{5,12})(?:/)?$")
 _LINKEDIN_ID_RE = re.compile(r"/jobs/view/(?:[^/]*-)?(\d{7,14})(?:/)?$")
 _WORKHUB_ID_RE = re.compile(r"/jobs/([a-f0-9]{20,})(?:/)?$", re.I)
 _GENERIC_ATS_ID_RE = re.compile(
-    r"/(?:careers/job|job-details|jobs|vacancy)/([A-Za-z0-9_-]{4,24})(?:/)?$"
+    r"/(?:careers/job|job-details|jobs|job|vacancy|vacancies)/([A-Za-z0-9_-]{3,24})(?:/|$)"
+)
+_STANTEC_VACANCY_RE = re.compile(r"/vacancies/(\d{2,10})(?:/|$)", re.I)
+_VACANCY_TEXT_RE = re.compile(
+    r"\bvacancy\s*(?:id|no\.?|number|ref(?:erence)?)?\s*[:#]?\s*([A-Z0-9][A-Z0-9-]{2,18})\b",
+    re.I,
 )
 
 
@@ -196,12 +201,18 @@ def extract_external_identity(
             if m:
                 id_kind, external_id = "taleo_req", m.group(1).lower()
                 req_id = m.group(1).lower()
+        elif "stantec.com" in (host_family or ""):
+            m = _STANTEC_VACANCY_RE.search(path)
+            if m:
+                id_kind, external_id = "stantec_vacancy", m.group(1)
+                req_id = m.group(1)
         elif host_family:
             # Generic employer ATS query params (e.g. ?id=330318, ?job=12345)
             for k, v in qparams:
-                if k in ("job", "jobid", "job_id", "requisitionid", "req", "id") and re.fullmatch(r"[A-Za-z0-9_-]{4,24}", v):
+                if k in ("job", "jobid", "job_id", "jobnumber", "job_number",
+                         "requisitionid", "req", "id", "vacancyid", "postingid") and re.fullmatch(r"[A-Za-z0-9_-]{4,24}", v):
                     id_kind, external_id = f"{host_family}_id", v.lower()
-                    if k in ("requisitionid", "req"):
+                    if k in ("requisitionid", "req", "vacancyid", "jobnumber", "job_number", "postingid"):
                         req_id = v.lower()
                     break
             if not external_id:
@@ -223,6 +234,12 @@ def extract_external_identity(
             candidate = m.group(1).strip().lower()
             if re.search(r"\d", candidate):
                 req_id = candidate
+        if not req_id:
+            m = _VACANCY_TEXT_RE.search(description)
+            if m:
+                candidate = m.group(1).strip().lower()
+                if re.search(r"\d", candidate):
+                    req_id = candidate
 
     identity_key = f"{host_family}::{id_kind}={external_id}" if (host_family and id_kind and external_id) else None
     return {

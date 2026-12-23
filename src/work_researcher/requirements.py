@@ -66,7 +66,10 @@ QUAL_PATTERNS = [
     (re.compile(r"\b(AAT\s*(?:Level\s*)?[1-4])\b", re.I), "qualification"),
     # Accounting certs: require exact uppercase token to avoid matching substrings/names
     (re.compile(r"(?<![A-Za-z])(CIMA|ACCA|ACA|CFA|ATT|CIOT)(?![A-Za-z])"), "qualification"),
-    (re.compile(r"\b(BSc|MSc|MEng|BEng|PhD)\b(?:\s*(?:\(Hons\)|Hons?|in\s+[A-Za-z][A-Za-z\s,&/]{2,40}))?", re.I), "qualification"),
+    (re.compile(
+        r"\b(BSc|MSc|MEng|BEng|PhD)\b(?:[ \t]*\(?(?:Hons?|Honours)\)?)?(?:\s+in\s+[A-Za-z][A-Za-z0-9\s,&/()-]{2,65})?",
+        re.I,
+    ), "qualification"),
     (re.compile(r"\b(bachelor'?s|master'?s|degree)\s+(?:degree\s+)?in\s+([A-Za-z][A-Za-z0-9\s,&/-]{2,40})", re.I), "qualification"),
     (re.compile(r"\b(CGeol|FGS|MGS|CEng|IEng|CSci|CITB|CSCS)\b"), "qualification"),
     (re.compile(r"\b(full\s+(?:UK\s+)?driving\s+licen[cs]e|driving\s+licen[cs]e)\b", re.I), "licence"),
@@ -91,6 +94,44 @@ _DEGREE_SYNONYMS = {
     "computer": ("computer science", "computing", "software"),
     "data": ("data analytics", "data engineering", "data science", "computer science"),
 }
+
+
+def _degree_level_ok(key: str, cv: str) -> bool:
+    """Check required degree level matches the candidate's degree level.
+
+    A master's requirement must not be satisfied by a BSc simply because the
+    subject matches; a combined "BSc or MSc" requirement accepts either.
+    """
+    levels: set[str] = set()
+    for lvl in ("bsc", "msc", "beng", "meng", "phd"):
+        if re.search(rf"(?<![a-z]){lvl}(?![a-z])", key):
+            levels.add(lvl)
+    if re.search(r"(?<![a-z])(?:bachelors?|bachelor['’]?s?)(?![a-z])", key):
+        levels.add("bachelor")
+    if re.search(r"(?<![a-z])(?:masters?|master['’]?s?)(?![a-z])", key):
+        levels.add("master")
+    if not levels:
+        return True
+
+    def has(pat: str) -> bool:
+        return bool(re.search(rf"(?<![a-z])(?:(?:{pat})s?|(?:{pat})['’]s?)(?![a-z])", cv))
+
+    for lvl in levels:
+        if lvl == "bsc" and has(r"bsc|bachelor"):
+            return True
+        if lvl == "bachelor" and has(r"bsc|bachelor"):
+            return True
+        if lvl == "msc" and has(r"msc|master"):
+            return True
+        if lvl == "master" and has(r"msc|master"):
+            return True
+        if lvl == "beng" and has(r"beng|bsc|bachelor"):
+            return True
+        if lvl == "meng" and has(r"meng|msc|master"):
+            return True
+        if lvl == "phd" and has(r"phd|doctorate"):
+            return True
+    return False
 
 # Accounting context guard: only treat ACA/ACCA/CIMA as accounting qualification
 # when surrounded by accounting/finance/chartered context or standalone bullet.
@@ -232,26 +273,69 @@ def match_requirements(reqs: dict, cv_text: str | None) -> dict:
             # Recent graduate / 2:1 classification gates MUST be surfaced for review.
             uncertain.append(req)
         elif rtype == "qualification":
-            key = value.replace("level", "").strip()
-            if "degree" in key or any(k in key for k in ("bsc", "msc", "bachelor", "master", "meng", "beng")):
-                # Check direct degree match or synonym group
-                matched_deg = False
-                for group_key, syns in _DEGREE_SYNONYMS.items():
-                    if group_key in key and any(s in cv for s in syns):
-                        matched_deg = True
-                        break
-                if not matched_deg:
-                    # Fallback: check BSc/MSc presence when JD asks generally for a degree
-                    if ("bsc" in cv or "msc" in cv) and ("relevant" in key or "related" in key or "degree" == key.strip()):
-                        matched_deg = True
+            key = value.replace("level", "").strip().lower()
+            deg_levels = ("bsc", "msc", "beng", "meng", "phd", "bachelor", "master", "degree")
+            if any(re.search(rf"(?<![a-z]){lvl}(?![a-z])", key) for lvl in deg_levels):
+                m_in = re.search(r"\b(?:in|of)\s+(.+)$", key)
+                subject = m_in.group(1).strip() if m_in else ""
+                if subject:
+                    matched_deg = False
+                    if _degree_level_ok(key, cv):
+                        # Prefer specific subject groups over broad buckets ("science"
+                        # must not turn "computer science" into a geology match).
+                        generic_groups = {"stem", "science", "engineering", "data"}
+                        matched_groups = [
+                            (g, syns) for g, syns in _DEGREE_SYNONYMS.items()
+                            if re.search(rf"(?<![a-z]){re.escape(g)}(?![a-z])", subject)
+                        ]
+                        specific_groups = [(g, syns) for g, syns in matched_groups if g not in generic_groups]
+                        groups_to_use = specific_groups or matched_groups
+                        for _group_key, syns in groups_to_use:
+                            for syn in syns:
+                                if len(syn) <= 3:
+                                    if re.search(rf"(?<![a-z0-9]){re.escape(syn)}(?![a-z0-9])", cv):
+                                        matched_deg = True
+                                        break
+                                elif re.search(rf"(?<![a-z0-9]){re.escape(syn)}(?![a-z0-9])", cv):
+                                    matched_deg = True
+                                    break
+                            if matched_deg:
+                                break
+                        if not matched_deg:
+                            toks = [
+                                t for t in re.findall(r"[a-z0-9]+", subject)
+                                if len(t) >= 4 and t not in (
+                                    "equivalent", "related", "relevant", "degree", "discipline",
+                                    "subject", "field", "other", "similar", "hons", "honours",
+                                    "science", "sciences", "studies", "with", "from",
+                                )
+                            ]
+                            if toks and any(
+                                re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", cv)
+                                for t in toks
+                            ):
+                                matched_deg = True
+                    if matched_deg:
+                        met.append(req)
                     else:
-                        toks = [t for t in key.split() if t not in ("degree", "in", "of", "a", "an", "or", "and", "hons", "bsc", "msc")]
-                        if toks and any(t in cv for t in toks):
-                            matched_deg = True
-                if matched_deg:
-                    met.append(req)
+                        ctx = (req.get("evidence_snippet") or "").lower()
+                        if re.search(r"\b(essential|required|must have|mandatory)\b", ctx):
+                            unmet.append(req)
+                        else:
+                            uncertain.append(req)
                 else:
-                    uncertain.append(req)
+                    key_levels = [lvl for lvl in deg_levels if re.search(rf"(?<![a-z]){lvl}(?![a-z])", key)]
+                    matched_deg = _degree_level_ok(key, cv)
+                    if matched_deg and not any(
+                        lvl in key_levels for lvl in ("bsc", "msc", "beng", "meng", "phd", "bachelor", "master")
+                    ):
+                        matched_deg = bool(re.search(
+                            r"(?<![a-z])(bsc|msc|beng|meng|phd|bachelor|master|degree)(?![a-z])", cv
+                        ))
+                    if matched_deg:
+                        met.append(req)
+                    else:
+                        uncertain.append(req)
             else:
                 qual_token = key.split()[0] if key else value
                 if qual_token and len(qual_token) >= 2:

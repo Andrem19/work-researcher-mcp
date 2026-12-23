@@ -1,0 +1,169 @@
+{
+  "cvs": {
+    "software": "Candidate CV - Software Engineering. BSc Computer Science. MSc Computer Science. Work Experience: Software Engineer, project work building Python REST APIs, SQL databases, automated tests with pytest, Git and CI/CD. Skills: Python, SQL, Git, Django, FastAPI, JavaScript, unit testing, data structures and algorithms. Full UK right to work. Based in Blackpool, UK.",
+    "geology": "Candidate CV - Engineering Geology. BSc Geology. Work Experience: Geologist, DYL Geotechnical, United Kingdom. Ground investigation, borehole logging, trial pits, soil and rock description, groundwater monitoring, factual reports. Full UK driving licence. Based in Blackpool, UK. Environmental monitoring and health and safety."
+  },
+  "jobs": [
+    {
+      "source": "reed",
+      "source_job_id": null,
+      "url": "https://careers.softwareco.example/vacancies/4321/junior-python-developer.html",
+      "apply_url": null,
+      "title": "Junior Python Developer (Remote)",
+      "company": "SoftwareCo Ltd",
+      "location_text": "Remote, UK",
+      "salary_raw": "£36,000 per year",
+      "salary_min": 36000.0,
+      "salary_max": 36000.0,
+      "salary_period": "year",
+      "description": "Fully remote UK role. We are hiring an entry-level / junior Python Developer to join our backend team. You will build REST APIs, data pipelines and automated tests with Python, SQL and Git, working closely with senior engineers and receiving structured mentoring. No prior commercial experience required; recent graduates are welcome. Essential requirements: BSc in Computer Science or equivalent; Python; SQL; Git. Full UK right to work required. Salary £36,000 per year. Start date 5 January 2027.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.4808,
+        "longitude": -2.2426,
+        "salary_source": "employer",
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "remote_junior_python"
+    },
+    {
+      "source": "reed",
+      "source_job_id": null,
+      "url": "https://www.reed.co.uk/jobs/junior-developer/57708111",
+      "apply_url": null,
+      "title": "Junior Developer",
+      "company": "TechRecruit Recruitment Ltd",
+      "location_text": "Remote, UK",
+      "salary_raw": "£38,000 per year",
+      "salary_min": 38000.0,
+      "salary_max": 38000.0,
+      "salary_period": "year",
+      "description": "Our client is seeking a Junior Developer to join their growing software team. This is a fully remote UK role working on web applications with Python and JavaScript. You will implement features, write tests and participate in code reviews. The client offers training and career progression. No prior commercial experience required; entry-level candidates welcome. Essential requirements: BSc in Computer Science or equivalent; Python. Salary £38,000 per year. Apply through the recruitment agency for consideration.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.4808,
+        "longitude": -2.2426,
+        "salary_source": "employer",
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "agency_developer"
+    },
+    {
+      "source": "reed",
+      "source_job_id": null,
+      "url": "https://careers.localsoft.example/vacancies/221/junior-software-engineer.html",
+      "apply_url": null,
+      "title": "Junior Software Engineer",
+      "company": "LocalSoft Ltd",
+      "location_text": "Warrington, Cheshire",
+      "salary_raw": "£36,000 per year",
+      "salary_min": 36000.0,
+      "salary_max": 36000.0,
+      "salary_period": "year",
+      "description": "On-site - Full time - Entry level. LocalSoft is hiring a Junior Software Engineer to build internal web applications and APIs using Python and SQL. The role is fully on-site five days per week in our Warrington office; remote working is not available. Requirements: BSc in Computer Science or equivalent; Python; SQL; ability to commute to Warrington. This is an entry-level position with training provided. Salary £36,000 per year.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.39,
+        "longitude": -2.59,
+        "salary_source": "employer",
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "onsite_far_developer"
+    },
+    {
+      "source": "reed",
+      "source_job_id": null,
+      "url": "https://careers.dataworks.example/vacancies/331/data-engineer.html",
+      "apply_url": null,
+      "title": "Data Engineer",
+      "company": "DataWorks Ltd",
+      "location_text": "Warrington, Cheshire",
+      "salary_raw": "£40,000 per year",
+      "salary_min": 40000.0,
+      "salary_max": 40000.0,
+      "salary_period": "year",
+      "description": "DataWorks is hiring an Entry level Data Engineer to build ETL pipelines and data warehouse models using Python and SQL. This is a hybrid role based in Warrington, combining home working with time in the office; the exact office frequency will be discussed at interview. Requirements: BSc in Computer Science or equivalent; Python; SQL. Full UK right to work required. Training and mentoring provided for early-career candidates. Salary £40,000 per year.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.39,
+        "longitude": -2.59,
+        "salary_source": "employer",
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "hybrid_unknown_days"
+    },
+    {
+      "source": "reed",
+      "source_job_id": null,
+      "url": "https://careers.dataworks.example/vacancies/332/data-engineer.html",
+      "apply_url": null,
+      "title": "Data Engineer",
+      "company": "DataWorks Ltd",
+      "location_text": "Warrington, Cheshire",
+      "salary_raw": "£40,000 per year",
+      "salary_min": 40000.0,
+      "salary_max": 40000.0,
+      "salary_period": "year",
+      "description": "DataWorks is hiring an Entry level Data Engineer to build ETL pipelines and data warehouse models using Python and SQL. This is a hybrid role based in Warrington: 2 days per week in the office and 3 days home working. Requirements: BSc in Computer Science or equivalent; Python; SQL. Full UK right to work required. Training and mentoring provided for early-career candidates. Salary £40,000 per year.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.39,
+        "longitude": -2.59,
+        "salary_source": "employer",
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "hybrid_2days"
+    },
+    {
+      "source": "reed",
+      "source_job_id": null,
+      "url": "https://careers.softwareco.example/vacancies/4331/graduate-software-engineer.html",
+      "apply_url": null,
+      "title": "Graduate Software Engineer (Remote)",
+      "company": "SoftwareCo Ltd",
+      "location_text": "Remote, UK",
+      "salary_raw": "£36,000 per year",
+      "salary_min": 36000.0,
+      "salary_max": 36000.0,
+      "salary_period": "year",
+      "description": "Fully remote UK role for a Graduate Software Engineer. Entry level position building web services and APIs with Python and SQL. No prior commercial experience required. Essential requirements: MSc in Computer Science or a closely related technical computing degree; Python; SQL. This role requires advanced computer science education and software engineering project experience. Training provided. Salary £36,000 per year.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.4808,
+        "longitude": -2.2426,
+        "salary_source": "employer",
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "remote_msc_wrong_cv"
+    },
+    {
+      "source": "reed",
+      "source_job_id": null,
+      "url": "https://careers.localsoft.example/vacancies/240/senior-software-engineer.html",
+      "apply_url": null,
+      "title": "Senior Software Engineer",
+      "company": "LocalSoft Ltd",
+      "location_text": "Remote, UK",
+      "salary_raw": "£65,000 per year",
+      "salary_min": 65000.0,
+      "salary_max": 65000.0,
+      "salary_period": "year",
+      "description": "Fully remote UK role for a Senior Software Engineer. Lead the design and delivery of Python and SQL services, mentoring engineers and owning architecture. Requirements: 5+ years of relevant experience in software engineering; BSc in Computer Science or equivalent; Python; SQL. You will work with product and platform teams on scalable systems. Salary £65,000 per year plus benefits.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.4808,
+        "longitude": -2.2426,
+        "salary_source": "employer",
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "senior_experience_developer"
+    }
+  ]
+}

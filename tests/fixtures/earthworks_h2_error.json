@@ -1,0 +1,7 @@
+{
+  "description": "Exact provider error persisted in searches.stats for sch_16b745933542 (sess_067b9233...)",
+  "provider": "earthworks",
+  "status": "error",
+  "http2_requested": true,
+  "error": "ImportError: Using http2=True, but the 'h2' package is not installed. Make sure to install httpx[http2]."
+}

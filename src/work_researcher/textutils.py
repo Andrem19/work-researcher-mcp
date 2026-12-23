@@ -16,7 +16,7 @@ _SAL_PATTERNS = [
     # £30,000 - £40,000 per annum | £300 - £400 per day
     (
         re.compile(
-            r"£?\s*([\d,]+(?:\.\d+)?)\s*(?:-|–|to)\s*£?\s*([\d,]+(?:\.\d+)?)\s*(?:/|per\s+)?(annum|year|yearly|month|monthly|week|weekly|day|daily|hour|hr|hourly)",
+            r"£?\s*([\d,]+(?:\.\d+)?)\s*(?:-|–|to)\s*£?\s*([\d,]+(?:\.\d+)?)\s*(?:/|per\s+|a\s+|an\s+)?(annum|year|yearly|month|monthly|week|weekly|day|daily|hour|hr|hourly)",
             re.I,
         ),
         "range",
@@ -24,7 +24,7 @@ _SAL_PATTERNS = [
     # £45,000 per annum | 45000/year
     (
         re.compile(
-            r"£?\s*([\d,]+(?:\.\d+)?)\s*(?:/|per\s+)?(annum|year|yearly|month|monthly|week|weekly|day|daily|hour|hr|hourly)\b",
+            r"£?\s*([\d,]+(?:\.\d+)?)\s*(?:/|per\s+|a\s+|an\s+)?(annum|year|yearly|month|monthly|week|weekly|day|daily|hour|hr|hourly)\b",
             re.I,
         ),
         "single",

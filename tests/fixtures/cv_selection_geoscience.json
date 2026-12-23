@@ -1,0 +1,10 @@
+{
+  "description": "Anonymized reproduction of CV mis-selection in v0.3.0: keyword coverage on full text beats domain purpose.",
+  "query": "geoscience",
+  "cvs": [
+    {"id": "cv_geo", "filename": "Candidate_CV_Engineering_Geology.docx", "doc_type": "cv", "purpose": "engineering_geology", "tags": ["geology"], "full_text": "BSc Geology. Ground investigation, borehole logging, soil and rock description, geological maps."},
+    {"id": "cv_data", "filename": "Candidate_CV_Data_Analytics.docx", "doc_type": "cv", "purpose": "data_analytics", "tags": ["data_analytics", "geology"], "full_text": "Data Analyst with geoscience background. SQL, Power BI, Python, dashboards."}
+  ],
+  "expected_v030_bug": "cv_data",
+  "expected_fixed": "cv_geo"
+}

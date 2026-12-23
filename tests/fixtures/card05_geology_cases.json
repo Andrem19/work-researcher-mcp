@@ -1,0 +1,188 @@
+{
+  "cv": "Candidate CV - Engineering Geology. BSc Geology (UK NARIC RQF Level 6). Full UK driving licence and own vehicle. Unrestricted right to work in the UK. Work Experience: Geologist / Site Manager, DYL Geotechnical, United Kingdom, Jun 2026-present: lead ground investigation site operations across the UK including boreholes, trial pits, groundwater monitoring, logging to BS 5930, sampling and factual reports. Previous five years ground investigation and geotechnical site experience in Ukraine: logging, trial pits, contaminated land, slope stability. Skills: ground investigation, site investigation, borehole logging, soil and rock description, groundwater and ground gas monitoring, environmental monitoring, factual reporting, health and safety, CSCS card.",
+  "jobs": [
+    {
+      "source": "reed",
+      "source_job_id": null,
+      "url": "https://careers.northwestgeoscience.example/vacancies/9001/environmental-geoscientist.html",
+      "apply_url": null,
+      "title": "Environmental Geoscientist | Energy",
+      "company": "NorthWest Geoscience Ltd",
+      "location_text": "Warrington, Cheshire",
+      "salary_raw": "Competitive salary",
+      "salary_min": null,
+      "salary_max": null,
+      "salary_period": null,
+      "description": "Join our team at NorthWest Geoscience as an Environmental Geoscientist in our Energy and Resources Group. If you are practical, organised and ready to build your career in environmental geoscience, we would love to hear from you. You will support ground investigation, groundwater and surface water monitoring, environmental monitoring, sample handling and chain of custody, logging and factual reporting across contaminated land and hydrogeology projects. Our hybrid approach gives 2 days per week in the office, with the rest homeworking. Essential requirements: BSc Hons in Geology or Geoscience; practical understanding of ground investigation and field data collection; full clean UK driving licence. This is a supportive early-career team with training provided and a competitive salary plus benefits. Start date 5 January 2027.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.39,
+        "longitude": -2.59,
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "environmental_geoscientist"
+    },
+    {
+      "source": "adzuna",
+      "source_job_id": "6010389071",
+      "url": "https://www.adzuna.co.uk/jobs/details/6010389071",
+      "apply_url": null,
+      "title": "Survey Processor",
+      "company": "Survey Services Group",
+      "location_text": "Wakefield, West Yorkshire",
+      "salary_raw": "£35,000 - £40,000 per year",
+      "salary_min": 35000.0,
+      "salary_max": 40000.0,
+      "salary_period": "year",
+      "description": "Survey Processor opportunity to join a growing survey team working across topographical, laser scanning and utility mapping surveys. The role is based from our Wakefield head office but could also support remote working, to assist the survey team in the post processing of survey data and production of survey deliverables in line with company and client requirements. Duties include QA checks, data processing in Trimble Business Centre or similar survey software, preparing reports and drawings, and liaising with survey managers. Requirements include attention to detail, IT literacy, and a full UK driving licence is preferred. This is an entry-level opportunity with training provided; flexible working patterns may be available.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.6833,
+        "longitude": -1.4977,
+        "salary_source": "employer",
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "survey_processor"
+    },
+    {
+      "source": "indeed",
+      "source_job_id": null,
+      "url": "https://careers.soilsinvestigation.example/vacancies/1242904/ground-investigation-engineers.html",
+      "apply_url": null,
+      "title": "Ground Investigation Engineers",
+      "company": "Soils Investigation Ltd",
+      "location_text": "Wigan, Greater Manchester",
+      "salary_raw": "£30,000 - £40,000 per year",
+      "salary_min": 30000.0,
+      "salary_max": 40000.0,
+      "salary_period": "year",
+      "description": "Ground Investigation Engineers - direct employer. We are recruiting experienced Ground Investigation Engineers UK-wide as part of our growing geotechnical team. The role is field-based with nationwide travel and includes logging to BS 5930, trial pitting, borehole supervision, groundwater and ground gas monitoring, soil and rock description, sampling and factual reporting. Essential requirements: BSc in Geology or Civil Engineering; previous UK ground investigation site experience is essential; 3+ years of relevant experience; full UK driving licence. Advertised salary £30,000 to £40,000 per year; paid expenses and subsistence may be available depending on project. Locations include Wigan, Bristol, Hemel Hempstead and Glasgow.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.544,
+        "longitude": -2.632,
+        "salary_source": "employer",
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "soils_ground_investigation"
+    },
+    {
+      "source": "totaljobs",
+      "source_job_id": null,
+      "url": "https://www.totaljobs.com/job/graduate-geotechnical-design-engineer-2027-environment/tier-one-civil-job108486716",
+      "apply_url": null,
+      "title": "Graduate Geotechnical Design Engineer 2027 - Environment",
+      "company": "Tier One Civil Ltd",
+      "location_text": "Warrington, Cheshire",
+      "salary_raw": null,
+      "salary_min": null,
+      "salary_max": null,
+      "salary_period": null,
+      "description": "On-site - Full time - Entry level. Graduate Geotechnical Design Engineer 2027 intake. They state £29,500. That is below the middle half of advertised pay for Geotechnical Engineer jobs on this board: £32,000 to £50,000, from 51 adverts. Attend meetings and site visits with Geotechnical Design Engineers to discuss project-specific requirements and solutions. Prepare Ground Investigation Reports and Geotechnical Design Reports, perform foundation assessments based on GI data, and summarise findings. Requirements: have achieved or be on track for a BSc or MSc in Geotechnical Design or Geology by September 2027; full UK driving licence; UK right to work. Start date September 2027. Closing date 14.01.2027.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.39,
+        "longitude": -2.59,
+        "salary_source": null,
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "graduate_design_2027"
+    },
+    {
+      "source": "adzuna",
+      "source_job_id": "6017010363",
+      "url": "https://www.adzuna.co.uk/jobs/details/6017010363",
+      "apply_url": null,
+      "title": "Land Quality Consultant (Hybrid working)",
+      "company": "Environmental Advisory Ltd",
+      "location_text": "Catcliffe, Rotherham",
+      "salary_raw": "£33,574 per year (Adzuna estimate)",
+      "salary_min": 33574.0,
+      "salary_max": 33574.0,
+      "salary_period": "year",
+      "description": "Land Quality Consultant - Hybrid work in Catcliffe. Field Work and Data Collection: participate in site investigations (soil, groundwater, gas monitoring), collecting samples and logging data. Data Analysis and Reporting: assist with interpreting field and laboratory results, conceptual site models and preliminary risk assessments. Regulatory awareness: UK environmental legislation, Part 2A, Environmental Permitting Regulations and CL:AIRE DoWCoP. Early Career Experience: some experience in site investigation is desirable but not mandatory. Requirements: Bachelor's degree in Environmental Science, Geoscience, Chemistry or Engineering; willingness to travel to sites; UK driving licence beneficial.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.42,
+        "longitude": -1.36,
+        "salary_source": "aggregator_estimate",
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "land_quality_consultant"
+    },
+    {
+      "source": "adzuna",
+      "source_job_id": "6016424839",
+      "url": "https://www.adzuna.co.uk/jobs/details/6016424839",
+      "apply_url": null,
+      "title": "Geophysical Field Technician",
+      "company": "GeoField Surveys Ltd",
+      "location_text": "Helsby, Frodsham",
+      "salary_raw": "£23,570 per year (Adzuna estimate)",
+      "salary_min": 23570.0,
+      "salary_max": 23570.0,
+      "salary_period": "year",
+      "description": "Geophysical Field Technician - Location: Helsby. Are you a Geophysics or Geoscience graduate looking to kick-start your career with hands-on experience and exciting projects across the UK? This is a fantastic opportunity for a recent graduate or someone in the early stages of their career who enjoys working outdoors, solving technical challenges and developing practical skills. You will use specialist geophysical equipment on ground investigation and utility surveying projects, supporting field teams and collecting data. Previous industry experience isn't essential; a full UK driving licence and willingness to travel are required. Requirements: BSc in Geophysics or Geoscience; practical outdoors attitude.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.27,
+        "longitude": -2.77,
+        "salary_source": "aggregator_estimate",
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "geophysical_field_technician"
+    },
+    {
+      "source": "adzuna",
+      "source_job_id": "6006433224",
+      "url": "https://www.adzuna.co.uk/jobs/details/6006433224",
+      "apply_url": null,
+      "title": "Section Engineer",
+      "company": "Ground Civil Contractors Ltd",
+      "location_text": "Birchwood, Warrington",
+      "salary_raw": "£31,899 per year (Adzuna estimate)",
+      "salary_min": 31899.0,
+      "salary_max": 31899.0,
+      "salary_period": "year",
+      "description": "Location: Birchwood office base but the role requires nationwide travel. We have an exciting opportunity for a Section Engineer to join the UK's largest geotechnical and ground engineering contractor. Working in our Civils Division, you will be responsible for operational delivery of civil engineering packages, managing site activities and ensuring compliance with design specifications, safety standards and programmes. You will coordinate site engineers, subcontractors and plant, maintain quality records and support health and safety briefings. Proven site experience is preferred; a full UK driving licence is required. Salary estimate provided by the board.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 53.42,
+        "longitude": -2.53,
+        "salary_source": "aggregator_estimate",
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "section_engineer"
+    },
+    {
+      "source": "cv-library",
+      "source_job_id": null,
+      "url": "https://www.cv-library.co.uk/job/225929917/project-engineer-geologist",
+      "apply_url": null,
+      "title": "Project Engineer Geologist",
+      "company": "GeoProject Services Ltd",
+      "location_text": "Hamilton, South Lanarkshire",
+      "salary_raw": "£35,000 per year",
+      "salary_min": 35000.0,
+      "salary_max": 35000.0,
+      "salary_period": "year",
+      "description": "Project Engineer Geologist. Location: Hamilton. A field role with travel across the UK required, with a mix of site and office work. Requirements: degree in Engineering, Geology, Geotechnical Engineering or closely related discipline essential; knowledge of ground investigation techniques, soil mechanics and geology; experience managing small and medium GI projects; preparation of extensive factual reports; full UK driving licence and willingness to travel. The successful candidate will supervise site investigations, log soils and rocks, manage subcontractors, and deliver factual reports to clients. Advertised salary is £35,000 per year plus competitive benefits.",
+      "posted_at": "2026-12-20T09:00:00+00:00",
+      "extra": {
+        "latitude": 55.777,
+        "longitude": -4.052,
+        "salary_source": "employer",
+        "vacancy_closed": false,
+        "closed_checked_at": "2026-12-23T22:00:00+00:00"
+      },
+      "key": "project_engineer_geologist"
+    }
+  ]
+}

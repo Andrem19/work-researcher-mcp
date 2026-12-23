@@ -1,9 +1,9 @@
 """MCP server wiring: search, CVs, applications and the embedded browser.
 
-Tool surface (31 tools, prefix-grouped, backward-compatible):
+Tool surface (32 tools, prefix-grouped, backward-compatible):
   profile    manage_profiles
   search     get_status, search_jobs, get_job, list_stored_jobs,
-             fetch_job_description, submit_job_observations, manage_blocklist
+             fetch_job_description, submit_job_observations, evaluate_jobs, manage_blocklist
   cv         list_cvs, sync_cvs
   apply      start_application, record_application, list_applications,
              check_applied, check_statement, record_sift_feedback,
@@ -19,11 +19,13 @@ Stdio transport; logs go to stderr only (stdout carries the protocol).
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import re
 import sys
 import time
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from mcp.server import MCPServer
@@ -39,39 +41,268 @@ from .ranking import score_job
 from .textutils import now_iso
 
 INSTRUCTIONS = (
-    "Work Researcher MCP v0.3.0: UK job search & application engine (31 tools). "
-    "CORE WORKFLOW: "
-    "(1) Call get_status (verify active_profile & source_plan) and read the matching CV "
-    "via list_cvs() + list_cvs(cv_id=..., include_text=true). "
-    "(2) Apply the user's current task constraints FIRST over config defaults. "
-    "(3) Run BOTH built-in search (search_jobs) AND a separate browser pass across "
-    "applicable browser sources (Indeed, Totaljobs if blocked, GOV.UK Work Hub "
-    "jobs.service.gov.uk/jobs, CV-Library, Glassdoor, LinkedIn/employer sites as allowed). "
-    "Pass search_id to attach multiple queries & submit_job_observations into ONE run. "
-    "(4) Save ALL browser findings via submit_job_observations BEFORE writing the final report. "
-    "(5) Verify finalists via fetch_job_description in small batches (2-3 IDs per call): "
-    "employer vs agency, open status, essential requirements, work mode, office days, and commute. "
-    "Never treat unknown facts or cookie stubs as 'match' or 'remote'. "
-    "(6) Report in Russian with 4 clear sections: "
-    "'Подходят сейчас', 'Перспективны, но нужны уточнения', "
-    "'Значимые исключения / уже отправленные заявки', and a source coverage table. "
-    "(7) Never query SQLite via shell/Bash — use list_stored_jobs and get_job. "
-    "(8) Search-only requests end WITHOUT applying. Submitting an application requires "
-    "explicit user selection and confirmation, pre-submit check of employer/title/req ID/"
-    "attached CV filename, and confirmation screenshot before record_application(status='submitted'). "
-    "BROWSER & CONTEXT: pass context_window (e.g. 1000000 for DeepSeek V4.1 Flash) on "
-    "search_jobs/get_job. Never use the separate playwright MCP for job pages — use only "
-    "this server's browser_* tools (persistent logins). Every mutating browser_* call returns "
-    "a fresh snapshot; avoid redundant snapshots. Use browser_snapshot(modal_only=true) for "
-    "wizards. When invoking deferred tools, pass `input` as a JSON object (never a JSON string). "
-    "STATEMENT-ASSESSED (Civil Service / DWP): open the advert and read 'Selection process "
-    "details' in full before drafting; gate every text with check_statement; record sift "
-    "scores with record_sift_feedback."
+    "Work Researcher MCP v0.3.1 (32 tools): UK job search, strict screening, safe applications.\n"
+    "LOOP: (1) get_status/manage_profiles list + list_cvs(cv_id=include_text=true) -> confirm active "
+    "profile and exact CV; pin via search_jobs(cv_id=..., role_domain=...) on one search_id; synonyms "
+    "keep the pin, a different role starts a NEW search_id; current user constraints override config "
+    "defaults. (2) Run synonym queries with the same search_id + context_window=1000000, page via "
+    "next_cursor; then browser pass with THIS server's browser_* tools only for applicable browser/blocked "
+    "sources (Indeed, GOV.UK Work Hub /jobs/search?keywords=..., Totaljobs if blocked, CV-Library, "
+    "Glassdoor UK, LinkedIn manual) and submit_job_observations(search_id=...) BEFORE reporting. "
+    "(3) Use get_job/list_stored_jobs (never Bash/SQL on the DB) -> fetch_job_description(search_id=..., "
+    "job_ids=2-3) -> evaluate_jobs(search_id=..., constraints=...) for verified_match/verified_fail/unknown "
+    "hard gates and 3 groups: suitable_now only if ALL gates verified_match; unknown -> needs_clarification "
+    "with a concrete question; estimates never prove advertised salary. (4) Report in Russian with 4 "
+    "sections + source coverage table; search-only requests end WITHOUT applying.\n"
+    "SAFETY: never read credentials/Login Data/cookies, never serve CVs via HTTP or Base64 through model/DOM; "
+    "browser_upload takes ONE concrete file inside cv_dir/data_dir and must be confirmed (upload.confirmed "
+    "filename/size); prefer browser_wait(text/selector/url_contains) state waits; stale ref -> fresh snapshot; "
+    "CAPTCHA/2FA/manual chooser -> ask the user. DeferredToolCall `input` MUST be a JSON OBJECT (never a JSON "
+    "string); never invent DeferredCall/DeferredTurn. State persists after compaction: reuse search_id / "
+    "cv_pinning / coverage / list_stored_jobs; retry a failed operation at most once with a different approach, "
+    "then report an honest blocker.\n"
+    "APPLY only on a later explicit user request naming the vacancy: check_applied(job_ids=[...]) -> "
+    "start_application(job_id, cv_id=..., user_confirmed=true); ask missing/conflicting facts in ONE message "
+    "(never invent right-to-work/education/experience/notice/salary/personal answers); CV swap in the same "
+    "draft returns cv_updated; verify employer/title/requisition/actual CV on the final screen; "
+    "record_application(status='submitted', user_confirmed=true, confirmation_text, confirmed_employer, "
+    "confirmed_job_title, confirmed_requisition_id, actual_cv_id, actual_cv_filename, idempotency_key, "
+    "evidence) only on unambiguous positive confirmation; unknown/timeout -> pending_verification (never "
+    "resubmit); mismatch/foreign confirmation is refused. Civil Service/DWP: follow assessment_protocol "
+    "and gate every text with check_statement."
 )
 
 logger = logging.getLogger("work_researcher")
 
 ResponseProfile = Literal["auto", "compact", "balanced", "wide"]
+
+# Keep default responses well below ZCode's 50 KB tool-result truncation
+# boundary even after the MCP framework pretty-prints tool JSON.
+_PAGE_BYTE_BUDGET = 28_000
+FETCH_BATCH_BUDGET_S = 24.0
+FETCH_ITEM_TIMEOUT_S = 12.0
+
+
+def _json_bytes(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, default=str, separators=(",", ":")).encode("utf-8"))
+
+
+def _encode_cursor(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(cursor: str | None) -> dict[str, Any] | None:
+    if not cursor:
+        return None
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001 - malformed cursor is a caller error
+        return None
+
+
+def _fit_items(items: list[dict[str, Any]], max_bytes: int = _PAGE_BYTE_BUDGET) -> tuple[list[dict[str, Any]], bool]:
+    """Return the longest prefix of items that fits the byte budget."""
+    out: list[dict[str, Any]] = []
+    used = 0
+    for item in items:
+        size = _json_bytes(item) + 2
+        if out and used + size > max_bytes - 1000:
+            return out, True
+        out.append(item)
+        used += size
+    return out, len(out) < len(items)
+
+
+def _error_payload(code: str, message: str, *, next_action: str | None = None,
+                   retryable: bool = False, **extra: Any) -> dict[str, Any]:
+    err: dict[str, Any] = {
+        "error": message,
+        "code": code,
+        "retryable": retryable,
+    }
+    if next_action:
+        err["next_action"] = next_action
+    err.update(extra)
+    return err
+
+
+def _aggregate_source_coverage(
+    saved_stats: dict[str, Any],
+    unique_by_source: dict[str, int] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Aggregate per-source status across all queries of one search_id."""
+    unique_by_source = unique_by_source or {}
+    by_source: dict[str, dict[str, Any]] = {}
+
+    def _entry(src: str) -> dict[str, Any]:
+        return by_source.setdefault(src, {
+            "source": src,
+            "statuses": [],
+            "method": None,
+            "ok": False,
+            "reason": None,
+            "browser_required": False,
+            "browser_fallback": None,
+            "queries_attempted": 0,
+            "queries_ok": 0,
+            "queries_empty": 0,
+            "queries_error": 0,
+            "queries_blocked": 0,
+            "queries_browser_required": 0,
+            "queries_reused": 0,
+            "jobs_sum": 0,
+            "new_jobs_sum": 0,
+            "cards_sum": 0,
+            "unique_jobs_in_run": unique_by_source.get(src, 0),
+            "query_coverage": [],
+        })
+
+    def _add_report(rep: dict[str, Any], query: str | None) -> None:
+        src = str(rep.get("provider") or rep.get("source") or "unknown")
+        e = _entry(src)
+        st = str(rep.get("status") or ("ok" if rep.get("ok") else "error"))
+        e["statuses"].append(st)
+        e["method"] = e["method"] or rep.get("method")
+        e["queries_attempted"] += 1
+        if st == "ok":
+            e["queries_ok"] += 1
+        elif st == "empty":
+            e["queries_empty"] += 1
+        elif st == "blocked":
+            e["queries_blocked"] += 1
+        elif st == "browser_required":
+            e["queries_browser_required"] += 1
+        elif st == "error":
+            e["queries_error"] += 1
+        if rep.get("reused"):
+            e["queries_reused"] += 1
+        if rep.get("browser_required") or st == "browser_required":
+            e["browser_required"] = True
+        if (rep.get("method") or "http") == "browser" and st == "ok":
+            e["_browser_ok"] = True
+        if rep.get("browser_fallback"):
+            e["browser_fallback"] = e["browser_fallback"] or rep.get("browser_fallback")
+        if rep.get("error") and st not in ("ok", "empty"):
+            e["reason"] = rep.get("error")
+        if st == "skipped_by_domain" and rep.get("error"):
+            e["reason"] = rep.get("error")
+        e["jobs_sum"] += int(rep.get("jobs") or 0)
+        e["new_jobs_sum"] += int(rep.get("new_jobs") or 0)
+        e["query_coverage"].append({
+            "query": query,
+            "status": st,
+            "jobs": int(rep.get("jobs") or 0),
+            "new_jobs": int(rep.get("new_jobs") or 0),
+            "reused": bool(rep.get("reused")),
+            "error": rep.get("error"),
+        })
+
+    for cov in saved_stats.get("coverage") or []:
+        if not isinstance(cov, dict):
+            continue
+        reports = cov.get("reports") or []
+        if isinstance(cov.get("cards"), int) and not reports:
+            continue
+        for rep in reports:
+            if isinstance(rep, dict):
+                _add_report(rep, cov.get("query"))
+                src = str(rep.get("provider") or rep.get("source") or "unknown")
+                if src in by_source:
+                    by_source[src]["cards_sum"] += int(cov.get("cards") or 0)
+    if not by_source:
+        for rep in (saved_stats.get("providers") or {}).values():
+            if isinstance(rep, dict):
+                _add_report(rep, None)
+
+    entries: list[dict[str, Any]] = []
+    for src in sorted(by_source):
+        e = by_source[src]
+        statuses = e.pop("statuses")
+        browser_ok = bool(e.pop("_browser_ok", False))
+        uniq = set(statuses)
+        if uniq <= {"ok", "empty"}:
+            agg = "ok" if "ok" in uniq else ("empty" if "empty" in uniq else "ok")
+        elif browser_ok and uniq <= {"ok", "empty", "browser_required", "blocked"}:
+            # The browser pass fulfilled a browser-only/blocked board for this run.
+            agg = "ok"
+            e["method"] = "browser"
+        elif uniq == {"skipped_by_domain"}:
+            agg = "skipped_by_domain"
+        elif uniq == {"not_configured"}:
+            agg = "not_configured"
+        elif uniq == {"browser_required"}:
+            agg = "browser_required"
+        elif uniq == {"blocked"}:
+            agg = "blocked"
+        elif len(uniq) == 1:
+            agg = next(iter(uniq))
+        elif any(s in ("ok", "empty") for s in statuses):
+            agg = "partial"
+        else:
+            for priority in ("blocked", "browser_required", "not_configured", "skipped_by_domain", "error"):
+                if priority in uniq:
+                    agg = priority
+                    break
+            else:
+                agg = "error"
+        e["status"] = agg
+        e["browser_required"] = agg == "browser_required"
+        e["ok"] = agg in ("ok", "empty", "skipped_by_domain")
+        entries.append(e)
+
+    status_counts: dict[str, int] = {}
+    for e in entries:
+        status_counts[e["status"]] = status_counts.get(e["status"], 0) + 1
+    summary = {
+        "sources_total": len(entries),
+        "status_counts": status_counts,
+        "ok_sources": [e["source"] for e in entries if e["status"] == "ok"],
+        "empty_sources": [e["source"] for e in entries if e["status"] == "empty"],
+        "partial_sources": [e["source"] for e in entries if e["status"] == "partial"],
+        "browser_required_sources": [e["source"] for e in entries if e["status"] == "browser_required"],
+        "blocked_sources": [e["source"] for e in entries if e["status"] == "blocked"],
+        "not_configured_sources": [e["source"] for e in entries if e["status"] == "not_configured"],
+        "skipped_sources": [e["source"] for e in entries if e["status"] == "skipped_by_domain"],
+        "error_sources": [e["source"] for e in entries if e["status"] == "error"],
+    }
+    return entries, summary
+
+
+async def _channel_stats(conn, search_id: str) -> dict[str, Any]:
+    cur = await conn.execute(
+        """SELECT js.source AS source, COUNT(DISTINCT sr.job_id) AS cnt
+           FROM search_results sr
+           JOIN jobs j ON j.id = sr.job_id
+           JOIN job_sources js ON js.content_hash = j.content_hash
+           WHERE sr.search_id = ?
+           GROUP BY js.source""",
+        (search_id,),
+    )
+    by_source = {r["source"]: int(r["cnt"]) for r in await cur.fetchall()}
+    cur = await conn.execute(
+        """SELECT j.id, j.extra FROM search_results sr
+           JOIN jobs j ON j.id = sr.job_id WHERE sr.search_id = ?""",
+        (search_id,),
+    )
+    observed_total = 0
+    by_via: dict[str, int] = {}
+    for r in await cur.fetchall():
+        try:
+            extra = json.loads(r["extra"] or "{}")
+        except (TypeError, ValueError):
+            extra = {}
+        if extra.get("observed"):
+            observed_total += 1
+            via = str(extra.get("discovered_via") or "browser_observation")
+            by_via[via] = by_via.get(via, 0) + 1
+    return {
+        "unique_jobs_by_source": by_source,
+        "browser_observed_jobs": observed_total,
+        "observed_jobs_by_via": by_via,
+    }
 
 _SEARCH_RESPONSE_PROFILES = {
     "compact": {"default_limit": 4, "max_limit": 8},
@@ -192,6 +423,8 @@ def _cache_signature(params: SearchParams, profile_id: str | None, cv_fp: str) -
         "exclude_training": bool(params.exclude_training),
         "drop_mismatch": bool(params.drop_mismatch),
         "drop_req_gap": bool(params.drop_req_gap),
+        "cv_id": params.cv_id or "",
+        "role_domain": (params.role_domain or "").lower(),
         "cv_fingerprint": cv_fp,
     }
 
@@ -274,9 +507,40 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             if cur is None or len(card.description or "") > len(cur.description or ""):
                 rep_cards[canon] = card
 
-        # Pick role-relevant CV(s) — NEVER the 3 longest docs blindly!
-        selected_cvs, cv_pick_reason = await _pick_cvs(conn, params.query, cv_id=cv_id)
+        # Pin the role-relevant CV for this search_id — NEVER re-pick from a
+        # synonym or drop to the 3 longest docs. Explicit cv_id wins.
+        from . import cvmanager as cv_mod
+
+        effective_cv_id = cv_id or params.cv_id
+        requested_domain = cv_mod.normalize_domain(params.role_domain)
+        selected_cvs, cv_pick_reason = await _pick_cvs(
+            conn,
+            {"title": params.query, "description": ""},
+            cv_id=effective_cv_id,
+            role_domain=requested_domain,
+        )
         cv_text = "\n".join((c.get("full_text") or "") for c in selected_cvs)
+        pinned_cv_id = selected_cvs[0]["id"] if selected_cvs else None
+        pinned_purpose = (
+            cv_mod.normalize_domain(selected_cvs[0].get("purpose")) if selected_cvs else None
+        )
+        inferred_domains = sorted(cv_mod.infer_role_domains(params.query))
+        pinned_domain = requested_domain or (inferred_domains[0] if inferred_domains else pinned_purpose)
+        if params.cv_id is None and pinned_cv_id:
+            params.cv_id = pinned_cv_id
+        if params.role_domain is None:
+            params.role_domain = pinned_domain
+        cv_pinning = {
+            "cv_id": pinned_cv_id,
+            "filename": selected_cvs[0]["filename"] if selected_cvs else None,
+            "purpose": pinned_purpose,
+            "role_domain": pinned_domain,
+            "requested_role_domain": requested_domain,
+            "match_reason": cv_pick_reason,
+            "mode": "explicit" if effective_cv_id else "auto_domain",
+            "pinned_for_search_id": True,
+            "note": "CV and role domain stay fixed for this search_id; use a separate search_id/authored profile for an adjacent role",
+        }
 
         # Pre-check which canonical hashes already existed & whether description changed
         canon_list = list(rep_cards.keys())
@@ -481,7 +745,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "providers": {r["provider"]: r for r in (source_reports or [])},
                 "coverage": [{
                     "query": params.query,
-                    "source_type": "observation" if observation_mode else "http",
+                    "source_type": "browser_observation" if observation_mode else "http",
+                    "method": "browser" if observation_mode else "http",
                     "at": now_iso(),
                     "cards": len(cards),
                     "new_jobs": sum(new_by_provider.values()),
@@ -494,6 +759,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "req_skipped": req_skipped,
                 "home": home,
                 "cv_used": cv_pick_reason,
+                "cv_pinning": cv_pinning,
                 "cache_signature": cache_sig,
                 "response_policy": response_policy,
             }
@@ -510,7 +776,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             cov = list(old_stats.get("coverage") or [])
             cov.append({
                 "query": params.query,
-                "source_type": "observation" if observation_mode else "http",
+                "source_type": "browser_observation" if observation_mode else "http",
+                "method": "browser" if observation_mode else "http",
                 "at": now_iso(),
                 "cards": len(cards),
                 "new_jobs": sum(new_by_provider.values()),
@@ -526,6 +793,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             for r in source_reports or []:
                 provs[r["provider"]] = r
             old_stats["providers"] = provs
+            if not old_stats.get("cv_pinning") and cv_pinning.get("cv_id"):
+                old_stats["cv_pinning"] = cv_pinning
             await conn.execute(
                 "UPDATE searches SET stats=? WHERE id=?",
                 (json.dumps(old_stats, ensure_ascii=False), run_id),
@@ -556,6 +825,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "location_skipped": location_skipped,
             "req_skipped": req_skipped,
             "cv_used": cv_pick_reason,
+            "cv_pinning": cv_pinning,
             "new_jobs": sum(new_by_provider.values()),
             "per_item": per_item,
         }
@@ -665,7 +935,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 key_ok = bool(settings.secret(name, "api_key"))
 
             if name == "findajob":
-                s_type, ready, fallback = "browser", True, "browser_open www.jobs.service.gov.uk/jobs → submit_job_observations"
+                s_type, ready, fallback = "browser", True, "browser_open www.jobs.service.gov.uk/jobs/search?keywords=<q>&locationId=&location=<place> → submit_job_observations"
             elif name == "reed":
                 s_type, ready, fallback = ("api" if key_ok else "html"), enabled, "HTML local search with pagination (no key needed)"
             elif name == "totaljobs":
@@ -791,7 +1061,23 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             out["cache_hit"] = True
             return out
 
-        cards_by_provider, reports = await run_search(settings, params.model_dump())
+        prior_reports: dict[str, dict[str, Any]] = {}
+        if attach_search_id:
+            async with db.connect(settings.db_path) as pconn:
+                cur = await pconn.execute("SELECT stats FROM searches WHERE id=?", (attach_search_id,))
+                prow = await cur.fetchone()
+            if prow and prow["stats"]:
+                try:
+                    pstats = json.loads(prow["stats"] or "{}")
+                    for pname, prep in (pstats.get("providers") or {}).items():
+                        if isinstance(prep, dict):
+                            prior_reports[pname] = prep
+                except (TypeError, ValueError):
+                    prior_reports = {}
+
+        cards_by_provider, reports = await run_search(
+            settings, params.model_dump(), prior_reports=prior_reports
+        )
         all_cards = [c for cards in cards_by_provider.values() for c in cards]
         report_dicts = [r.model_dump() for r in reports]
 
@@ -854,23 +1140,44 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             cur_s = await conn.execute("SELECT stats FROM searches WHERE id=?", (search_id,))
             srow = await cur_s.fetchone()
             saved_stats = json.loads(srow["stats"] or "{}") if srow and srow["stats"] else {}
+            channel = await _channel_stats(conn, search_id)
+            source_coverage, coverage_summary = _aggregate_source_coverage(
+                saved_stats, channel.get("unique_jobs_by_source") or {}
+            )
             if not rows and offset == 0:
                 return {
                     "active_profile": {"id": settings.profile_id, "display_name": settings.profile_name},
                     "search_id": search_id,
                     "total": 0,
+                    "returned": 0,
+                    "offset": 0,
+                    "has_more": False,
+                    "next_offset": None,
+                    "truncated": False,
                     "results": [],
                     "provider_reports": reports if reports is not None else list((saved_stats.get("providers") or {}).values()),
                     "coverage": saved_stats.get("coverage"),
+                    "source_coverage": source_coverage,
+                    "coverage_summary": coverage_summary,
+                    "unique_jobs_by_channel": channel,
                     "blocked_skipped": blocked_skipped if blocked_skipped is not None else saved_stats.get("blocked_skipped", 0),
                     "training_offers_skipped": training_skipped if training_skipped is not None else saved_stats.get("training_skipped", 0),
                     "location_skipped": location_skipped if location_skipped is not None else saved_stats.get("location_skipped", 0),
                     "req_skipped": req_skipped if req_skipped is not None else saved_stats.get("req_skipped", 0),
                     "cv_used": cv_used or saved_stats.get("cv_used"),
+                    "cv_pinning": saved_stats.get("cv_pinning"),
                     "note": "0 matching results after filters — inspect provider_reports & skip counts; also run browser pass for blocked/browser-only sources.",
                 }
             if not rows:
-                return {"search_id": search_id, "total": total, "results": [], "note": "end of results"}
+                return {
+                    "search_id": search_id, "total": total, "returned": 0,
+                    "offset": offset, "has_more": False, "next_offset": None,
+                    "truncated": False, "results": [],
+                    "source_coverage": source_coverage,
+                    "coverage_summary": coverage_summary,
+                    "unique_jobs_by_channel": channel,
+                    "note": "end of results",
+                }
             src_map = await db.sources_for_hashes(conn, [r["content_hash"] for r in rows])
             briefs = []
             for r in rows:
@@ -880,32 +1187,54 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 )
                 method, _u, _c = tracker_mod._apply_method(r)
                 b["apply_method"] = method
+                b["description_excerpt_only"] = True
+                b["full_description_available"] = True
                 briefs.append(b)
+            visible, cut_by_budget = _fit_items(briefs)
+            next_offset = offset + len(visible) if offset + len(visible) < total else None
             out: dict[str, Any] = {
                 "active_profile": {"id": settings.profile_id, "display_name": settings.profile_name},
                 "search_id": search_id,
                 "total": total,
-                "showing": f"{offset + 1}-{offset + len(rows)} of {total}",
-                "next_offset": offset + limit if offset + limit < total else None,
+                "returned": len(visible),
+                "offset": offset,
+                "limit": limit,
+                "showing": f"{offset + 1}-{offset + len(visible)} of {total}" if visible else f"0 of {total}",
+                "has_more": next_offset is not None,
+                "next_offset": next_offset,
+                "next_cursor": (
+                    _encode_cursor({"search_id": search_id, "offset": next_offset})
+                    if next_offset is not None else None
+                ),
+                "truncated": False,
+                "page_limited_by_budget": cut_by_budget,
                 "response_policy": response_policy,
                 "cv_used": cv_used or saved_stats.get("cv_used"),
-                "results": briefs,
+                "cv_pinning": saved_stats.get("cv_pinning"),
+                "results": visible,
                 "coverage": saved_stats.get("coverage"),
+                "source_coverage": source_coverage,
+                "coverage_summary": coverage_summary,
+                "unique_jobs_by_channel": channel,
                 "hints": [
+                    "Description excerpts are 240-char snippets only — call get_job(include_description=true) or fetch_job_description for the full JD before judging requirements",
                     "ALWAYS run browser pass on applicable browser sources (Indeed, Totaljobs if blocked, GOV.UK Work Hub, CV-Library, Glassdoor) and save via submit_job_observations(search_id=...)",
                     "Verify finalists with fetch_job_description (batches of 2-3 IDs) before recommending",
                     "Separate 'Подходят сейчас' from 'Нужны уточнения' (unknown requirements/employer/work_mode/salary)",
                 ],
             }
-            if out["next_offset"] is not None:
+            if next_offset is not None:
                 out["next_page"] = {
                     "search_id": search_id,
-                    "offset": out["next_offset"],
+                    "offset": next_offset,
+                    "cursor": out["next_cursor"],
                     "response_profile": response_policy["profile"],
                     "limit": limit,
                 }
             if reports is not None:
                 out["provider_reports"] = reports
+            else:
+                out["provider_reports"] = list((saved_stats.get("providers") or {}).values())
             if merged is not None:
                 out["duplicates_merged"] = merged
             if new_jobs is not None:
@@ -941,13 +1270,30 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         drop_mismatch: bool | None = None,
         drop_req_gap: bool | None = None,
         enrich_descriptions: int = 0,
+        cursor: str | None = None,
+        cv_id: str | None = None,
+        role_domain: str | None = None,
     ) -> dict:
         """Run a UK job search OR page an earlier search_id.
 
         To combine multiple queries into one run, pass `search_id` together with
         `query`! To page an existing run without re-searching, pass `search_id`
-        with `query=None` and `offset`.
-        """
+        with `query=None` and `offset` (or the returned `next_cursor`).
+
+        Pass `cv_id` / `role_domain` on the first query to pin the CV explicitly;
+        the pin is stored in the search_id and cannot be silently changed by later
+        synonyms (a conflicting explicit cv_id/role_domain is rejected)."""
+        cursor_data = _decode_cursor(cursor) if cursor else None
+        if cursor and cursor_data is None:
+            return _error_payload(
+                "invalid_cursor", "cursor is malformed",
+                next_action="call search_jobs again without cursor to restart from offset=0",
+            )
+        if cursor_data:
+            if search_id is None and isinstance(cursor_data.get("search_id"), str):
+                search_id = cursor_data["search_id"]
+            if isinstance(cursor_data.get("offset"), int) and cursor_data["offset"] >= 0:
+                offset = cursor_data["offset"]
         # Pagination only (no new query)
         if search_id and not query and not profile:
             if response_profile == "auto" and context_window is None and limit is None:
@@ -958,6 +1304,51 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             return await _page_results(search_id, response_policy, offset)
 
         response_policy = _resolve_response_policy(response_profile, context_window, limit)
+        from .cvmanager import normalize_domain as _norm_domain
+
+        # Pin/verify CV & role domain when merging into an existing search_id.
+        if search_id:
+            async with db.connect(settings.db_path) as pconn:
+                cur = await pconn.execute("SELECT params, stats FROM searches WHERE id=?", (search_id,))
+                srow = await cur.fetchone()
+            if srow:
+                try:
+                    saved_params = json.loads(srow["params"] or "{}")
+                    saved_stats = json.loads(srow["stats"] or "{}")
+                except (TypeError, ValueError):
+                    saved_params, saved_stats = {}, {}
+                pin = saved_stats.get("cv_pinning") or {}
+                pinned_cv = pin.get("cv_id") or saved_params.get("cv_id")
+                pinned_domain = pin.get("role_domain") or saved_params.get("role_domain")
+                if cv_id and pinned_cv and cv_id != pinned_cv:
+                    return _error_payload(
+                        "cv_pin_conflict",
+                        f"search_id {search_id} is pinned to CV {pinned_cv}; refusing to mix evaluations with {cv_id}",
+                        next_action="continue this search_id with the pinned CV, or start a NEW search_id for an adjacent role/profile",
+                        pinned_cv_id=pinned_cv, pinned_role_domain=pinned_domain, search_id=search_id,
+                    )
+                if role_domain and pinned_domain and _norm_domain(role_domain) != _norm_domain(pinned_domain):
+                    return _error_payload(
+                        "domain_pin_conflict",
+                        f"search_id {search_id} is pinned to role_domain={pinned_domain}; refusing {role_domain}",
+                        next_action="start a NEW search_id for a different role domain; do not mix rankings",
+                        pinned_cv_id=pinned_cv, pinned_role_domain=pinned_domain, search_id=search_id,
+                    )
+                cv_id = cv_id or pinned_cv
+                role_domain = role_domain or pinned_domain
+
+        if cv_id:
+            async with db.connect(settings.db_path) as vconn:
+                doc = await db.get_cv(vconn, cv_id)
+            if not doc:
+                return _error_payload("unknown_cv_id", f"unknown cv_id {cv_id}",
+                                      next_action="call list_cvs() and pass a valid cv_id")
+            if (doc.get("doc_type") or "cv") != "cv":
+                return _error_payload(
+                    "not_a_cv", f"document {doc['filename']} is '{doc.get('doc_type')}', not a CV",
+                    next_action="choose a confirmed doc_type='cv' document via list_cvs()",
+                )
+
         params_kwargs: dict[str, Any] = {}
         if profile:
             prof = settings.search_profiles.get(profile)
@@ -985,6 +1376,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         if drop_req_gap is not None:
             params_kwargs["drop_req_gap"] = drop_req_gap
         params_kwargs.pop("radius", None)
+        if cv_id:
+            params_kwargs["cv_id"] = cv_id
+        if role_domain:
+            params_kwargs["role_domain"] = _norm_domain(role_domain) or role_domain
         params = SearchParams(**{k: v for k, v in params_kwargs.items() if v is not None})
         if not params.query:
             return {"error": "query or profile is required"}
@@ -1042,6 +1437,13 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "requirements_unmet": extra.get("requirements_unmet"),
                     "vacancy_closed": extra.get("vacancy_closed"),
                     "closed_checked_at": extra.get("closed_checked_at"),
+                    "observed": bool(extra.get("observed")),
+                    "observed_at": extra.get("observed_at"),
+                    "discovered_via": extra.get("discovered_via"),
+                    "provenance": extra.get("provenance"),
+                    "external_identity": extra.get("external_identity"),
+                    "first_seen": job.get("first_seen"),
+                    "last_seen": job.get("last_seen"),
                 })
                 if statement_mod.is_civil_service(job):
                     job["assessment"] = "statement_assessed_civil_service"
@@ -1097,23 +1499,53 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             return {"blocklist": await db.blocklist_list(conn)}
 
     @mcp.tool()
-    async def fetch_job_description(job_ids: list[str], cv_id: str | None = None) -> dict:
+    async def fetch_job_description(
+        job_ids: list[str],
+        cv_id: str | None = None,
+        search_id: str | None = None,
+    ) -> dict:
         """Fetch FULL job descriptions in small batches (recommended 2-3 IDs per call).
 
         Uses structured main-content extraction (excluding nav/footer/cookies/similar jobs),
         never overwrites a good description with a cookie stub, enforces a 24s batch budget
-        returning partial results + `remaining_job_ids`, and re-runs seller, geo/work_mode,
-        and requirements checks."""
+        and a per-item timeout so one slow page never discards the rest of the batch.
+        Failed items are reported per item and may be retried by passing only their job_ids.
+        Re-runs seller, geo/work_mode, and requirements checks."""
         from . import geo as geo_mod
         from . import requirements as req_mod
         from . import seller as seller_mod
-        from .browser import BrowserError, get_session
+        from .browser import get_session
 
         if not job_ids:
-            return {"error": "job_ids list is empty"}
-        clean_ids = [j for j in job_ids if j]
+            return _error_payload("empty_ids", "job_ids list is empty",
+                                  next_action="pass 2-3 stored job_ids")
+        clean_ids: list[str] = []
+        for jid in job_ids:
+            if jid and jid not in clean_ids:
+                clean_ids.append(jid)
         if not clean_ids:
-            return {"error": "job_ids contained no valid ids"}
+            return _error_payload("empty_ids", "job_ids contained no valid ids",
+                                  next_action="pass 2-3 stored job_ids")
+        # Reuse the CV pinned in search_id; refuse mixing a conflicting cv_id.
+        if search_id:
+            async with db.connect(settings.db_path) as pconn:
+                cur = await pconn.execute("SELECT params, stats FROM searches WHERE id=?", (search_id,))
+                srow = await cur.fetchone()
+            if srow:
+                try:
+                    sp = json.loads(srow["params"] or "{}")
+                    ss = json.loads(srow["stats"] or "{}")
+                except (TypeError, ValueError):
+                    sp, ss = {}, {}
+                pin_cv = (ss.get("cv_pinning") or {}).get("cv_id") or sp.get("cv_id")
+                if cv_id and pin_cv and cv_id != pin_cv:
+                    return _error_payload(
+                        "cv_pin_conflict",
+                        f"search_id {search_id} is pinned to CV {pin_cv}; refusing {cv_id}",
+                        next_action="omit cv_id or pass the pinned CV",
+                        pinned_cv_id=pin_cv,
+                    )
+                cv_id = cv_id or pin_cv
         batch_ids = clean_ids[:10]
         deferred_ids = clean_ids[10:]
 
@@ -1123,77 +1555,69 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             for jid in batch_ids:
                 job = await db.get_job(conn, jid)
                 if not job:
-                    results.append({"job_id": jid, "error": "unknown"})
+                    results.append({
+                        "job_id": jid, "ok": False, "status": "unknown",
+                        "error": {"code": "unknown_job_id", "message": "unknown job_id",
+                                  "retryable": False, "next_action": "use a stored job_id from search results"},
+                        "error_message": "unknown job_id", "retryable": False,
+                    })
                 else:
                     jobs.append(job)
         if not jobs:
-            return {"results": results, "remaining_job_ids": deferred_ids}
+            return {
+                "results": results, "requested": len(clean_ids),
+                "attempted": len(results), "succeeded": 0,
+                "failed": len(results), "remaining_job_ids": deferred_ids,
+                "retryable_job_ids": [], "has_more": bool(deferred_ids),
+                "truncated": False, "note": "no valid jobs in batch",
+            }
 
         sess = get_session(settings)
         batch_start = time.monotonic()
-        batch_budget_s = 24.0
+        batch_budget_s = FETCH_BATCH_BUDGET_S
+        per_item_timeout_s = FETCH_ITEM_TIMEOUT_S
         remaining_ids: list[str] = list(deferred_ids)
+        retryable_ids: list[str] = []
+        succeeded = 0
 
-        for idx, job in enumerate(jobs):
-            if idx > 0 and (time.monotonic() - batch_start) >= batch_budget_s:
-                remaining_ids = [j["id"] for j in jobs[idx:]] + deferred_ids
-                break
+        async def _process(job: dict[str, Any], eval_res: dict[str, Any]) -> dict[str, Any]:
             jid = job["id"]
             url = job.get("apply_url") or job.get("url")
-            if not url:
-                results.append({"job_id": jid, "error": "no URL"})
-                continue
-            try:
-                per_url_timeout = min(15.0, max(5.0, batch_budget_s - (time.monotonic() - batch_start)))
-                await asyncio.wait_for(sess.open(url), timeout=per_url_timeout)
-                await sess._active().wait_for_timeout(900)
-                eval_res = await sess.evaluate(_EXTRACT_JD_JS)
-                payload = eval_res.get("result") or {}
-                raw_desc = (payload.get("text") or "").strip()[:8000]
-                body_sample = (payload.get("body_text_sample") or "").lower()
-                is_stub = req_mod.is_stub_or_cookie_text(raw_desc)
-                closed = any(
-                    marker in body_sample
-                    for marker in (
-                        "no longer accepting", "can no longer apply",
-                        "vacancy has been closed", "position has been filled",
-                        "closing date has passed", "this job has expired",
-                    )
+            payload = eval_res.get("result") or {}
+            raw_desc = (payload.get("text") or "").strip()[:8000]
+            body_sample = (payload.get("body_text_sample") or "").lower()
+            is_stub = req_mod.is_stub_or_cookie_text(raw_desc)
+            closed = any(
+                marker in body_sample
+                for marker in (
+                    "no longer accepting", "can no longer apply",
+                    "vacancy has been closed", "position has been filled",
+                    "closing date has passed", "this job has expired",
                 )
-                page_url = payload.get("url") or url
-            except (BrowserError, asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
-                results.append({
-                    "job_id": jid,
-                    "error": f"{type(exc).__name__}: {str(exc)[:120]}",
-                })
-                continue
-
+            )
+            page_url = payload.get("url") or url
             checked_at = now_iso()
             async with db.connect(settings.db_path) as conn:
                 old_desc = job.get("description") or ""
                 kept_old = is_stub and len(old_desc) > len(raw_desc)
                 final_desc = old_desc if kept_old else raw_desc
-
                 cur2 = await conn.execute("SELECT extra FROM jobs WHERE id=?", (jid,))
                 row = await cur2.fetchone()
                 extra = {}
                 try:
                     extra = json.loads(row["extra"] or "{}")
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, AttributeError):
                     pass
-
                 selected_cvs, cv_pick = await _pick_cvs(conn, {**job, "description": final_desc}, cv_id=cv_id)
                 cv_text = "\n".join((c.get("full_text") or "") for c in selected_cvs)
                 reqs = req_mod.extract_requirements(final_desc)
                 match = req_mod.match_requirements(reqs, cv_text)
-
                 pb, pb_reason, pb_conf = seller_mod.classify_detailed(
                     job.get("company"), final_desc, extra.get("recruiter"), page_url
                 )
                 wm = geo_mod.classify_work_mode(job.get("title"), final_desc)
                 office_days = geo_mod.extract_office_days(final_desc)
                 expenses = geo_mod.has_paid_expenses(final_desc)
-
                 extra.update({
                     "requirements_status": match["status"],
                     "requirements_unmet": [r["value"] for r in match["unmet"]],
@@ -1212,9 +1636,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     (final_desc, checked_at, json.dumps(extra, ensure_ascii=False), jid),
                 )
                 await conn.commit()
-
-            results.append({
+            return {
                 "job_id": jid,
+                "ok": True,
+                "status": "ok",
                 "url": page_url,
                 "selector": payload.get("selector"),
                 "description_length": len(final_desc),
@@ -1231,14 +1656,90 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "vacancy_closed": closed or False,
                 "closed_checked_at": checked_at,
                 "cv_used": cv_pick,
-            })
+            }
+
+        for idx, job in enumerate(jobs):
+            elapsed = time.monotonic() - batch_start
+            remaining_budget = batch_budget_s - elapsed
+            if idx > 0 and remaining_budget <= 1.0:
+                remaining_ids = [j["id"] for j in jobs[idx:]] + deferred_ids
+                break
+            url = job.get("apply_url") or job.get("url")
+            if not url:
+                results.append({
+                    "job_id": job["id"], "ok": False, "status": "no_url",
+                    "error": {"code": "no_url", "message": "job has no URL",
+                              "retryable": False, "next_action": "use apply URL from stored job"},
+                    "error_message": "no URL", "retryable": False,
+                })
+                continue
+            timeout_s = min(per_item_timeout_s, max(2.0, remaining_budget))
+
+            async def _do_fetch(target_url: str = url) -> dict[str, Any]:
+                await sess.open(target_url)
+                await sess._active().wait_for_timeout(900)
+                return await sess.evaluate(_EXTRACT_JD_JS) or {}
+
+            try:
+                eval_res = await asyncio.wait_for(_do_fetch(), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                retryable_ids.append(job["id"])
+                results.append({
+                    "job_id": job["id"], "ok": False, "status": "timeout",
+                    "error": {
+                        "code": "item_timeout",
+                        "message": f"item timed out after {timeout_s:.1f}s; later items were still attempted",
+                        "retryable": True,
+                        "next_action": "retry only this job_id in a later small batch",
+                    },
+                    "error_message": "timeout", "retryable": True,
+                })
+                continue
+            except Exception as exc:  # noqa: BLE001 - one item never blanks the batch
+                retryable_ids.append(job["id"])
+                results.append({
+                    "job_id": job["id"], "ok": False, "status": "error",
+                    "error": {
+                        "code": type(exc).__name__,
+                        "message": str(exc)[:200],
+                        "retryable": True,
+                        "next_action": "retry only this job_id; if it repeats, open the URL manually in browser",
+                    },
+                    "error_message": f"{type(exc).__name__}: {str(exc)[:120]}",
+                    "retryable": True,
+                })
+                continue
+            try:
+                item = await _process(job, eval_res)
+                results.append(item)
+                succeeded += 1
+            except Exception as exc:  # noqa: BLE001
+                retryable_ids.append(job["id"])
+                results.append({
+                    "job_id": job["id"], "ok": False, "status": "error",
+                    "error": {
+                        "code": "persist_error", "message": str(exc)[:200],
+                        "retryable": True,
+                        "next_action": "retry only this job_id",
+                    },
+                    "error_message": f"persist_error: {str(exc)[:120]}",
+                    "retryable": True,
+                })
 
         return {
             "results": results,
+            "requested": len(clean_ids),
+            "attempted": len(results),
+            "succeeded": succeeded,
+            "failed": len(results) - succeeded,
             "remaining_job_ids": remaining_ids,
+            "retryable_job_ids": retryable_ids,
+            "has_more": bool(remaining_ids),
+            "truncated": False,
+            "page_limited_by_budget": bool(remaining_ids),
             "note": (
                 f"Batch budget ({batch_budget_s:.0f}s) reached; call again for remaining_job_ids"
-                if remaining_ids else "ok"
+                if remaining_ids else ("partial: retry retryable_job_ids only" if retryable_ids else "ok")
             ),
         }
 
@@ -1258,8 +1759,20 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         days_old: int = 30,
         offset: int = 0,
         limit: int = 20,
+        cursor: str | None = None,
     ) -> dict:
-        """Search the LOCAL job database without board calls (use INSTEAD of SQL/Bash)."""
+        """Search the LOCAL job database without board calls (use INSTEAD of SQL/Bash).
+
+        Returns a compact, byte-bounded page; page through `next_cursor`/`next_offset`
+        for all matches, or pass `job_id` for one vacancy."""
+        cursor_data = _decode_cursor(cursor) if cursor else None
+        if cursor and cursor_data is None:
+            return _error_payload(
+                "invalid_cursor", "cursor is malformed",
+                next_action="repeat list_stored_jobs without cursor",
+            )
+        if cursor_data and isinstance(cursor_data.get("offset"), int) and cursor_data["offset"] >= 0:
+            offset = cursor_data["offset"]
         limit = max(1, min(int(limit), 100))
         offset = max(0, int(offset))
         async with db.connect(settings.db_path) as conn:
@@ -1297,6 +1810,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             sql = (
                 "SELECT j.id, j.title, j.company, j.location_text, j.salary_raw, "
                 "j.posted_at, j.source, j.url, j.extra, j.description, "
+                "j.first_seen, j.last_seen, "
                 "(SELECT a.status FROM applications a WHERE a.job_id=j.id ORDER BY a.updated_at DESC LIMIT 1) AS app_status "
                 f"FROM jobs j{joins} WHERE {' AND '.join(where)} "
                 + ("ORDER BY sr.rank ASC" if search_id else "ORDER BY j.last_seen DESC")
@@ -1344,14 +1858,32 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "requirements_unmet": extra.get("requirements_unmet"),
                     "has_description": len(desc) > 200,
                     "description_excerpt": re.sub(r"\s+", " ", desc)[:200] if desc else None,
+                    "description_excerpt_only": True,
+                    "first_seen": r["first_seen"],
+                    "last_seen": r["last_seen"],
+                    "observed": bool(extra.get("observed")),
+                    "observed_at": extra.get("observed_at"),
+                    "discovered_via": extra.get("discovered_via"),
+                    "canonical_url_key": extra.get("canonical_url_key"),
                 })
-            page = filtered[offset:offset + limit]
+            candidate_page = filtered[offset:offset + limit]
+            page, cut_by_budget = _fit_items(candidate_page)
+            next_offset = offset + len(page) if offset + len(page) < len(filtered) else None
             return {
                 "jobs": page,
                 "count": len(page),
+                "returned": len(page),
                 "total": len(filtered),
                 "offset": offset,
-                "next_offset": offset + limit if offset + limit < len(filtered) else None,
+                "limit": limit,
+                "has_more": next_offset is not None,
+                "next_offset": next_offset,
+                "next_cursor": (
+                    _encode_cursor({"offset": next_offset})
+                    if next_offset is not None else None
+                ),
+                "truncated": False,
+                "page_limited_by_budget": cut_by_budget,
             }
 
     @mcp.tool()
@@ -1392,6 +1924,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 errors.append({"index": idx, "error": "observation needs title or url"})
                 continue
             sal = parse_salary(obs.salary_raw)
+            observed_at = (obs.observed_at or datetime.now(UTC)).isoformat()
+            discovered_via = (obs.discovered_via or "browser_observation").strip()
+            ext_id = dedup.extract_external_identity(
+                source=obs.source, source_job_id=obs.source_job_id,
+                url=obs.url, title=obs.title, description=obs.description,
+            )
             valid_cards.append(JobCard(
                 source=obs.source.strip().lower(),
                 source_job_id=obs.source_job_id,
@@ -1408,7 +1946,14 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 work_from_home=obs.work_from_home,
                 description=obs.description,
                 posted_at=obs.posted_at,
-                extra={"observed": True, "discovered_via": "browser_observation"},
+                extra={
+                    "observed": True,
+                    "discovered_via": discovered_via,
+                    "observed_at": observed_at,
+                    "provenance": "browser_or_manual_observation",
+                    "external_identity": ext_id,
+                    "canonical_url_key": dedup._url_key(obs.url),
+                },
             ))
             valid_indices.append(idx)
 
@@ -1422,6 +1967,21 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             }
 
         eff_query = query or (valid_cards[0].title or "browser observation")
+        pinned_cv = None
+        pinned_domain = None
+        if search_id:
+            async with db.connect(settings.db_path) as pconn:
+                cur = await pconn.execute("SELECT params, stats FROM searches WHERE id=?", (search_id,))
+                srow = await cur.fetchone()
+            if srow:
+                try:
+                    sp = json.loads(srow["params"] or "{}")
+                    ss = json.loads(srow["stats"] or "{}")
+                except (TypeError, ValueError):
+                    sp, ss = {}, {}
+                pin = ss.get("cv_pinning") or {}
+                pinned_cv = pin.get("cv_id") or sp.get("cv_id")
+                pinned_domain = pin.get("role_domain") or sp.get("role_domain")
         params = SearchParams(
             query=eff_query,
             location=settings.default_location,
@@ -1431,12 +1991,20 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             exclude_training=settings.exclude_training,
             drop_mismatch=False,
             drop_req_gap=False,
+            cv_id=pinned_cv,
+            role_domain=pinned_domain,
         )
         per_source_counts: dict[str, int] = {}
         for c in valid_cards:
             per_source_counts[c.source] = per_source_counts.get(c.source, 0) + 1
         src_reports = [
-            {"provider": src, "ok": True, "status": "ok", "jobs": cnt, "new_jobs": 0, "error": None, "duration_ms": 0}
+            {
+                "provider": src, "ok": True, "status": "ok", "jobs": cnt,
+                "new_jobs": 0, "error": None, "duration_ms": 0,
+                "method": "browser", "query": eff_query,
+                "browser_required": False, "browser_fallback": None,
+                "observed": True, "provenance": "browser_or_manual_observation",
+            }
             for src, cnt in per_source_counts.items()
         ]
 
@@ -1448,6 +2016,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 search_id=search_id,
                 source_reports=src_reports,
                 observation_mode=True,
+                cv_id=pinned_cv,
             )
             for src, cnt in per_source_counts.items():
                 await db.log_observation(conn, task_id, observation_type, src, cnt, ev_summary["search_id"])
@@ -1455,19 +2024,51 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
         items: list[dict[str, Any]] = list(errors)
         for orig_idx, detail in zip(valid_indices, ev_summary["per_item"], strict=True):
-            detail["index"] = orig_idx
-            items.append(detail)
+            d = {
+                "index": orig_idx,
+                "source": detail.get("source"),
+                "job_id": detail.get("job_id"),
+                "status": detail.get("status"),
+                "match_type": detail.get("match_type"),
+                "merge_reason": detail.get("merge_reason"),
+                "conflict_reason": detail.get("conflict_reason"),
+                "already_applied": detail.get("already_applied"),
+                "posted_by": detail.get("posted_by"),
+                "work_mode": detail.get("work_mode"),
+                "location_status": detail.get("location_status"),
+                "requirements_status": detail.get("requirements_status"),
+                "skipped_reason": detail.get("skipped_reason"),
+                "error": detail.get("error"),
+            }
+            sims = detail.get("similar_candidates") or []
+            if sims:
+                d["similar_candidates"] = sims[:3]
+            items.append(d)
         items.sort(key=lambda x: x["index"])
-
-        return {
+        total_items = len(items)
+        visible_items, cut_by_budget = _fit_items(items)
+        out = {
             "search_id": ev_summary["search_id"],
             "stored": len(valid_cards),
             "invalid": len(errors),
             "new_jobs": ev_summary["new_jobs"],
             "duplicates_merged": ev_summary["duplicates_merged"],
             "by_source": per_source_counts,
-            "items": items,
+            "cv_pinning": ev_summary.get("cv_pinning"),
+            "items": visible_items,
+            "items_total": total_items,
+            "items_returned": len(visible_items),
+            "items_truncated": cut_by_budget,
+            "truncated": cut_by_budget,
+            "has_more_items": cut_by_budget,
         }
+        if cut_by_budget:
+            out["omitted_indexes"] = [it["index"] for it in items[len(visible_items):]]
+            out["note"] = (
+                "All observations were stored; per-item summary was capped to stay under "
+                "the response budget — query list_stored_jobs(search_id=...) for the rest."
+            )
+        return out
 
     # ----------------------------------------------------------------- cv ----
     @mcp.tool()
@@ -1551,11 +2152,15 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         job_id: str,
         cv_id: str | None = None,
         notes: str | None = None,
+        user_confirmed: bool = False,
     ) -> dict:
-        """Begin applying to a job (refuses double-apply on confirmed applications;
-        allows updating `cv_id` on an existing draft)."""
+        """Begin applying to a job (requires explicit user_confirmed=true for THIS
+        vacancy; refuses double-apply on confirmed applications; allows updating
+        `cv_id` on an existing draft without creating a second application)."""
         async with db.connect(settings.db_path) as conn:
-            result = await tracker_mod.start_application(conn, settings, job_id, cv_id, notes)
+            result = await tracker_mod.start_application(
+                conn, settings, job_id, cv_id, notes, user_confirmed=user_confirmed
+            )
             await conn.commit()
         result["active_profile"] = {
             "id": settings.profile_id,
@@ -1574,36 +2179,495 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         cv_id: str | None = None,
         actual_cv_id: str | None = None,
         actual_cv_filename: str | None = None,
+        user_confirmed: bool = False,
+        confirmation_text: str | None = None,
+        confirmation_url: str | None = None,
+        confirmed_employer: str | None = None,
+        confirmed_job_title: str | None = None,
+        confirmed_requisition_id: str | None = None,
+        portal_status: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict:
-        """Update an application (status, cv_id on draft, actual_cv_id/filename, notes, evidence)."""
+        """Update an application record safely.
+
+        `status='submitted'` is accepted ONLY when ALL hold:
+        - `user_confirmed=true` (explicit user permission for this exact vacancy),
+        - `confirmation_text` is an unambiguous positive portal confirmation
+          (negative -> failed; missing/ambiguous -> pending_verification),
+        - `confirmed_employer` and `confirmed_job_title` match the job row,
+        - `actual_cv_id`/`actual_cv_filename` resolve to the real submitted CV
+          (planned cv_id is never silently treated as the actual CV),
+        - no other submitted application exists for the same job.
+        A different employer/title/requisition/CV or a foreign confirmation on
+        an already-submitted record is refused; identical repeats return
+        idempotent_replay=true without creating a second row or changing
+        submitted_at. Uncertain portal results are stored as
+        pending_verification (never submitted) and must not be resubmitted."""
+        import json as _json
+
+        from . import submission as submission_mod
+
+        def _load_ev(raw) -> dict:
+            try:
+                v = _json.loads(raw or "{}") if isinstance(raw, str) else (raw or {})
+                return v if isinstance(v, dict) else {}
+            except (TypeError, ValueError):
+                return {}
+
         async with db.connect(settings.db_path) as conn:
-            if cv_id:
-                doc = await db.get_cv(conn, cv_id)
+            current = await db.get_application(conn, application_id)
+            if current is None:
+                return {"ok": False, "code": "unknown_application_id",
+                        "error": f"unknown application_id {application_id}"}
+            for key, cv_value in (("cv_id", cv_id), ("actual_cv_id", actual_cv_id)):
+                if not cv_value:
+                    continue
+                doc = await db.get_cv(conn, cv_value)
                 if not doc:
-                    return {"error": f"unknown cv_id {cv_id}"}
+                    return {"ok": False, "code": f"unknown_{key}",
+                            "error": f"unknown {key} {cv_value}"}
                 if (doc.get("doc_type") or "cv") != "cv":
-                    return {"error": f"document {doc['filename']} is '{doc.get('doc_type')}', not a CV"}
+                    return {"ok": False, "code": "not_a_cv",
+                            "error": f"document {doc['filename']} is '{doc.get('doc_type')}', not a CV"}
+                if key == "actual_cv_id" and not actual_cv_filename:
+                    actual_cv_filename = doc["filename"]
+            job = await db.get_job(conn, current["job_id"])
+            if job is None:
+                return {"ok": False, "code": "unknown_job",
+                        "error": f"unknown job for application {application_id}"}
+            status_norm = status.lower().strip() if isinstance(status, str) else status
+
+            # Never silently downgrade an already submitted record.
+            if current.get("status") in ("submitted", "interview", "offer") and status_norm in (
+                "planned", "applying", "pending_verification", "unknown", "failed"
+            ):
+                return {
+                    "ok": False, "code": "submitted_record_locked",
+                    "error": (
+                        f"application is already {current.get('status')} (submitted_at="
+                        f"{current.get('submitted_at')}); refusing to change it to {status_norm!r}"
+                    ),
+                    "application": current,
+                }
+
+            if status_norm == "submitted":
+                val = await submission_mod.validate_submission(
+                    conn, current, job,
+                    user_confirmed=user_confirmed,
+                    confirmation_text=confirmation_text,
+                    confirmation_url=confirmation_url,
+                    confirmed_employer=confirmed_employer,
+                    confirmed_job_title=confirmed_job_title,
+                    confirmed_requisition_id=confirmed_requisition_id,
+                    actual_cv_id=actual_cv_id,
+                    actual_cv_filename=actual_cv_filename,
+                    portal_status=portal_status,
+                )
+                decision = val.get("decision")
+
+                # Existing submitted record: replay / supplemental evidence, never duplicate.
+                if current.get("status") in ("submitted", "interview", "offer"):
+                    if decision == "refused" and val.get("code") in (
+                        "confirmation_employer_mismatch", "confirmation_title_mismatch",
+                        "confirmation_requisition_mismatch", "actual_cv_mismatch",
+                        "unknown_actual_cv", "unknown_actual_cv_id", "actual_cv_required",
+                    ):
+                        return {
+                            "ok": False, "code": "duplicate_or_foreign_confirmation",
+                            "detail_code": val.get("code"),
+                            "error": (
+                                "application already recorded as submitted with different confirmation "
+                                f"details ({val.get('code')}): {val.get('error')} — refusing to alter the record"
+                            ),
+                            "application": current,
+                        }
+                    if decision == "submitted":
+                        cur_ev = _load_ev(current.get("evidence"))
+                        stored = cur_ev.get("submission") if isinstance(cur_ev.get("submission"), dict) else {}
+                        conf = val["confirmation"]
+                        cv_meta = val["actual_cv"]
+                        conflicts: list[str] = []
+                        if stored.get("confirmation_text") and stored["confirmation_text"] != conf["text"]:
+                            conflicts.append("confirmation_text")
+                        if stored.get("employer") and stored["employer"].strip().lower() != conf["employer"].strip().lower():
+                            conflicts.append("employer")
+                        if stored.get("job_title") and stored["job_title"].strip().lower() != conf["job_title"].strip().lower():
+                            conflicts.append("job_title")
+                        if stored.get("requisition") and submission_mod._norm_ident(stored["requisition"]) != submission_mod._norm_ident(conf["requisition"]):
+                            conflicts.append("requisition")
+                        if stored.get("actual_cv_id") and stored["actual_cv_id"] != cv_meta["id"]:
+                            conflicts.append("actual_cv_id")
+                        if idempotency_key and stored.get("idempotency_key") and idempotency_key != stored.get("idempotency_key"):
+                            conflicts.append("idempotency_key")
+                        if conflicts:
+                            return {
+                                "ok": False, "code": "duplicate_or_foreign_confirmation",
+                                "error": (
+                                    "incoming confirmation differs from the already recorded submission "
+                                    f"({', '.join(conflicts)}); refusing duplicate/foreign confirmation"
+                                ),
+                                "conflicts": conflicts,
+                                "application": current,
+                            }
+                    # replay or supplemental evidence/notes on the same row
+                    changed = bool(evidence or notes is not None or cover_letter is not None or cv_id)
+                    if changed:
+                        updated = await db.update_application(
+                            conn, application_id, notes=notes, cover_letter=cover_letter,
+                            evidence=evidence, cv_id=cv_id,
+                        )
+                        await conn.commit()
+                    else:
+                        updated = current
+                    return {
+                        "ok": True,
+                        "status": current.get("status"),
+                        "idempotent_replay": True,
+                        "already_recorded": True,
+                        "supplemental_update": changed,
+                        "application": updated,
+                    }
+
+                if decision == "refused":
+                    return {
+                        "ok": False, "code": val.get("code"),
+                        "error": val.get("error"),
+                        "application": {
+                            "id": current["id"], "job_id": current["job_id"],
+                            "status": current["status"], "submitted_at": current.get("submitted_at"),
+                        },
+                        "actual_cv": val.get("actual_cv"),
+                    }
+                if decision == "failed":
+                    attempt = {
+                        "result": "failed",
+                        "confirmation_text": (confirmation_text or "")[:600],
+                        "confirmation_url": confirmation_url,
+                        "portal_status": portal_status,
+                        "confirmation_class": val.get("confirmation_class"),
+                        "idempotency_key": idempotency_key,
+                        "recorded_at": now_iso(),
+                    }
+                    ev_in = dict(evidence or {})
+                    ev_in.update({"submission_attempt": attempt})
+                    cv_meta = val.get("actual_cv") or {}
+                    try:
+                        updated = await db.update_application(
+                            conn, application_id, status="failed", notes=notes,
+                            cover_letter=cover_letter, evidence=ev_in,
+                            cv_id=cv_id,
+                            actual_cv_id=cv_meta.get("id"),
+                            actual_cv_filename=cv_meta.get("filename"),
+                        )
+                    except ValueError as exc:
+                        return {"ok": False, "code": "invalid_status", "error": str(exc)}
+                    await conn.commit()
+                    return {
+                        "ok": False, "status": "failed", "code": "portal_reported_failure",
+                        "error": val.get("error"), "application": updated,
+                        "actual_cv": cv_meta or None,
+                    }
+                if decision == "pending_verification":
+                    pending_rec = {
+                        "result": "pending_verification",
+                        "confirmation_text": (confirmation_text or "")[:600],
+                        "confirmation_url": confirmation_url,
+                        "portal_status": portal_status,
+                        "confirmation_class": val.get("confirmation_class"),
+                        "actual_cv": val.get("actual_cv"),
+                        "idempotency_key": idempotency_key,
+                        "user_confirmed": bool(user_confirmed),
+                        "recorded_at": now_iso(),
+                    }
+                    ev_in = dict(evidence or {})
+                    ev_in.update({"submission": pending_rec, "pending_verification": pending_rec})
+                    cv_meta = val.get("actual_cv") or {}
+                    try:
+                        updated = await db.update_application(
+                            conn, application_id, status="pending_verification", notes=notes,
+                            cover_letter=cover_letter, evidence=ev_in, cv_id=cv_id,
+                            actual_cv_id=cv_meta.get("id"),
+                            actual_cv_filename=cv_meta.get("filename"),
+                        )
+                    except ValueError as exc:
+                        return {"ok": False, "code": "invalid_status", "error": str(exc)}
+                    await conn.commit()
+                    return {
+                        "ok": False, "status": "pending_verification", "needs_verification": True,
+                        "code": "confirmation_not_positive",
+                        "error": val.get("error"),
+                        "note": (
+                            "Local record saved as pending_verification. Do NOT resubmit or mark "
+                            "submitted; verify on the portal/confirmation email, then record the "
+                            "positive confirmation for the same application_id."
+                        ),
+                        "application": updated,
+                    }
+
+                # decision == submitted -> verify no other submitted record exists for this job.
+                cat = await db.find_applications_categorized(conn, job_id=job["id"])
+                others = [
+                    m for m in (cat.get("confirmed") or []) + (cat.get("evidence") or [])
+                    if m.get("id") != application_id
+                    and m.get("status") in ("submitted", "interview", "offer")
+                ]
+                if others:
+                    return {
+                        "ok": False, "code": "duplicate_application_detected",
+                        "error": (
+                            f"another submitted application exists for this job ({others[0].get('id')}); "
+                            "refusing to create a second submitted record"
+                        ),
+                        "other_application": {
+                            "id": others[0].get("id"), "status": others[0].get("status"),
+                            "match_reason": others[0].get("match_reason"),
+                        },
+                    }
+                conf = val["confirmation"]
+                cv_meta = val["actual_cv"]
+                submission_rec = {
+                    "result": "submitted",
+                    "user_confirmed": True,
+                    "confirmation_text": conf["text"],
+                    "confirmed_employer": conf["employer"],
+                    "confirmed_job_title": conf["job_title"],
+                    "confirmed_requisition_id": conf["requisition"],
+                    "confirmation_url": conf["url"],
+                    "portal_status": conf["portal_status"],
+                    "confirmation_class": val.get("confirmation_class"),
+                    "actual_cv_id": cv_meta["id"],
+                    "actual_cv_filename": cv_meta["filename"],
+                    "idempotency_key": idempotency_key,
+                    "recorded_at": now_iso(),
+                }
+                ev_in = dict(evidence or {})
+                ev_in.update({
+                    "submission": submission_rec,
+                    "confirmation_text": conf["text"],
+                    "confirmation_url": conf["url"],
+                    "confirmed_employer": conf["employer"],
+                    "confirmed_job_title": conf["job_title"],
+                    "confirmed_requisition_id": conf["requisition"],
+                    "idempotency_key": idempotency_key,
+                })
+                pending_key = None
+                cur_ev = _load_ev(current.get("evidence"))
+                if isinstance(cur_ev.get("submission"), dict):
+                    pending_key = cur_ev["submission"].get("idempotency_key")
+                if pending_key and idempotency_key and pending_key != idempotency_key:
+                    return {
+                        "ok": False, "code": "idempotency_key_conflict",
+                        "error": "pending submission used a different idempotency_key; refusing to overwrite",
+                    }
+                try:
+                    updated = await db.update_application(
+                        conn, application_id, status="submitted", notes=notes,
+                        cover_letter=cover_letter, evidence=ev_in, cv_id=cv_id,
+                        actual_cv_id=cv_meta["id"], actual_cv_filename=cv_meta["filename"],
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "code": "invalid_status", "error": str(exc)}
+                await conn.commit()
+                return {
+                    "ok": True, "status": "submitted",
+                    "idempotent_replay": False, "already_recorded": False,
+                    "application": updated,
+                    "actual_cv": cv_meta,
+                    "confirmation": conf,
+                }
+
+            # Non-submitted statuses (planned/applying/pending_verification/unknown/etc.)
+            if status_norm is not None and status_norm not in db.APP_STATUSES:
+                return {"ok": False, "code": "invalid_status",
+                        "error": f"status must be one of {sorted(db.APP_STATUSES)}"}
+            if status_norm in ("pending_verification", "unknown"):
+                pending_rec = {
+                    "result": status_norm,
+                    "confirmation_text": (confirmation_text or "")[:600],
+                    "confirmation_url": confirmation_url,
+                    "portal_status": portal_status,
+                    "idempotency_key": idempotency_key,
+                    "recorded_at": now_iso(),
+                }
+                ev_in = dict(evidence or {})
+                ev_in.update({"submission": pending_rec, "pending_verification": pending_rec})
+                try:
+                    updated = await db.update_application(
+                        conn, application_id, status=status_norm, notes=notes,
+                        cover_letter=cover_letter, evidence=ev_in, cv_id=cv_id,
+                        actual_cv_id=actual_cv_id, actual_cv_filename=actual_cv_filename,
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "code": "invalid_status", "error": str(exc)}
+                await conn.commit()
+                return {
+                    "ok": True, "status": status_norm, "needs_verification": True,
+                    "note": "Pending verification recorded (NOT submitted); do not resubmit.",
+                    "application": updated,
+                }
+
+            current_status = status_norm
+            cur_ev = _load_ev(current.get("evidence"))
+            same_status = (status is None) or (status_norm == current.get("status"))
+            same_evidence = all(cur_ev.get(k) == v for k, v in (evidence or {}).items())
+            same_notes = (notes is None) or (notes == current.get("notes"))
+            same_cover = (cover_letter is None) or (cover_letter == current.get("cover_letter"))
+            same_cvs = (
+                (cv_id is None or cv_id == current.get("cv_id"))
+                and (actual_cv_id is None or actual_cv_id == current.get("actual_cv_id"))
+                and (actual_cv_filename is None or actual_cv_filename == current.get("actual_cv_filename"))
+            )
+            if same_status and same_evidence and same_notes and same_cover and same_cvs:
+                return {
+                    "ok": True, "idempotent_replay": True, "already_recorded": False,
+                    "application": current,
+                }
             try:
                 app = await db.update_application(
-                    conn, application_id, status, notes, cover_letter, evidence,
+                    conn, application_id, current_status, notes, cover_letter, evidence,
                     cv_id=cv_id, actual_cv_id=actual_cv_id, actual_cv_filename=actual_cv_filename,
                 )
             except ValueError as exc:
-                return {"error": str(exc)}
-            if app is None:
-                return {"error": f"unknown application_id {application_id}"}
+                return {"ok": False, "code": "invalid_status", "error": str(exc)}
             await conn.commit()
-            return {"ok": True, "application": app}
+            return {
+                "ok": True, "idempotent_replay": False, "already_recorded": False,
+                "application": app,
+            }
 
     @mcp.tool()
-    async def list_applications(status: str | None = None, limit: int = 50) -> dict:
-        """Application history (job, company, status, dates)."""
+    async def list_applications(
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        cursor: str | None = None,
+    ) -> dict:
+        """Application history (job, company, status, dates) — compact paginated view."""
+        cursor_data = _decode_cursor(cursor) if cursor else None
+        if cursor and cursor_data is None:
+            return _error_payload(
+                "invalid_cursor", "cursor is malformed",
+                next_action="repeat list_applications without cursor",
+            )
+        if cursor_data and isinstance(cursor_data.get("offset"), int) and cursor_data["offset"] >= 0:
+            offset = cursor_data["offset"]
+        limit = max(1, min(int(limit), 100))
+        offset = max(0, int(offset))
         async with db.connect(settings.db_path) as conn:
-            apps = await db.list_applications(conn, status, limit)
-            for a in apps:
-                a.pop("evidence", None)
-                a.pop("cover_letter", None)
-            return {"applications": apps, "statuses": sorted(db.APP_STATUSES)}
+            all_apps = await db.list_applications(conn, status, 1000)
+            compact: list[dict[str, Any]] = []
+            for a in all_apps:
+                notes = a.get("notes") or ""
+                compact.append({
+                    "id": a.get("id"),
+                    "job_id": a.get("job_id"),
+                    "status": a.get("status"),
+                    "created_at": a.get("created_at"),
+                    "updated_at": a.get("updated_at"),
+                    "submitted_at": a.get("submitted_at"),
+                    "cv_id": a.get("cv_id"),
+                    "actual_cv_id": a.get("actual_cv_id"),
+                    "actual_cv_filename": a.get("actual_cv_filename"),
+                    "job_title": a.get("job_title"),
+                    "company": a.get("company"),
+                    "job_url": a.get("job_url"),
+                    "notes": notes[:300],
+                    "notes_truncated": len(notes) > 300,
+                    "has_evidence": bool(a.get("evidence")),
+                })
+            candidate_page = compact[offset:offset + limit]
+            page, cut_by_budget = _fit_items(candidate_page)
+            next_offset = offset + len(page) if offset + len(page) < len(compact) else None
+            return {
+                "applications": page,
+                "total": len(compact),
+                "returned": len(page),
+                "offset": offset,
+                "limit": limit,
+                "has_more": next_offset is not None,
+                "next_offset": next_offset,
+                "next_cursor": (
+                    _encode_cursor({"offset": next_offset})
+                    if next_offset is not None else None
+                ),
+                "truncated": False,
+                "page_limited_by_budget": cut_by_budget,
+                "statuses": sorted(db.APP_STATUSES),
+            }
+
+    def _history_verdict(cat: dict[str, Any]) -> tuple[str, str | None]:
+        confirmed = cat.get("confirmed") or []
+        evidence = cat.get("evidence") or []
+        possible = cat.get("possible") or []
+        positives = ("submitted", "interview", "offer")
+        drafts = ("planned", "applying")
+        pending = ("pending_verification", "unknown")
+        prior = ("rejected", "withdrawn", "failed")
+        if any((m.get("status") or "") in positives for m in confirmed):
+            return "ALREADY APPLIED — do not submit again", "confirmed"
+        if any((m.get("status") or "") in positives for m in evidence):
+            return (
+                "PRIOR APPLICATION ON RECORD (evidence match) — do not submit "
+                "again unless the user confirms this is a different vacancy",
+                "evidence",
+            )
+        if any((m.get("status") or "") in pending for m in confirmed + evidence):
+            return "submission pending verification — do NOT resubmit; check the portal/email", "pending"
+        if any((m.get("status") or "") in drafts for m in confirmed + evidence):
+            return "in progress (planned/applying)", "draft"
+        if any((m.get("status") or "") in prior for m in confirmed + evidence):
+            return "prior attempt (rejected/withdrawn/failed)", "prior_attempt"
+        if possible:
+            return "no confirmed application (review possible_matches manually)", "possible"
+        return "no prior application", "none"
+
+    def _compact_match(m: dict[str, Any], *, evidence: bool = False) -> dict[str, Any]:
+        out = {
+            "id": m.get("id"),
+            "job_id": m.get("job_id"),
+            "status": m.get("status"),
+            "submitted_at": m.get("submitted_at"),
+            "updated_at": m.get("updated_at"),
+            "match_reason": m.get("match_reason"),
+            "job_title": m.get("job_title") or m.get("title"),
+            "company": m.get("company"),
+            "source": m.get("job_source") or m.get("source"),
+            "job_url": m.get("job_url") or m.get("url"),
+        }
+        if evidence:
+            out.update({
+                "role_title": m.get("role_title"),
+                "employer": m.get("employer"),
+                "requisition_id": m.get("requisition_id"),
+                "evidence_source": m.get("evidence_source"),
+                "evidence_text": m.get("evidence_text"),
+            })
+        return out
+
+    async def _check_one(conn, job_id: str | None, url: str | None, title: str | None,
+                         company: str | None, source: str | None,
+                         source_job_id: str | None) -> dict[str, Any]:
+        cat = await db.find_applications_categorized(
+            conn, url=url, title=title, company=company,
+            source=source, source_job_id=source_job_id, job_id=job_id,
+        )
+        verdict, kind = _history_verdict(cat)
+        confirmed = cat.get("confirmed") or []
+        evidence = cat.get("evidence") or []
+        possible = cat.get("possible") or []
+        statuses = [m.get("status") for m in confirmed + evidence if m.get("status")]
+        return {
+            "verdict": verdict,
+            "history_kind": kind,
+            "confirmed_matches": [_compact_match(m) for m in confirmed[:5]],
+            "evidence_matches": [_compact_match(m, evidence=True) for m in evidence[:5]],
+            "possible_matches": [_compact_match(m) for m in possible[:3]],
+            # Legacy key kept for backward compatibility (confirmed only!)
+            "matches": [_compact_match(m) for m in confirmed[:5]],
+            "application_status": statuses[0] if statuses else None,
+            "application_count": len(confirmed) + len(evidence),
+            "vacancy_closed": cat.get("query_vacancy_closed"),
+        }
 
     @mcp.tool()
     async def check_applied(
@@ -1613,36 +2677,234 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         company: str | None = None,
         source: str | None = None,
         source_job_id: str | None = None,
+        job_ids: list[str] | None = None,
     ) -> dict:
         """Check whether an application already exists using the unified identity rules.
 
-        Separates `confirmed_matches` (same job_id, board ID, requisition ID, or URL)
-        from `possible_matches` (fuzzy similarity only). Never reports ALREADY APPLIED
-        on fuzzy similarity alone."""
+        Separates `confirmed_matches` (same job_id, board ID, requisition ID, or URL),
+        `evidence_matches` (verified cross-board prior-application identity from
+        migration evidence), and `possible_matches` (fuzzy similarity only).
+        Never reports ALREADY APPLIED on fuzzy similarity alone.
+
+        Pass `job_ids=[...]` (up to 100) for one batch call covering all finalists;
+        every item gets its own proven verdict or a per-item error."""
         async with db.connect(settings.db_path) as conn:
-            cat = await db.find_applications_categorized(
-                conn, url=url, title=title, company=company,
-                source=source, source_job_id=source_job_id, job_id=job_id,
+            if job_ids is not None:
+                clean_ids: list[str] = []
+                for jid in job_ids:
+                    if jid and jid not in clean_ids:
+                        clean_ids.append(jid)
+                batch = clean_ids[:100]
+                remaining = clean_ids[100:]
+                results: list[dict[str, Any]] = []
+                errors = 0
+                prior_count = 0
+                for jid in batch:
+                    job = await db.get_job(conn, jid)
+                    if not job:
+                        errors += 1
+                        results.append({
+                            "job_id": jid, "error": "unknown job_id",
+                            "verdict": "unknown job_id", "history_kind": "error",
+                        })
+                        continue
+                    item = await _check_one(conn, jid, None, None, None, None, None)
+                    if item["history_kind"] not in ("none", "possible"):
+                        prior_count += 1
+                    results.append({
+                        "job_id": jid,
+                        "title": job.get("title"),
+                        "company": job.get("company"),
+                        "url": job.get("url"),
+                        "prior_application": item["history_kind"] not in ("none", "possible"),
+                        **item,
+                    })
+                return {
+                    "checked": len(batch),
+                    "requested": len(clean_ids),
+                    "returned": len(results),
+                    "complete": not remaining,
+                    "remaining_job_ids": remaining,
+                    "with_prior_application": prior_count,
+                    "errors": errors,
+                    "results": results,
+                }
+            item = await _check_one(
+                conn, job_id, url, title, company, source, source_job_id
             )
-            confirmed = cat["confirmed"]
-            possible = cat["possible"]
-            if any(m.get("status") in ("submitted", "interview", "offer") for m in confirmed):
-                verdict = "ALREADY APPLIED — do not submit again"
-            elif any(m.get("status") in ("planned", "applying") for m in confirmed):
-                verdict = "in progress (planned/applying)"
-            elif any(m.get("status") in ("rejected", "withdrawn", "failed") for m in confirmed):
-                verdict = "prior attempt (rejected/withdrawn/failed)"
-            elif possible:
-                verdict = "no confirmed application (review possible_matches manually)"
+            if job_id:
+                job = await db.get_job(conn, job_id)
+                if not job:
+                    return {"error": f"unknown job_id {job_id}", "job_id": job_id}
+                item["job_id"] = job_id
+                item["title"] = job.get("title")
+                item["company"] = job.get("company")
+            return item
+
+    @mcp.tool()
+    async def evaluate_jobs(
+        job_ids: list[str] | None = None,
+        search_id: str | None = None,
+        constraints: dict | None = None,
+        cv_id: str | None = None,
+        limit: int = 12,
+    ) -> dict:
+        """Strict hard-gate screening with evidence and three final groups.
+
+        Every applicable gate returns verified_match / verified_fail / unknown with
+        reason, source URL and check date. Only jobs with ALL applicable gates
+        verified_match may appear in `suitable_now`; any verified_fail goes to
+        `excluded`; remaining jobs go to `needs_clarification` with concrete
+        questions. Pass `constraints` derived from the CURRENT request (never old
+        defaults), e.g.:
+        {"entry_level": true, "direct_employer_only": true,
+         "home_location": "Blackpool", "home_lat": 53.8175, "home_lon": -3.0357,
+         "daily_commute_miles": 25, "occasional_commute_miles": 50,
+         "max_office_days_far": 2, "field_min_salary": 35000,
+         "field_strict_gt": true, "field_requires_expenses": true,
+         "available_from": "2026-12-23", "max_start_months": 3,
+         "min_salary": null, "salary_strict_gt": false}
+        Jobs can be passed by `job_ids` or taken from `search_id` top results
+        (search_id's pinned CV is reused automatically)."""
+        from . import evaluation
+
+        if not job_ids and not search_id:
+            return _error_payload("no_jobs", "pass job_ids and/or search_id",
+                                  next_action="call search_jobs first, then evaluate_jobs(job_ids=[...]) or evaluate_jobs(search_id=...)")
+        constraints = dict(constraints or {})
+        limit = max(1, min(int(limit), 20))
+        search_context_map: dict[str, dict[str, Any]] = {}
+        pin_cv_id = None
+        pin_domain = None
+        saved_stats: dict[str, Any] = {}
+        async with db.connect(settings.db_path) as conn:
+            if search_id:
+                cur = await conn.execute("SELECT params, stats FROM searches WHERE id=?", (search_id,))
+                srow = await cur.fetchone()
+                if not srow:
+                    return _error_payload("unknown_search_id", f"unknown search_id {search_id}",
+                                          next_action="run search_jobs or use valid search_id")
+                try:
+                    sp = json.loads(srow["params"] or "{}")
+                    saved_stats = json.loads(srow["stats"] or "{}")
+                except (TypeError, ValueError):
+                    sp, saved_stats = {}, {}
+                sp = sp if isinstance(sp, dict) else {}
+                pin = saved_stats.get("cv_pinning") or {}
+                pin_cv_id = pin.get("cv_id") or sp.get("cv_id")
+                pin_domain = pin.get("role_domain") or sp.get("role_domain")
+                if cv_id and pin_cv_id and cv_id != pin_cv_id:
+                    return _error_payload(
+                        "cv_pin_conflict",
+                        f"search_id {search_id} is pinned to CV {pin_cv_id}; refusing {cv_id}",
+                        next_action="use the pinned CV or start a NEW search_id/evaluation for a different profile",
+                        pinned_cv_id=pin_cv_id, pinned_role_domain=pin_domain,
+                    )
+                if not job_ids:
+                    cur = await conn.execute(
+                        "SELECT job_id, is_new, novelty FROM search_results WHERE search_id=? ORDER BY rank LIMIT ?",
+                        (search_id, limit),
+                    )
+                    rows = await cur.fetchall()
+                    job_ids = [r["job_id"] for r in rows]
+                    for r in rows:
+                        search_context_map[r["job_id"]] = {
+                            "is_new": bool(r["is_new"]), "novelty": r["novelty"],
+                            "seen_before": not bool(r["is_new"]),
+                        }
+            clean_ids: list[str] = []
+            for jid in job_ids or []:
+                if jid and jid not in clean_ids:
+                    clean_ids.append(jid)
+            clean_ids = clean_ids[:limit]
+            if not clean_ids:
+                return _error_payload("no_jobs", "no job_ids to evaluate",
+                                      next_action="pass stored job_ids")
+            if search_id:
+                marks = ",".join("?" * len(clean_ids))
+                cur = await conn.execute(
+                    f"""SELECT job_id, is_new, novelty FROM search_results
+                        WHERE search_id=? AND job_id IN ({marks})""",
+                    (search_id, *clean_ids),
+                )
+                for r in await cur.fetchall():
+                    search_context_map[r["job_id"]] = {
+                        "is_new": bool(r["is_new"]), "novelty": r["novelty"],
+                        "seen_before": not bool(r["is_new"]),
+                    }
+            chosen_cv_id = cv_id or pin_cv_id or constraints.get("cv_id")
+            chosen_domain = pin_domain or constraints.get("role_domain")
+            chosen_doc = None
+            if chosen_cv_id:
+                chosen_doc = await db.get_cv(conn, chosen_cv_id)
+                if not chosen_doc:
+                    return _error_payload("unknown_cv_id", f"unknown cv_id {chosen_cv_id}",
+                                          next_action="call list_cvs() for a valid cv_id")
+                if (chosen_doc.get("doc_type") or "cv") != "cv":
+                    return _error_payload("not_a_cv", f"{chosen_doc['filename']} is {chosen_doc.get('doc_type')}, not a CV",
+                                          next_action="choose a doc_type='cv' document")
+                cv_filename = chosen_doc.get("filename")
+                cv_text = chosen_doc.get("full_text") or ""
+                cv_source = "pinned_search_id" if chosen_cv_id == pin_cv_id and pin_cv_id else "explicit_cv_id"
             else:
-                verdict = "no prior application"
-            return {
-                "verdict": verdict,
-                "confirmed_matches": confirmed,
-                "possible_matches": possible,
-                # Legacy key kept for backward compatibility (confirmed only!)
-                "matches": confirmed,
+                first_job = await db.get_job(conn, clean_ids[0])
+                selection_text = (first_job or {}).get("title") or ""
+                selected, reason = await _pick_cvs(
+                    conn, {"title": selection_text, "description": ""},
+                    cv_id=None, role_domain=chosen_domain,
+                )
+                if not selected:
+                    return _error_payload("no_cv_indexed", "no CV indexed in active profile",
+                                          next_action="call sync_cvs() or pass cv_id from list_cvs()")
+                chosen_doc = selected[0]
+                chosen_cv_id = chosen_doc.get("id")
+                cv_filename = chosen_doc.get("filename")
+                cv_text = chosen_doc.get("full_text") or ""
+                cv_source = f"auto_domain:{reason}"
+
+            evaluated: list[dict[str, Any]] = []
+            errors: list[dict[str, Any]] = []
+            for jid in clean_ids:
+                job = await db.get_job(conn, jid)
+                if not job:
+                    errors.append({"job_id": jid, "error": "unknown job_id"})
+                    continue
+                ctx = search_context_map.get(jid)
+                evaluated.append(await evaluation.evaluate_job(
+                    conn, settings, job, constraints, cv_text,
+                    cv_id=chosen_cv_id, cv_filename=cv_filename, search_context=ctx,
+                ))
+            groups = evaluation.rank_and_group(evaluated)
+            out: dict[str, Any] = {
+                "search_id": search_id,
+                "cv": {
+                    "cv_id": chosen_cv_id, "filename": cv_filename,
+                    "purpose": chosen_doc.get("purpose") if chosen_doc else None,
+                    "role_domain": chosen_domain,
+                    "pinned": bool(pin_cv_id and chosen_cv_id == pin_cv_id),
+                    "source": cv_source,
+                },
+                "constraints_used": constraints,
+                "evaluated": len(evaluated),
+                "errors": errors,
+                "counts": {k: len(v) for k, v in groups.items()},
+                "groups": groups,
+                "rules": {
+                    "suitable_now": "ALL applicable hard gates verified_match only",
+                    "needs_clarification": "no verified_fail, at least one unknown gate + concrete question",
+                    "excluded": "at least one verified_fail with reason",
+                    "unknown_stays_unknown": True,
+                },
             }
+            if search_id:
+                channel = await _channel_stats(conn, search_id)
+                source_coverage, coverage_summary = _aggregate_source_coverage(
+                    saved_stats, channel.get("unique_jobs_by_source") or {}
+                )
+                out["coverage_summary"] = coverage_summary
+                out["source_coverage"] = source_coverage
+                out["unique_jobs_by_channel"] = channel
+            return out
 
     @mcp.tool()
     async def check_statement(
@@ -1826,12 +3088,26 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             return {"error": str(exc)}
 
     @mcp.tool()
-    async def browser_upload(n: int, file_path: str) -> dict:
-        """Send a local file to upload control #n -> fresh snapshot."""
+    async def browser_upload(n: int | str, file_path: str) -> dict:
+        """Attach ONE concrete allowed file to upload control #n (or element/frame ref).
+
+        Returns a fresh snapshot plus `upload` {ok, confirmed, method, filename,
+        size, sha256, input_files, input_ref, frame_url}. Refuses directories,
+        unsupported/empty/too-large files and files outside cv_dir/data_dir.
+        On failure returns a diagnosable error + next_action."""
         try:
             return await get_session(settings).upload(n, file_path)
         except Exception as exc:  # noqa: BLE001
-            return {"error": str(exc)}
+            return {
+                "ok": False,
+                "error": str(exc),
+                "code": "upload_failed",
+                "next_action": (
+                    "take a fresh snapshot (the DOM/tab/frame may have changed), target the exact "
+                    "input[type=file] ref with ONE allowed file from cv_dir/data_dir, retry once; "
+                    "if the site needs a native chooser/CAPTCHA/manual step, stop and ask the user"
+                ),
+            }
 
     @mcp.tool()
     async def browser_press(key: str) -> dict:
@@ -1846,12 +3122,21 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         seconds: float | None = None,
         text: str | None = None,
         text_gone: str | None = None,
+        selector: str | None = None,
+        url_contains: str | None = None,
+        state: str = "visible",
+        timeout_ms: int = 10000,
     ) -> dict:
-        """Wait for time / text to appear / text to disappear -> snapshot."""
+        """Targeted state wait (text/text_gone/selector/url_contains) -> fresh snapshot.
+
+        Prefer a state wait over arbitrary seconds; never poll in a loop from the agent."""
         try:
-            return await get_session(settings).wait(seconds, text, text_gone)
+            return await get_session(settings).wait(
+                seconds, text, text_gone, selector=selector,
+                url_contains=url_contains, state=state, timeout_ms=timeout_ms,
+            )
         except Exception as exc:  # noqa: BLE001
-            return {"error": str(exc)}
+            return {"error": str(exc), "code": "wait_timeout"}
 
     @mcp.tool()
     async def browser_screenshot(name: str | None = None, full_page: bool = False) -> dict:

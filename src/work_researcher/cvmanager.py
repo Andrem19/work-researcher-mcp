@@ -199,22 +199,118 @@ def _infer_cv_purpose(filename: str, low_text: str) -> str:
 
 
 def classify(text: str) -> list[str]:
+    """Return focused domain tags for a CV (top-scoring domains only).
+
+    v0.3.1: generic words like SQL/Python/geology appear in every template and
+    used to tag every CV as data_analytics+geology. Score weighted hits and keep
+    only the dominant domain(s) so tags do not mislead CV selection.
+    """
     low = (text or "").lower()
-    tags = []
+    scores: dict[str, int] = {}
     for domain, keywords in DOMAIN_TAGS.items():
-        hits = sum(1 for kw in keywords if kw in low)
-        if domain == "engineering_geology" and hits >= 2:
-            tags.append(domain)
-            if "geology" not in tags:
-                tags.append("geology")
-        elif domain == "geospatial_data_engineering" and hits >= 3:
-            tags.append(domain)
-        elif domain in ("data_engineering", "data_analytics", "software_engineering") and hits >= 3:
-            tags.append(domain)
-        elif domain == "general_it" and hits >= 3:
-            tags.append(domain)
+        score = 0
+        for kw in keywords:
+            if kw in low:
+                score += 2 if " " in kw else 1
+        scores[domain] = score
+    if not scores:
+        return []
+    top = max(scores.values())
+    if top < 3:
+        return []
+    # Specific technical domains beat broad buckets on ties.
+    priority = {
+        "geospatial_data_engineering": 5,
+        "engineering_geology": 4,
+        "data_engineering": 3,
+        "software_engineering": 3,
+        "data_analytics": 2,
+        "general_it": 1,
+    }
+    tags = [
+        d for d, sc in scores.items()
+        if sc >= max(3, int(top * 0.55))
+    ]
+    tags.sort(key=lambda d: (-scores[d], -priority.get(d, 0)))
+    tags = tags[:2]
+    if "engineering_geology" in tags and "geology" not in tags:
+        tags.append("geology")
     return tags
 
+
+# Phrase -> canonical CV domain used to read the CURRENT user request (not old
+# saved rules). "geoscience" is a geology/geotechnical signal, NOT data analytics.
+INTENT_DOMAIN_TERMS: dict[str, tuple[str, ...]] = {
+    "engineering_geology": (
+        "geology", "geologist", "geoscience", "geosciences", "geotechnical",
+        "engineering geologist", "ground investigation", "site investigation",
+        "geo-environmental", "geoenvironmental", "geoenvironmental engineer",
+        "geohazard", "hydrogeology", "hydrogeologist", "geophysics",
+        "geophysical", "contaminated land", "land quality", "quarry", "mining",
+        "mineral", "mudlogger", "mud logging", "field technician", "geoenvironmental",
+    ),
+    "geospatial_data_engineering": (
+        "geospatial", "gis", "qgis", "arcgis", "postgis", "geomatics",
+        "spatial data", "remote sensing", "earth observation", "survey processor",
+        "geographic information",
+    ),
+    "data_engineering": (
+        "data engineer", "data engineering", "data pipeline", "etl", "elt",
+        "airflow", "dbt", "pyspark", "databricks", "data warehouse", "lakehouse",
+        "data platform", "snowflake", "bigquery", "analytics engineer",
+    ),
+    "data_analytics": (
+        "data analyst", "data analytics", "business intelligence", "power bi",
+        "tableau", "dashboard", "reporting analyst", "data scientist",
+    ),
+    "software_engineering": (
+        "software engineer", "software developer", "software engineering",
+        "full stack", "backend", "frontend", "python developer", "qa tester",
+        "qa engineer", "test engineer", "automation engineer", "lab integration",
+        "digital systems", "api developer", "devops", "graduate qa",
+    ),
+    "general_it": (
+        "power platform", "dynamics 365", "it support", "technical support",
+        "helpdesk", "service desk", "systems administrator",
+    ),
+}
+
+_DOMAIN_ALIASES = {
+    "geology": "engineering_geology",
+    "engineering_geology": "engineering_geology",
+    "geotechnical": "engineering_geology",
+    "geospatial": "geospatial_data_engineering",
+    "gis": "geospatial_data_engineering",
+    "data_analyst": "data_analytics",
+    "software": "software_engineering",
+    "it": "general_it",
+}
+
+
+def infer_role_domains(text: str | None) -> set[str]:
+    """Infer canonical role domains from the user's current request text."""
+    low = (text or "").lower()
+    matched: set[str] = set()
+    for domain, phrases in INTENT_DOMAIN_TERMS.items():
+        for phrase in phrases:
+            if phrase in low:
+                matched.add(domain)
+                break
+    if "geospatial_data_engineering" in matched:
+        # A geospatial query is specific; keep it primary rather than generic data.
+        matched.discard("data_engineering")
+        matched.discard("data_analytics")
+    if "software_engineering" in matched and "data_analytics" in matched:
+        # "Data Analytics Engineer" etc.: keep both only if both explicit phrases exist
+        pass
+    return matched
+
+
+def normalize_domain(value: str | None) -> str | None:
+    low = (value or str(value or "")).strip().lower().replace("-", "_").replace(" ", "_")
+    if not low:
+        return None
+    return _DOMAIN_ALIASES.get(low, low)
 
 def detect_language(text: str) -> str | None:
     low = text.lower()
@@ -387,41 +483,38 @@ async def index_cvs(
 
 
 def job_domains(job_text: str) -> set[str]:
-    low = (job_text or "").lower()
-    matched = set()
-    for d, words in JOB_DOMAIN_HINTS.items():
-        if any(w in low for w in words):
-            matched.add(d)
-    if "engineering_geology" in matched:
-        matched.add("geology")
-    return matched
+    """Canonical role domains inferred from current job/request text."""
+    return infer_role_domains(job_text)
 
 
 async def pick_cvs_for_query(
     conn: aiosqlite.Connection,
     query_or_job: str | dict,
     cv_id: str | None = None,
+    role_domain: str | None = None,
 ) -> tuple[list[dict], str]:
     """Select ONLY relevant doc_type='cv' document(s) for requirements checking.
 
-    Replaces the old `SELECT full_text FROM cvs ORDER BY length(full_text) DESC LIMIT 3`
-    which mixed cover letters and unrelated CVs together.
+    An explicit cv_id always wins; otherwise the role's domain (title/request)
+    outranks incidental keyword mentions in unrelated CV text.
     """
     if cv_id:
         cur = await conn.execute(
-            "SELECT id, filename, purpose, full_text, doc_type FROM cvs WHERE id=? AND COALESCE(doc_type,'cv')='cv'",
+            "SELECT id, filename, purpose, full_text, doc_type FROM cvs "
+            "WHERE id=? AND COALESCE(doc_type,'cv')='cv'",
             (cv_id,),
         )
         row = await cur.fetchone()
         if row:
-            return [dict(row)], f"explicit:{row['filename']}"
+            return [dict(row)], f"pinned:{row['filename']}"
+        return [], f"pinned_invalid:{cv_id}"
 
     if isinstance(query_or_job, dict):
-        job_dict = query_or_job
+        job_dict = dict(query_or_job)
     else:
         job_dict = {"title": str(query_or_job or ""), "description": ""}
 
-    recs = await recommend_cv(conn, job_dict, limit=1)
+    recs = await recommend_cv(conn, job_dict, limit=1, role_domain=role_domain)
     if recs:
         cur = await conn.execute(
             "SELECT id, filename, purpose, full_text, doc_type FROM cvs WHERE id=?",
@@ -433,8 +526,18 @@ async def pick_cvs_for_query(
     return [], "no_cv_indexed"
 
 
-async def recommend_cv(conn: aiosqlite.Connection, job: dict, limit: int = 3) -> list[dict]:
-    """Rank ONLY doc_type='cv' files for a job using domain + purpose + title fit."""
+async def recommend_cv(
+    conn: aiosqlite.Connection,
+    job: dict,
+    limit: int = 3,
+    role_domain: str | None = None,
+) -> list[dict]:
+    """Rank ONLY doc_type='cv' files for a job using role domain first, then fit.
+
+    v0.3.1: purpose/filename domain match dominates; incidental keyword matches
+    in an unrelated CV (e.g. 'geoscience' mentioned in a Data Analytics CV) can
+    never override the role-matched CV.
+    """
     from .textutils import query_terms, term_coverage
 
     cur = await conn.execute(
@@ -442,7 +545,6 @@ async def recommend_cv(conn: aiosqlite.Connection, job: dict, limit: int = 3) ->
         "FROM cvs WHERE COALESCE(doc_type, 'cv') = 'cv'"
     )
     rows = await cur.fetchall()
-    # Defense in depth for legacy un-migrated rows: also exclude obvious cover letters.
     cv_rows = []
     for r in rows:
         dt = r["doc_type"]
@@ -458,54 +560,59 @@ async def recommend_cv(conn: aiosqlite.Connection, job: dict, limit: int = 3) ->
     job_text = " ".join(
         str(job.get(k) or "") for k in ("title", "description", "company", "location_text")
     )
-    title_domains = job_domains(title_text)
-    all_domains = job_domains(job_text)
-    primary_domains = title_domains or all_domains
+    explicit_domain = normalize_domain(role_domain)
+    if explicit_domain:
+        primary_domains = {explicit_domain}
+    else:
+        primary_domains = infer_role_domains(title_text) or infer_role_domains(job_text)
 
-    # Determine the best specific domain for filename/purpose bonus.
+    query_text = " ".join(x for x in (title_text, str(job.get("description") or "")[:300]) if x)
+    terms = query_terms(query_text)[:12]
+
     scored = []
     for r in cv_rows:
-        tags = re.findall(r"[a-z_]+", r["tags"] or "")
-        purpose = (r["purpose"] or "").lower()
-        fn_low = (r["filename"] or "").lower().replace("-", "_").replace(" ", "_")
+        full_text = r["full_text"] or ""
+        filename = r["filename"] or ""
+        fn_low = filename.lower()
+        fn_words = fn_low.replace("-", " ").replace("_", " ").replace(".", " ")
+        purpose = normalize_domain(r["purpose"])
+        tags_raw = re.findall(r"[a-z_]+", r["tags"] or "")
+        tags = {normalize_domain(t) for t in tags_raw if normalize_domain(t)}
+        domain_score = 0.0
+        domain_match: set[str] = set()
 
-        tag_bonus = 0.0
-        for domain in primary_domains:
-            if domain in tags or domain == purpose:
-                tag_bonus += 0.35
-            elif tags and domain in ("geology", "engineering_geology") and not (
-                "geology" in tags or "engineering_geology" in tags or "geology" in fn_low
-            ):
-                tag_bonus -= 0.20
+        if primary_domains:
+            if purpose and purpose in primary_domains:
+                domain_score += 1.0
+                domain_match.add(purpose)
+            fn_domains = infer_role_domains(fn_words)
+            fn_match = primary_domains & fn_domains
+            if fn_match:
+                domain_score += 0.55
+                domain_match |= fn_match
+            head_domains = infer_role_domains(full_text[:800])
+            head_match = primary_domains & head_domains
+            if head_match:
+                domain_score += 0.15
+                domain_match |= head_match
+            if purpose and purpose not in primary_domains and purpose not in ("general", "") and not fn_match:
+                domain_score -= 0.35
+            if primary_domains & tags:
+                domain_score += 0.05
 
-        # Strong exact-purpose bonus when CV filename/purpose matches the role.
-        purpose_bonus = 0.0
-        if "engineering_geology" in primary_domains and ("geolog" in purpose or "geolog" in fn_low):
-            purpose_bonus += 0.40
-        elif "geospatial_data_engineering" in primary_domains and ("geospatial" in purpose or "geospatial" in fn_low or "gis" in fn_low):
-            purpose_bonus += 0.45
-        elif "data_engineering" in primary_domains and ("data_engineering" in purpose or "data_engineering" in fn_low):
-            purpose_bonus += 0.40
-        elif "software_engineering" in primary_domains and ("software" in purpose or "software" in fn_low):
-            purpose_bonus += 0.40
-        elif "data_analytics" in primary_domains and ("data_analytics" in purpose or "data_analytics" in fn_low):
-            purpose_bonus += 0.40
-        # Never pick a bespoke single-company CV (e.g. RSK_PowerPlatform) unless relevant.
-        if "powerplatform" in fn_low and "power platform" not in job_text.lower():
-            purpose_bonus -= 0.30
-
-        cov = term_coverage(query_terms(job_text)[:15], r["full_text"] or "")
-        score = round(max(0.0, min(1.0, cov * 0.6 + tag_bonus + purpose_bonus)), 2)
+        cov = term_coverage(terms, full_text) if terms else 0.0
+        score = round(max(0.0, min(1.0, domain_score + 0.15 * cov)), 2)
         scored.append({
             "cv_id": r["id"],
-            "filename": r["filename"],
+            "filename": filename,
             "purpose": r["purpose"],
             "doc_type": r["doc_type"] or "cv",
-            "tags": tags,
+            "tags": tags_raw,
             "score": score,
+            "role_domains": sorted(primary_domains),
             "indexed_at": r["indexed_at"],
-            "domain_match": sorted((primary_domains & set(tags)) | ({purpose} & primary_domains)),
+            "domain_match": sorted(domain_match),
         })
 
-    scored.sort(key=lambda x: (-x["score"], 0 if x["domain_match"] else 1, x["filename"]))
+    scored.sort(key=lambda x: (-x["score"], -(1 if x["domain_match"] else 0), x["filename"]))
     return scored[:limit]
