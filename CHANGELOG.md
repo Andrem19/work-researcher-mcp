@@ -2,6 +2,11 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.3.4] - 2026-12-23
+
+### Fixed
+- The new `selftest` regression test now runs in a subprocess with an isolated temporary `WORK_RESEARCHER_CONFIG`, so running `pytest` can never write to the production database/CV index. Production DB fingerprint remained identical before/after the full 113-test run.
+
 ## [0.3.3] - 2026-12-23
 
 ### Fixed

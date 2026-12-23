@@ -443,8 +443,9 @@ async def test_mock_ats_end_to_end_submission_via_browser_tools(tmp_path: Path) 
         srv.close()
 
 
-async def test_cli_selftest_passes_with_permission_guard(tmp_path: Path, monkeypatch) -> None:
-    from work_researcher import cli
+async def test_cli_selftest_passes_with_permission_guard(tmp_path: Path) -> None:
+    import subprocess
+    import sys
 
     cfg = tmp_path / "config.toml"
     cfg.write_text(
@@ -453,6 +454,20 @@ async def test_cli_selftest_passes_with_permission_guard(tmp_path: Path, monkeyp
         '[applicant]\nfull_name = "Test Candidate"\nhome_location = "Blackpool"\n',
         encoding="utf-8",
     )
-    monkeypatch.setenv("WORK_RESEARCHER_CONFIG", str(cfg))
-    rc = await cli.cmd_selftest(cli.argparse.Namespace())
-    assert rc == 0
+    env = os.environ.copy()
+    env["WORK_RESEARCHER_CONFIG"] = str(cfg)
+    env["WORK_RESEARCHER_PROFILE"] = ""
+    proc = subprocess.run(
+        [
+            sys.executable, "-c",
+            "import sys; from work_researcher.cli import main; "
+            "sys.argv = ['work-researcher', 'selftest']; raise SystemExit(main())",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "SELFTEST OK" in proc.stdout

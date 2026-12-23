@@ -1,4 +1,4 @@
-# Workflow and lessons learned (v0.3.3)
+# Workflow and lessons learned (v0.3.4)
 
 One compact path from a request to a verified, honest answer:
 
