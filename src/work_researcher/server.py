@@ -42,7 +42,7 @@ from .ranking import score_job
 from .textutils import now_iso
 
 INSTRUCTIONS = (
-    "Work Researcher MCP v0.3.5 (32 tools): UK job search, strict screening, safe applications.\n"
+    "Work Researcher MCP v0.3.6 (32 tools): UK job search, strict screening, safe applications.\n"
     "LOOP: (1) get_status/manage_profiles list + list_cvs(cv_id=include_text=true) -> confirm active "
     "profile and exact CV; pin via search_jobs(cv_id=..., role_domain=...) on one search_id; synonyms "
     "keep the pin, a different role starts a NEW search_id; current user constraints override config "
@@ -223,6 +223,17 @@ def _compact_coverage_queries(coverage: Any) -> list[dict[str, Any]]:
 
 def _json_bytes(obj: Any) -> int:
     return len(json.dumps(obj, ensure_ascii=False, default=str, separators=(",", ":")).encode("utf-8"))
+
+
+def _dedupe_ids(values: Any) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for value in values or []:
+        item = str(value)
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
 
 
 def _encode_cursor(payload: dict[str, Any]) -> str:
@@ -1006,10 +1017,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 for rank, (jid, sc, is_n, nov) in enumerate(ranked, 1)
             ])
 
-        new_to_search_ids = [
+        new_to_search_ids = _dedupe_ids(
             jid for jid, _sc, _is_n, _nov in sorted(best.values(), key=lambda x: -x[1])
             if jid not in old_search_job_ids
-        ]
+        )
         return {
             "search_id": run_id,
             "duplicates_merged": merged,
@@ -1381,7 +1392,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         retryable=False,
                     )
             if delta_job_ids is not None:
-                full_order = [str(x) for x in delta_job_ids if isinstance(x, str)]
+                full_order = _dedupe_ids(x for x in delta_job_ids if isinstance(x, str))
                 page_total = len(full_order)
                 scope = "new_in_query"
                 overall_total = len(await db.get_search_result_ids(conn, search_id))
@@ -1393,13 +1404,13 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     if full_order else None
                 )
             elif order_snapshot is not None:
-                full_order = [str(x) for x in order_snapshot if isinstance(x, str)]
+                full_order = _dedupe_ids(x for x in order_snapshot if isinstance(x, str))
                 page_total = len(full_order)
                 overall_total = loaded_overall if loaded_overall is not None else page_total
                 scope = loaded_scope or "search_page"
                 snap_id = snapshot_id
             else:
-                full_order = await db.get_search_result_ids(conn, search_id)
+                full_order = _dedupe_ids(await db.get_search_result_ids(conn, search_id))
                 page_total = len(full_order)
                 overall_total = page_total
                 scope = "search_page"
@@ -2278,7 +2289,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         {"cv-library": "empty", "glassdoor": "partial"}; allowed statuses are
         ok|empty|partial|blocked|browser_required|error."""
         from .domain import ObservationIn
-        from .textutils import parse_salary
+        from .textutils import is_salary_estimate_text, parse_salary
 
         status_map: dict[str, str] = {}
         allowed_statuses = {"ok", "empty", "partial", "blocked", "browser_required", "error"}
@@ -2337,7 +2348,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             salary_source = obs.salary_source
             if salary_source is None and obs.salary_raw:
                 raw_sal_low = obs.salary_raw.strip().lower()
-                if "estimate" in raw_sal_low or "predicted" in raw_sal_low:
+                if is_salary_estimate_text(obs.salary_raw):
                     salary_source = "aggregator_estimate"
                 elif re.search(r"\d", obs.salary_raw):
                     salary_source = "advertised"

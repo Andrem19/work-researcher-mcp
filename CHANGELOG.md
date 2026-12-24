@@ -2,6 +2,24 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.3.6] - 2026-12-24
+
+### Fixed
+- Salary-source detection recognizes the `Est.` abbreviation (e.g. `(Glassdoor Est.)`)
+  as `aggregator_estimate` in observation import, persistence and evaluation, so
+  aggregator estimates never count as advertised salary or satisfy field thresholds.
+- A placeholder `salary_raw` (e.g. `Pay not provided`) is upgraded by a later real
+  advertised salary even when legacy numeric `salary_min/max` already existed, while
+  estimates still never overwrite a real advertised range.
+- Duplicate `job_id` values in a search snapshot/delta order are deduplicated per page,
+  so one vacancy cannot appear twice in a search response page.
+- Short workflow skill clarifies reporting exact tool counts (`stored`/`invalid`) and
+  only counted manual exclusions.
+
+### Tests
+- Added `tests/test_stage2_card05_remediation.py` covering all three code fixes.
+- Full isolated Windows + WSL Linux suites remain green on the final revision.
+
 ## [0.3.5] - 2026-12-24
 
 ### Added

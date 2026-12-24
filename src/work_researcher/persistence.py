@@ -16,7 +16,7 @@ from typing import Any
 import aiosqlite
 
 from .domain import JobCard
-from .textutils import annualise, job_hash, now_iso, parse_dt
+from .textutils import annualise, is_salary_estimate_text, job_hash, now_iso, parse_dt
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -373,17 +373,22 @@ async def upsert_jobs(
             old_is_est = (
                 old_src == "aggregator_estimate"
                 or bool(old_extra.get("salary_is_predicted"))
-                or (not old_src and "estimate" in old_salary_raw.lower())
+                or (not old_src and is_salary_estimate_text(old_salary_raw))
             )
             new_is_est = (
                 new_src == "aggregator_estimate"
                 or bool(new_extra.get("salary_is_predicted"))
-                or "estimate" in (card.salary_raw or "").lower()
+                or is_salary_estimate_text(card.salary_raw)
             )
+            old_raw_has_numbers = bool(re.search(r"\d", old_salary_raw))
             replace_salary = bool(
                 (not identity_conflict)
                 and new_has_salary
-                and (not old_has_salary or (old_is_est and not new_is_est))
+                and (
+                    not old_has_salary
+                    or (old_is_est and not new_is_est)
+                    or (not old_raw_has_numbers and not new_is_est)
+                )
             )
             if replace_salary:
                 salary_raw_val = card.salary_raw

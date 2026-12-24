@@ -130,6 +130,15 @@ def parse_salary(raw: str | None) -> tuple[float | None, float | None, str | Non
     return None, None, None
 
 
+_ESTIMATE_ABBR_RE = re.compile(r"\best\.?\b", re.I)
+
+
+def is_salary_estimate_text(raw: str | None) -> bool:
+    """True for aggregator estimate labels, including the "Est." abbreviation."""
+    low = (raw or "").lower()
+    return "estimate" in low or "predicted" in low or bool(_ESTIMATE_ABBR_RE.search(low))
+
+
 def annualise(amount: float | None, period: str | None) -> float | None:
     if amount is None:
         return None

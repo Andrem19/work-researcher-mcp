@@ -462,7 +462,7 @@ async def test_observations_partial_batch_is_new_and_description_excerpt(tmp_pat
     settings.db_path = settings.data_dir / "obs.db"
 
     mcp, _ = create_server(settings)
-    assert __version__ == "0.3.5"
+    assert __version__ == "0.3.6"
     tools = await mcp.list_tools()
     assert len(tools) >= 31
 

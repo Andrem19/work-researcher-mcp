@@ -20,7 +20,7 @@ from . import geo
 from . import persistence as db
 from . import requirements as req_mod
 from . import seller
-from .textutils import annualise, clean, now_iso, parse_dt, parse_salary
+from .textutils import annualise, clean, is_salary_estimate_text, now_iso, parse_dt, parse_salary
 
 MATCH = "verified_match"
 FAIL = "verified_fail"
@@ -137,7 +137,7 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
     max_v = job.get("salary_max")
     period = job.get("salary_period")
     extra_source = str(extra.get("salary_source") or "").lower()
-    provider_was_estimate = extra_source == "aggregator_estimate" or "estimate" in raw.lower()
+    provider_was_estimate = extra_source == "aggregator_estimate" or is_salary_estimate_text(raw)
     source = "unknown"
     evidence = ""
     if min_v is None and max_v is None and raw and re.search(r"\d", raw):
@@ -145,7 +145,7 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
         if p_min is not None:
             min_v, max_v, period = p_min, p_max, (period or p_period)
     if min_v is not None or max_v is not None or raw:
-        if extra_source == "aggregator_estimate" or "estimate" in raw.lower():
+        if extra_source == "aggregator_estimate" or is_salary_estimate_text(raw):
             source = "aggregator_estimate"
             evidence = f"provider salary: {_clip(raw, 80) or min_v} (estimate)"
         elif min_v is not None or max_v is not None:
@@ -173,8 +173,10 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
             "salary range:",
         )) or re.search(r"\bfrom\s+\d+\s+adverts?\b", after):
             continue
-        is_est = ("estimate" in before or "estimated" in before
-                  or "estimate" in after[:30] or "estimated" in after[:30])
+        is_est = (
+            is_salary_estimate_text(before)
+            or is_salary_estimate_text(after[:30])
+        )
         stated = any(x in ctx for x in (
             "they state", "salary", "per annum", "a year", "per year",
             "paid", "pay", "£",
