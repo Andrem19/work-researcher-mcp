@@ -67,11 +67,41 @@ def term_coverage(terms: list[str], text: str | None) -> float:
     return sum(1 for t in terms if t in hay) / len(terms)
 
 
+_SHORTHAND_RANGE = re.compile(
+    r"£?\s*(\d[\d,]*(?:\.\d+)?)\s*([kK])?\s*(?:-|–|to)\s*£?\s*"
+    r"(\d[\d,]*(?:\.\d+)?)\s*([kK])(?:\s*(?:/|per\s+|a\s+|an\s+)?"
+    r"(annum|year|yearly))?",
+    re.I,
+)
+_SHORTHAND_SINGLE = re.compile(
+    r"£?\s*(\d[\d,]*(?:\.\d+)?)\s*([kK])(?:\s*(?:/|per\s+|a\s+|an\s+)?"
+    r"(annum|year|yearly))?",
+    re.I,
+)
+
+
 def parse_salary(raw: str | None) -> tuple[float | None, float | None, str | None]:
-    """Return (min, max, period) parsed from a raw salary string."""
+    """Return (min, max, period) parsed from a raw salary string.
+
+    Supports ranges like "£34–39k", "£34k - £39k", "£33,000-£40,000 per year"
+    and single values such as "£39k" / "£41,593 per year (Adzuna estimate)".
+    """
     if not raw:
         return None, None, None
     text = clean(raw)
+    m = _SHORTHAND_RANGE.search(text)
+    if m:
+        try:
+            lo = float(m.group(1).replace(",", ""))
+            hi = float(m.group(3).replace(",", ""))
+            if m.group(2) or lo < 1000:
+                lo *= 1000
+            hi *= 1000
+            unit = (m.group(5) or "").lower()
+            period = _PERIOD_CANON.get(unit, "year") if unit else "year"
+            return lo, hi, period
+        except ValueError:
+            pass
     for pattern, kind in _SAL_PATTERNS:
         m = pattern.search(text)
         if not m:
@@ -88,6 +118,15 @@ def parse_salary(raw: str | None) -> tuple[float | None, float | None, str | Non
         if period == "year" and lo and lo < 3000:
             period = "week" if lo < 400 else "month"
         return lo, hi, period
+    m = _SHORTHAND_SINGLE.search(text)
+    if m:
+        try:
+            lo = float(m.group(1).replace(",", "")) * 1000
+            unit = (m.group(3) or "").lower()
+            period = _PERIOD_CANON.get(unit, "year") if unit else "year"
+            return lo, None, period
+        except ValueError:
+            pass
     return None, None, None
 
 

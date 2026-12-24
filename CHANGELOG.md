@@ -2,6 +2,46 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.3.5] - 2026-12-24
+
+### Added
+- Byte-bounded compact JSON responses (`resultBudget`, `detailsAvailable`) for
+  `search_jobs` and `evaluate_jobs` with snapshot-backed `next_cursor` pagination;
+  synonym delta results (`results_scope="new_in_query"`) and evaluation cards paged
+  without re-evaluating; full data remains local in SQLite.
+- Generic browser job extraction `browser_open(..., extract="jobs")` /
+  `browser_snapshot(extract="jobs")` (JSON-LD JobPosting + universal DOM cards, 16 fields
+  per record, honest empty result) and verified Smart Apply upload confirmation
+  (`upload.confirmed`, converted preview/new document checks, duplicate prevention,
+  pending/unknown/rejected statuses). Browser-pass coverage (`empty`/`partial`) is
+  recorded honestly; `skipped_by_domain` no longer cached across synonyms.
+- Stage 2 card 02 identity/field hardening: conservative company matching (generic
+  "Consulting/Solutions" tokens no longer match), junior/trainee seniority and location
+  conflicts, conflict checks for already-linked URLs, field-preserving upsert (advertised
+  salary never replaced by estimate, observed `work_mode` preserved, future `observed_at`
+  ignored, server `received_at`), canonical observation aliases (`location`, `salary`,
+  `text`, `workMode`, `external_id`) with unknown-field validation, shorthand salary
+  parsing (`£34–39k`), unified application-history status across tools, and auditable
+  migration `scripts/migrate_stage2_card02.py` (dry-run copy, backup, transaction,
+  restore/rollback) that separated mis-merged IGE/Hardgate and AECOM records, merged the
+  Tetra Tech duplicate and restored dropped Groundsolve/IGE fields without altering any
+  application.
+- Stage 2 card 03 evaluation boundaries: `constraints` layers (`mandatory`, `preferences`,
+  `defaults`), no automatic 25/50-mile or 3-month-start limits, far hybrid with explicit
+  1–2 office days accepted, boundary salary ranges straddling a threshold become
+  `unknown`, aggregator estimates never prove match/fail, paid expenses checked separately,
+  permanent field travel vs possible visits, mandatory vs desirable requirements compared
+  with the actual CV, `data_conflict` recheck gate with preserved `previous_basis`,
+  deterministic ranking by verified fit → advertised income → travel, and unique job_id
+  counts across duplicate requests. Short workflow skill updated accordingly.
+
+### Fixed
+- Result truncation at ZCode's 50 KB rendered output limit removed for search and
+  evaluation responses (measured wire JSON under 40 KB; zero truncations).
+- Mis-merged vacancies from fuzzy company matching and legacy polluted URLs no longer
+  occur; conflicting cards cannot overwrite descriptions/derived fields.
+- Missing observation location/salary/work_mode and future `observed_at` data loss fixed.
+
 ## [0.3.4] - 2026-12-23
 
 ### Fixed

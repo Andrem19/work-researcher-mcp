@@ -1,4 +1,4 @@
-# UK Job Boards — Coverage Map (v0.3.4)
+# UK Job Boards — Coverage Map (v0.3.5)
 
 Support tiers used by Work Researcher MCP:
 
@@ -7,7 +7,7 @@ Support tiers used by Work Researcher MCP:
 - **browser** — JS SPA or anti-bot protected; search via `work-researcher`'s `browser_*` tools and save via `submit_job_observations(search_id=...)`
 - **manual/restricted** — strict ToS; surface links and verify manually
 
-| Board | Tier | v0.3.4 Behavior |
+| Board | Tier | v0.3.5 Behavior |
 |---|---|---|
 | [Reed](https://www.reed.co.uk) | built-in (api/html) | Without API key, HTML fallback supports local city + proximity (`?proximity=<mi>&hideTrainingJobs=true`), deduplicates sponsored duplicates, paginates up to 3 pages |
 | [Adzuna](https://www.adzuna.co.uk) | api-key | Validates params, converts miles→km, drops unsupported `work_from_home=1` (fixed HTTP 400), tags `salary_source` (`employer` vs `aggregator_estimate`), empty results return `status="empty"` |

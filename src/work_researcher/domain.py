@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class JobCard(BaseModel):
@@ -96,7 +96,14 @@ class SearchResult(BaseModel):
 
 
 class ObservationIn(BaseModel):
-    """A job seen by an external browser (Indeed, CV-Library, LinkedIn...)."""
+    """A job seen by an external browser (Indeed, CV-Library, LinkedIn...).
+
+    Accepts canonical field names (`location_text`, `salary_raw`, `work_mode`)
+    and their common equivalents (`location`, `salary`, `text`, `workMode`),
+    while rejecting genuinely unknown fields instead of silently dropping data.
+    """
+
+    model_config = ConfigDict(extra="forbid")
 
     source: str
     url: str | None = None
@@ -104,13 +111,96 @@ class ObservationIn(BaseModel):
     company: str | None = None
     location_text: str | None = None
     salary_raw: str | None = None
+    salary_source: str | None = None
     description: str | None = None
     posted_at: datetime | None = None
     contract_type: str | None = None
     work_from_home: bool | None = None
+    work_mode: str | None = None
     source_job_id: str | None = None
     observed_at: datetime | None = None
     discovered_via: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _canonicalize_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+
+        def _merge(target: str, *aliases: str) -> None:
+            for alias in aliases:
+                if alias not in d:
+                    continue
+                value = d.pop(alias)
+                if value is None or (isinstance(value, str) and not value.strip()):
+                    continue
+                cur = d.get(target)
+                if cur is None or (isinstance(cur, str) and not cur.strip()):
+                    d[target] = value
+                    continue
+                if str(cur).strip() != str(value).strip():
+                    raise ValueError(
+                        f"conflicting values for {target!r} and alias {alias!r}"
+                    )
+
+        _merge("location_text", "location", "locationText", "job_location")
+        _merge("salary_raw", "salary", "salaryText")
+        _merge("description", "text")
+        _merge("work_mode", "workMode", "work_type")
+        _merge("source_job_id", "sourceJobId", "external_id")
+        # Known metadata emitted by browser extraction (derived/provenance only).
+        for meta in ("canonical_url_key", "external_identity", "frame_url", "extraction"):
+            d.pop(meta, None)
+        return d
+
+    @field_validator("source")
+    @classmethod
+    def _source_required(cls, value: str) -> str:
+        src = (value or "").strip().lower()
+        if not src:
+            raise ValueError("source is required")
+        return src
+
+    @field_validator("work_mode")
+    @classmethod
+    def _canonical_work_mode(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        raw = str(value).strip().lower().replace(" ", "_")
+        norm = raw.replace("-", "_")
+        mapping = {
+            "remote": "remote", "home": "remote", "wfh": "remote",
+            "work_from_home": "remote", "fully_remote": "remote",
+            "hybrid": "hybrid", "part_remote": "hybrid", "flexible_hybrid": "hybrid",
+            "on_site": "on_site", "onsite": "on_site", "office": "on_site",
+            "office_based": "on_site", "in_person": "on_site",
+            "field": "field", "field_based": "field", "onsite_field": "field",
+            "unknown": "", "none": "", "": "",
+        }
+        if norm not in mapping:
+            raise ValueError(
+                f"unsupported work_mode {value!r}; use remote|hybrid|on_site|field"
+            )
+        return mapping[norm] or None
+
+    @field_validator("salary_source")
+    @classmethod
+    def _canonical_salary_source(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        raw = str(value).strip().lower().replace(" ", "_").replace("-", "_")
+        if not raw:
+            return None
+        if raw in {"estimate", "estimated", "predicted", "aggregator", "aggregator_estimate", "salary_estimate"}:
+            return "aggregator_estimate"
+        if raw in {"advertised", "employer", "employer_advertised", "job_advert", "stated"}:
+            return "advertised" if raw not in {"employer"} else "employer"
+        if raw == "unknown":
+            return None
+        raise ValueError(
+            f"unsupported salary_source {value!r}; use advertised|employer|aggregator_estimate"
+        )
 
 
 class ApplyPlan(BaseModel):

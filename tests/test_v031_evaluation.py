@@ -37,6 +37,23 @@ def _payload(res):
     return json.loads(raw) if isinstance(raw, str) else raw
 
 
+async def _evaluate_all(mcp, args: dict) -> dict:
+    """Traverse resultBudget pages, returning the merged legacy-shaped result."""
+    page = _payload(await mcp.call_tool("evaluate_jobs", args))
+    merged = dict(page)
+    merged["groups"] = {k: list(v) for k, v in (page.get("groups") or {}).items()}
+    pages = 1
+    while page.get("has_more"):
+        page = _payload(await mcp.call_tool("evaluate_jobs", {"cursor": page["next_cursor"]}))
+        assert page.get("evaluationRun", {}).get("reused") is True
+        for k, v in (page.get("groups") or {}).items():
+            merged["groups"][k].extend(v)
+        pages += 1
+        assert pages < 20
+    merged["pages"] = pages
+    return merged
+
+
 def _to_card(j: dict, *, now_iso: str) -> JobCard:
     extra = dict(j.get("extra") or {})
     if extra.get("vacancy_closed") is False:
@@ -215,12 +232,12 @@ async def test_geology_fixture_gates_and_groups(tmp_path: Path) -> None:
         await conn.commit()
 
     mcp, _ = create_server(s)
-    out = _payload(await mcp.call_tool("evaluate_jobs", {
+    out = await _evaluate_all(mcp, {
         "job_ids": list(ids.values()),
         "constraints": GEOLOGY_CONSTRAINTS,
         "cv_id": "cv_geo",
         "limit": 20,
-    }))
+    })
     assert out["evaluated"] == len(ids) == 8
     groups = out["groups"]
     all_cards = {c["job_id"]: c for grp in groups.values() for c in grp}
@@ -247,11 +264,13 @@ async def test_geology_fixture_gates_and_groups(tmp_path: Path) -> None:
     assert loc_gate["status"] == "unknown" and "office days" in loc_gate["reason"].lower()
     assert survey["questions"]
 
-    # 3. Field ground investigation with prior application + low pay + 3y exp -> excluded.
+    # 3. Field ground investigation with prior application + range £30-40k + 3y exp
+    # -> excluded by prior application/entry level; the £30-40k range straddles
+    # the strict >£35k threshold so field_salary needs clarification, not a false fail.
     soils = by_key["soils_ground_investigation"]
     assert soils["group"] == "excluded"
     assert gate(soils, "already_applied")["status"] == "verified_fail"
-    assert gate(soils, "field_salary")["status"] == "verified_fail"
+    assert gate(soils, "field_salary")["status"] == "unknown"
     assert gate(soils, "entry_level")["status"] == "verified_fail"
 
     # 4. Graduate design 2027: £29,500, on-site far away, Sep 2027 start -> excluded with both reasons.
@@ -330,12 +349,12 @@ async def test_it_fixture_wrong_cv_agency_modes_and_experience(tmp_path: Path) -
         await conn.commit()
 
     mcp, _ = create_server(s)
-    out = _payload(await mcp.call_tool("evaluate_jobs", {
+    out = await _evaluate_all(mcp, {
         "job_ids": list(ids.values()),
         "constraints": IT_CONSTRAINTS,
         "cv_id": "cv_it_soft",
         "limit": 20,
-    }))
+    })
     assert out["cv"]["cv_id"] == "cv_it_soft"
     cards = {c["job_id"]: c for grp in out["groups"].values() for c in grp}
     by = {k: cards[jid] for k, jid in ids.items()}

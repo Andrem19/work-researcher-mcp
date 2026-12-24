@@ -433,6 +433,18 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
             questions_for_user.append(
                 f"{label} is not set in config.toml — ask the user before answering this screening question; do not invent it."
             )
+    desc_low = (job.get("description") or "").lower()
+    if _re.search(
+        r"\b(willing to travel|travel required|travel across|nationwide travel|"
+        r"travel expectations?|flexible (?:on|with) travel|travel percentage)\b",
+        desc_low,
+    ):
+        travel_q = (
+            "Travel expectations: the advert mentions travel/willingness to travel — "
+            "confirm the expected travel percentage or overnight frequency with the user; "
+            "never infer a percentage from 'willing to travel' or employer preferences."
+        )
+        questions_for_user.append(travel_q)
     questions_for_user.append(
         "Do not invent right-to-work, education, experience, notice-period, salary or equal-opportunities/demographic answers: use only confirmed profile values or ask the user in ONE consolidated message."
     )

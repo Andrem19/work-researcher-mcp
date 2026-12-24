@@ -14,7 +14,19 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CONFIG_PATH = Path(os.environ.get("WORK_RESEARCHER_CONFIG", PROJECT_ROOT / "config.toml"))
+
+
+def default_config_path() -> Path:
+    """Resolve WORK_RESEARCHER_CONFIG at call time, not module-import time.
+
+    Tests and tooling set the env var after importing work_researcher; a cached
+    import-time path would silently fall back to the production config/DB.
+    """
+    env_path = os.environ.get("WORK_RESEARCHER_CONFIG")
+    return Path(env_path) if env_path else PROJECT_ROOT / "config.toml"
+
+
+CONFIG_PATH = default_config_path()
 
 DEFAULTS: dict = {
     "general": {
@@ -94,7 +106,7 @@ DEFAULTS: dict = {
 @dataclass
 class Settings:
     project_root: Path = PROJECT_ROOT
-    config_path: Path = CONFIG_PATH
+    config_path: Path = field(default_factory=default_config_path)
     data_dir: Path = PROJECT_ROOT / "data"
     cv_dir: Path = PROJECT_ROOT / "CV_collection"
     db_path: Path = PROJECT_ROOT / "data" / "work_researcher.db"
@@ -324,7 +336,7 @@ def _resolve_dir(raw_path: str, project_root: Path) -> Path:
 
 
 def load_settings(config_path: Path | None = None, profile: str | None = None) -> Settings:
-    path = config_path or CONFIG_PATH
+    path = Path(config_path) if config_path is not None else default_config_path()
     raw = _read_config(path)
     profile_id, profiles = _select_profile(raw, profile)
     merged = _profile_merged_config(raw, profile_id, profiles)

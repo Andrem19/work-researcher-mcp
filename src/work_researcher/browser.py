@@ -115,6 +115,174 @@ _FORM_JS = r"""
 """
 
 
+_JOBS_JS = r"""
+() => {
+  const clean = (v, n) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const abs = (u) => { try { return new URL(String(u || ''), location.href).href; } catch (e) { return ''; } };
+  const strip = (html) => {
+    const d = document.createElement('div');
+    d.innerHTML = String(html || '');
+    return clean(d.textContent || '', 600);
+  };
+  const inferMode = (t) => {
+    const s = String(t || '').toLowerCase();
+    if (/\bhybrid\b/.test(s)) return 'hybrid';
+    if (/\b(fully remote|remote|work from home|telecommute)\b/.test(s)) return 'remote';
+    if (/\b(on-?site|onsite|office[- ]based)\b/.test(s)) return 'on_site';
+    if (/\b(field[- ]based|fieldwork|field role)\b/.test(s)) return 'field';
+    return null;
+  };
+  const jobs = [];
+  const seen = new Set();
+  const add = (j) => {
+    if (!j || (!j.url && !j.title)) return;
+    const k = String(j.url || j.title || '').toLowerCase();
+    if (seen.has(k)) return;
+    seen.add(k);
+    if (j.url) j.url = abs(j.url);
+    jobs.push(j);
+  };
+  const locText = (jl) => {
+    if (!jl) return null;
+    if (typeof jl === 'string') return clean(jl, 160);
+    const a = jl.address || jl;
+    if (Array.isArray(a)) return a.map(locText).filter(Boolean).slice(0, 2).join('; ') || null;
+    if (typeof a === 'string') return clean(a, 160);
+    const parts = [a.addressLocality, a.addressRegion, a.postalCode, a.addressCountry].filter(Boolean);
+    return parts.length ? clean(parts.join(', '), 160) : null;
+  };
+  const salaryText = (b) => {
+    if (!b) return null;
+    if (typeof b === 'string') return clean(b, 100);
+    const v = b.value || b;
+    const cur = b.currency || '';
+    const unit = v.unitText || '';
+    if (typeof v === 'number' || typeof v === 'string') return clean(cur + ' ' + v + ' ' + unit, 100);
+    const mn = v.minValue != null ? v.minValue : v.value;
+    const mx = v.maxValue != null ? v.maxValue : v.value;
+    if (mn != null && mx != null && mn !== mx) return clean(cur + ' ' + mn + ' - ' + mx + ' ' + unit, 100);
+    if (mn != null) return clean(cur + ' ' + mn + ' ' + unit, 100);
+    return null;
+  };
+  const jsonLd = [];
+  document.querySelectorAll('script[type="application/ld+json"]').forEach((s) => {
+    try {
+      const data = JSON.parse(s.textContent || '');
+      const visit = (obj) => {
+        if (!obj || typeof obj !== 'object') return;
+        if (Array.isArray(obj)) { obj.forEach(visit); return; }
+        const t = obj['@type'];
+        const types = Array.isArray(t) ? t : [t];
+        if (types.includes('JobPosting')) jsonLd.push(obj);
+        if (obj['@graph']) visit(obj['@graph']);
+      };
+      visit(data);
+    } catch (e) {}
+  });
+  jsonLd.forEach((obj) => {
+    const id = obj.identifier && (typeof obj.identifier === 'string' ? obj.identifier : obj.identifier.value);
+    const txt = strip(obj.description || '');
+    const org = obj.hiringOrganization;
+    const company = org && typeof org === 'object' ? org.name : org;
+    add({
+      external_id: id != null ? String(id) : null,
+      url: obj.url || obj.applyUrl || obj.sameAs || null,
+      title: clean(obj.title, 200) || null,
+      company: clean(company, 160) || null,
+      location_text: locText(obj.jobLocation) || locText(obj.applicantLocationRequirements) || null,
+      salary_raw: salaryText(obj.baseSalary),
+      work_mode: String(obj.jobLocationType || '').toUpperCase().includes('TELECOMMUTE') ? 'remote' : inferMode(txt),
+      text: txt,
+      posted_at: obj.datePosted || null,
+      application_deadline: obj.validThrough || null,
+      extraction: 'jsonld',
+    });
+  });
+  if (!jobs.length) {
+    const anchors = Array.from(document.querySelectorAll('a[href]'));
+    for (const a of anchors) {
+      if (jobs.length >= 20) break;
+      const href = abs(a.getAttribute('href') || '');
+      if (!href || href.startsWith('javascript:') || href.startsWith('#')) continue;
+      const card = a.closest('article, li, [data-job-id], [data-jk], [data-jobkey], [class*="job" i], [class*="result" i], [class*="card" i]');
+      const hrefJob = /(job|vacanc|career|position|viewjob|requisition|\/jobs?\/)/i.test(href);
+      if (!card && !hrefJob) continue;
+      const container = card || a;
+      const linkText = clean(a.innerText || a.getAttribute('aria-label') || '', 200);
+      if (/^(back\b|home\b|next\b|previous\b|sign|log\s*in|register|privacy|cookie|menu|search\b|view\b|apply\b|more\b|details\b|see\b)/i.test(linkText)) continue;
+      const text = clean(container.innerText || container.textContent || '', 900);
+      if (text.length < 20) continue;
+      const titleEl = a.querySelector('h1,h2,h3,h4,[class*="title" i]') || container.querySelector('h1,h2,h3,h4,[class*="title" i]');
+      const title = clean(titleEl && titleEl.innerText || linkText, 200);
+      if (!title) continue;
+      const pick = (sel) => {
+        const el = container.querySelector(sel);
+        return el ? (clean(el.innerText || el.textContent || '', 160) || null) : null;
+      };
+      const dataId = (card && (card.getAttribute('data-job-id') || card.getAttribute('data-jk')
+        || card.getAttribute('data-jobkey') || card.getAttribute('data-id')))
+        || a.getAttribute('data-job-id') || a.getAttribute('data-jk') || null;
+      const salMatch = text.match(/(?:£|\$|€)\s?[0-9,]+(?:\.[0-9]+)?(?:\s?[-–]\s?(?:£|\$|€)?\s?[0-9,]+)?(?:\s*(?:per\s+year|a\s+year|p\/a|annum))?/i);
+      const salary = pick('[class*="salary" i],[class*="pay" i],[data-salary]') || (salMatch ? salMatch[0] : null);
+      add({
+        external_id: dataId,
+        url: href,
+        title,
+        company: pick('[class*="company" i],[class*="employer" i],[data-company]'),
+        location_text: pick('[class*="location" i],[class*="place" i],[data-location]'),
+        salary_raw: salary ? clean(salary, 100) : null,
+        work_mode: inferMode(text),
+        text,
+        extraction: 'dom_cards',
+      });
+    }
+  }
+  return {
+    jobs: jobs.slice(0, 20),
+    total_found: jobs.length,
+    extraction_method: jobs.length ? (jobs[0].extraction || 'dom_cards') : 'none',
+  };
+}
+"""
+
+
+UPLOAD_SETTLE_TIMEOUT_S = 4.0
+UPLOAD_POLL_MS = 100
+
+_UPLOAD_STATE_JS = r"""
+() => {
+  const clean = (v, n) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const visible = (el) => {
+    const s = getComputedStyle(el);
+    if (s.display === 'none' || s.visibility === 'hidden') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 || r.height > 0;
+  };
+  const sel = '[id*="preview" i],[class*="preview" i],[id*="upload" i],[class*="upload" i],'
+            + '[id*="file" i],[class*="file" i],[id*="document" i],[class*="document" i],'
+            + '[id*="status" i],[class*="status" i],[aria-live],[role="status"],[role="alert"],'
+            + '[id*="error" i],[class*="error" i],[data-upload-status],[data-preview]';
+  const snippets = [];
+  const seen = new Set();
+  document.querySelectorAll(sel).forEach((el) => {
+    if (!visible(el)) return;
+    const t = clean(el.innerText || el.textContent || '', 500);
+    if (!t) return;
+    const key = (el.id || '') + '|' + t;
+    if (seen.has(key)) return;
+    seen.add(key);
+    snippets.push({
+      text: t,
+      id: el.id || null,
+      cls: String(el.className || '').slice(0, 80),
+      role: el.getAttribute('role') || null,
+    });
+  });
+  return {url: location.href, snippets: snippets.slice(0, 30)};
+}
+"""
+
+
 _MODAL_TAGGER_JS = r"""
 (offset = 0) => {
   // Modal element numbers must be the only active namespace. Without clearing
@@ -204,6 +372,7 @@ class BrowserSession:
         self._trace_path: Path | None = None
         self._ref_frames: dict[int, Any] = {}
         self._next_ref: int = 0
+        self._confirmed_uploads: dict[tuple[str, str], dict[str, Any]] = {}
 
     @property
     def running(self) -> bool:
@@ -334,8 +503,90 @@ class BrowserSession:
         except Exception:  # noqa: BLE001 - networkidle often times out; that's fine
             pass
 
+    def _enrich_extracted_jobs(self, jobs: list[dict]) -> list[dict]:
+        from . import dedup
+
+        host_map = {
+            "cv-library.co.uk": "cv-library",
+            "glassdoor.co.uk": "glassdoor",
+            "glassdoor.com": "glassdoor",
+            "earthworks-jobs.com": "earthworks",
+        }
+        out: list[dict] = []
+        for raw in jobs[:20]:
+            if not isinstance(raw, dict):
+                continue
+            url = str(raw.get("url") or "").strip() or None
+            title = raw.get("title")
+            text = raw.get("text")
+            ext = raw.get("external_id")
+            ident = dedup.extract_external_identity(
+                source="", source_job_id=str(ext) if ext else None,
+                url=url, title=title, description=text,
+            )
+            host = ""
+            if url:
+                try:
+                    from urllib.parse import urlsplit
+
+                    host = (urlsplit(url).netloc or "").lower().removeprefix("www.")
+                except Exception:  # noqa: BLE001
+                    host = ""
+            source = (
+                host_map.get(host)
+                or ident.get("host_family")
+                or (host.split(":")[0] if host else "browser")
+            ).replace("www.", "")
+            out.append({
+                "source": source,
+                "source_job_id": ident.get("external_id") or (str(ext) if ext else None),
+                "url": url,
+                "canonical_url_key": dedup._url_key(url) if url else None,
+                "external_id": ident.get("external_id"),
+                "external_identity": ident,
+                "title": title,
+                "company": raw.get("company"),
+                "location_text": raw.get("location_text"),
+                "salary_raw": raw.get("salary_raw"),
+                "work_mode": raw.get("work_mode"),
+                "text": text,
+                "posted_at": raw.get("posted_at"),
+                "application_deadline": raw.get("application_deadline"),
+                "frame_url": raw.get("frame_url"),
+                "extraction": raw.get("extraction") or "dom_cards",
+            })
+        return out
+
+    async def _extract_jobs(self, page) -> dict:
+        raw_jobs: list[dict] = []
+        methods: set[str] = set()
+        total = 0
+        for frame in self._page_frames(page):
+            try:
+                data = await frame.evaluate(_JOBS_JS)
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(data, dict):
+                continue
+            total += int(data.get("total_found") or 0)
+            method = data.get("extraction_method")
+            if isinstance(method, str) and method != "none":
+                methods.add(method)
+            for job in data.get("jobs") or []:
+                if isinstance(job, dict):
+                    item = dict(job)
+                    item["frame_url"] = frame.url
+                    raw_jobs.append(item)
+        jobs = self._enrich_extracted_jobs(raw_jobs)
+        return {
+            "jobs": jobs[:20],
+            "job_count": min(len(jobs), 20),
+            "total_found": max(total, len(jobs)),
+            "extraction_method": "+".join(sorted(methods)) if methods else "none",
+        }
+
     async def _snap(self, text_chars: int = 0, focus: str | None = None,
-                    filter_text: str | None = None) -> dict:
+                    filter_text: str | None = None, extract: str | None = None) -> dict:
         page = self._active()
         collected: list[dict] = []
         ref_map: dict[int, Any] = {}
@@ -416,6 +667,12 @@ class BrowserSession:
                     continue
             full_text = " ".join([text] + frame_texts).strip()
             data["text"] = full_text[:text_chars]
+        if extract == "jobs":
+            extracted = await self._extract_jobs(page)
+            data["jobs"] = extracted["jobs"]
+            data["job_count"] = extracted["job_count"]
+            data["total_found"] = extracted["total_found"]
+            data["extraction_method"] = extracted["extraction_method"]
         return data
 
     def _page_frames(self, page) -> list:
@@ -430,7 +687,10 @@ class BrowserSession:
         return frames
 
     # ------------------------------------------------------------- actions ----
-    async def open(self, url: str, headless: bool | None = None) -> dict:
+    async def open(self, url: str, headless: bool | None = None,
+                   extract: str | None = None) -> dict:
+        if extract not in (None, "jobs"):
+            raise BrowserError("extract must be 'jobs' or omitted")
         page = await self.ensure(headless)
         try:
             resp = await page.goto(url, wait_until="domcontentloaded")
@@ -438,20 +698,23 @@ class BrowserSession:
             await page.wait_for_timeout(1500)
             resp = await page.goto(url, wait_until="domcontentloaded")
         await self._settle()
-        out = await self._snap(text_chars=600)
+        self._confirmed_uploads.clear()
+        out = await self._snap(text_chars=600, extract=extract)
         out["http_status"] = resp.status if resp else None
         return out
 
     async def snapshot(self, focus: str | None = None, filter_text: str | None = None,
-                       text_chars: int = 800, modal_only: bool = False) -> dict:
-        """Surgical page view. modal_only=true: show ONLY the active modal's
-        controls (wizards/live-chat dialogs) — hidden templates excluded,
-        page-behind elements suppressed; element numbers are stable for the
-        next browser_set/click. text_chars=0 → elements only."""
+                       text_chars: int = 800, modal_only: bool = False,
+                       extract: str | None = None) -> dict:
+        """Surgical page view. extract="jobs" adds structured job cards
+        (url, source/ID, title, company, location, salary, work_mode, text)
+        in the same pass; modal_only=true shows only the active dialog."""
+        if extract not in (None, "jobs"):
+            raise BrowserError("extract must be 'jobs' or omitted")
         if modal_only:
             return await self._snap_modal(filter_text)
         return await self._snap(text_chars=text_chars, focus=focus,
-                                filter_text=filter_text)
+                                filter_text=filter_text, extract=extract)
 
     async def _snap_modal(self, filter_text: str | None = None) -> dict:
         """Elements of the VISIBLE [role=dialog] only (Reed apply wizard,
@@ -670,20 +933,104 @@ class BrowserSession:
                 continue
         return states
 
+    async def _upload_page_state(self, page) -> dict:
+        snippets: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+        for frame in self._page_frames(page):
+            try:
+                data = await frame.evaluate(_UPLOAD_STATE_JS)
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(data, dict):
+                continue
+            for sn in data.get("snippets") or []:
+                if not isinstance(sn, dict) or not sn.get("text"):
+                    continue
+                key = (frame.url, str(sn["text"]).strip().lower())
+                if key in seen:
+                    continue
+                seen.add(key)
+                item = dict(sn)
+                item["frame_url"] = frame.url
+                snippets.append(item)
+        return {"snippets": snippets, "text": " ".join(s["text"] for s in snippets)}
+
+    @staticmethod
+    def _upload_match_documents(text: str, target: str) -> tuple[bool, list[str], list[str]]:
+        import re
+        from pathlib import PurePath
+
+        raw = str(text or "")
+        names = re.findall(
+            r"[A-Za-z0-9\u0400-\u04FF][\w\u0400-\u04FF .()_-]{0,120}\.(?:docx|pdf|txt|doc|rtf|odt)",
+            raw, re.I,
+        )
+        target_name = PurePath(target).name.lower()
+        target_stem = PurePath(target).stem.lower()
+        target_ext = PurePath(target).suffix.lower()
+        matched: list[str] = []
+        foreign: list[str] = []
+        allowed = {".docx", ".pdf"}
+        for cand in names:
+            base = cand.strip(" .,;:")
+            low = base.lower()
+            stem = PurePath(base).stem.lower()
+            ext = PurePath(base).suffix.lower()
+            ok = (
+                low == target_name
+                or (ext in allowed and target_ext in allowed and stem == target_stem)
+                or (
+                    ext in allowed and target_ext in allowed and len(stem) >= 18
+                    and (stem == target_stem or target_stem.startswith(stem) or stem.startswith(target_stem))
+                    and len(set(stem)) > 3
+                )
+            )
+            if ok:
+                if base not in matched:
+                    matched.append(base)
+            elif base not in foreign:
+                foreign.append(base)
+        if matched:
+            return True, matched, foreign
+        if foreign:
+            return False, matched, foreign
+        direct = bool(
+            target_name and target_name in raw.lower()
+        ) or bool(
+            len(target_stem) >= 8 and re.search(
+                r"(?<![a-z0-9])" + re.escape(target_stem) + r"(?![a-z0-9])", raw.lower()
+            )
+        )
+        return direct, matched, foreign
+
     async def upload(self, ref: int | str, file_path: str) -> dict:
-        """Attach ONE concrete allowed local file and verify it was accepted by
-        a real file input. Order:
-        1. direct set_input_files on input[type=file] (hidden inputs work);
-        2. click the target (button) and catch the native file chooser;
-        3. only if exactly one file input exists in the tab/frames, use it once.
-        The result includes `upload` {ok, confirmed, filename, sha256, method,
-        input_files}; failures are diagnosable and bounded (no blind retry loop)."""
+        """Attach ONE allowed file and verify the actual outcome (Stage 2 card 04).
+
+        Success is confirmed only when the exact file remains in the input OR a
+        NEW/changed preview after this upload shows the target CV (DOCX->PDF
+        equivalent allowed, truncated preview allowed). Old previews, foreign
+        CVs and extension-only names do not confirm. Processing/timeout returns
+        status='pending'/'unknown' (never confirmed, no blind retry); explicit
+        rejection returns status='rejected'. A confirmed/pending attempt for the
+        same page+file is not uploaded again."""
         page = self._active()
         p, meta = self._validate_upload_file(file_path)
+        key = (page.url.split("#")[0], meta["sha256"])
+        cached = self._confirmed_uploads.get(key)
+        if cached:
+            snap = await self._snap()
+            res = dict(cached["result"])
+            res["duplicate_prevented"] = True
+            snap["upload"] = res
+            return snap
+
+        before = await self._upload_page_state(page)
+        baseline_texts = {str(s["text"]).strip().lower() for s in before["snippets"]}
         el = await self._locate(ref)
-        target_frame = None
         if isinstance(ref, int):
             target_frame = self._ref_frames.get(ref)
+        else:
+            target_frame = None
         if target_frame is None or target_frame.is_detached():
             target_frame = page.main_frame
         is_file_input = False
@@ -717,8 +1064,6 @@ class BrowserSession:
                         f"file inputs available: {states or 'none'}. Take a fresh snapshot and target "
                         "the exact input[type=file]; if the portal needs a native/manual dialog, stop and ask the user."
                     )
-                # Use the single available input in its own frame.
-                target_frame = None
                 for frame in self._page_frames(page):
                     try:
                         loc = frame.locator('input[type="file"]')
@@ -735,33 +1080,154 @@ class BrowserSession:
                     )
 
         await self._settle()
-        states = await self._file_states()
-        matched = [
-            s for s in states
-            if any(f.get("name") == p.name and int(f.get("size") or 0) == meta["size"] for f in s.get("files") or [])
-        ]
-        if not matched:
-            raise BrowserError(
-                f"upload NOT confirmed for {p.name}: no file input reports the expected file/size. "
-                f"Inputs now: {states or 'none'}. Refresh the snapshot; if the page reset the input, retry once with the fresh ref."
+        # Give page change handlers a brief tick to clear the input or start converting.
+        try:
+            await page.wait_for_timeout(120)
+        except Exception:  # noqa: BLE001
+            pass
+
+        import re as _re
+
+        processing_re = _re.compile(
+            r"\b(processing|converting|uploading|please wait|in progress|validating|scanning|analysing|analyzing|preparing)\b",
+            _re.I,
+        )
+        error_re = _re.compile(
+            r"\b(error|failed|failure|invalid|unsupported|rejected|not accepted|could not|unable to|too large|wrong file|please upload a valid)\b",
+            _re.I,
+        )
+
+        async def _evaluate_once() -> tuple[str, dict]:
+            states = await self._file_states()
+            matched = [
+                s for s in states
+                if any(
+                    str(f.get("name")) == p.name and int(f.get("size") or 0) == meta["size"]
+                    for f in (s.get("files") or [])
+                )
+            ]
+            if matched:
+                return "confirmed", {
+                    "evidence": "input_file_intact",
+                    "document_filename": p.name,
+                    "input_files": matched[0].get("files") or [],
+                    "input_ref": matched[0].get("ref"),
+                    "input_id": matched[0].get("id"),
+                    "frame_url": matched[0].get("frame_url"),
+                    "processing_state": "done",
+                }
+            state = await self._upload_page_state(page)
+            changed = [
+                s for s in state["snippets"]
+                if str(s["text"]).strip().lower() not in baseline_texts
+            ]
+            changed_text = " ".join(str(s["text"]) for s in changed)
+            proc = bool(processing_re.search(changed_text))
+            err_snip = next((s for s in changed if error_re.search(str(s["text"]))), None)
+            match_ok, matched_names, foreign = self._upload_match_documents(changed_text, p.name)
+            if err_snip and not proc:
+                return "rejected", {
+                    "evidence": "explicit_error",
+                    "error": changed_text[:300],
+                    "processing_state": "failed",
+                }
+            if foreign and not matched_names and not proc:
+                return "rejected", {
+                    "evidence": "foreign_document",
+                    "error": ("preview shows a different document: " + ", ".join(foreign[:3]))[:300],
+                    "document_filename": foreign[0][:120],
+                    "processing_state": "failed",
+                }
+            if match_ok and not proc and not err_snip:
+                return "confirmed", {
+                    "evidence": "converted_preview",
+                    "document_filename": (matched_names[0] if matched_names else p.name)[:160],
+                    "preview_text": changed_text[:300],
+                    "processing_state": "done",
+                    "input_files": [],
+                }
+            if proc:
+                return "processing", {
+                    "processing_state": "processing",
+                    "evidence": "processing_state",
+                    "preview_text": changed_text[:300],
+                }
+            if match_ok or foreign:
+                return "processing", {
+                    "processing_state": "processing",
+                    "evidence": "preview_update",
+                    "preview_text": changed_text[:300],
+                }
+            return "unknown", {
+                "processing_state": "unknown",
+                "evidence": "no_new_evidence",
+                "preview_text": changed_text[:300],
+            }
+
+        deadline = asyncio.get_running_loop().time() + float(UPLOAD_SETTLE_TIMEOUT_S)
+        saw_processing = False
+        outcome = "unknown"
+        detail: dict = {}
+        while True:
+            outcome, detail = await _evaluate_once()
+            if outcome == "processing":
+                saw_processing = True
+            if outcome in ("confirmed", "rejected"):
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            try:
+                await page.wait_for_timeout(UPLOAD_POLL_MS)
+            except Exception:  # noqa: BLE001
+                break
+
+        confirmed = outcome == "confirmed"
+        if outcome == "rejected":
+            status = "rejected"
+            message = f"Upload rejected for '{p.name}': {detail.get('error') or 'portal refused upload'}; do not retry blindly."
+            processing_state = "failed"
+        elif confirmed:
+            status = "confirmed"
+            processing_state = "done"
+            message = (
+                f"File '{p.name}' attached and verified ({detail.get('evidence')}"
+                + (f", document={detail.get('document_filename')}" if detail.get("document_filename") else "")
+                + "); do not upload it again."
             )
-        snap = await self._snap()
-        snap["upload"] = {
-            "ok": True,
-            "confirmed": True,
+        elif saw_processing or detail.get("processing_state") == "processing":
+            status = "pending"
+            processing_state = "processing"
+            message = (
+                f"Upload for '{p.name}' is still processing/not confirmed after "
+                f"{UPLOAD_SETTLE_TIMEOUT_S:.1f}s; do not re-upload — wait and check a fresh snapshot."
+            )
+        else:
+            status = "unknown"
+            processing_state = "unknown"
+            message = (
+                f"Upload for '{p.name}' not confirmed: no new/changed preview evidence; "
+                "old preview or extension alone is not proof. Do not re-upload blindly; inspect a fresh snapshot."
+            )
+        upload_result = {
+            "ok": confirmed,
+            "confirmed": confirmed,
+            "status": status,
             "method": method,
             "filename": p.name,
             "size": meta["size"],
             "sha256": meta["sha256"],
-            "input_files": matched[0].get("files") or [],
-            "input_ref": matched[0].get("ref"),
-            "input_id": matched[0].get("id"),
-            "frame_url": matched[0].get("frame_url"),
-            "message": (
-                f"File '{p.name}' attached and verified in the upload control "
-                "(name+size confirmed); do not upload it again."
-            ),
+            "processing_state": processing_state,
+            "message": message,
+            "retryable": False,
         }
+        upload_result.update(detail)
+        upload_result["ok"] = confirmed
+        upload_result["confirmed"] = confirmed
+        upload_result["status"] = status
+        upload_result["processing_state"] = processing_state
+        self._confirmed_uploads[key] = {"result": dict(upload_result)}
+        snap = await self._snap()
+        snap["upload"] = upload_result
         return snap
 
     async def press(self, key: str) -> dict:

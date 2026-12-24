@@ -75,13 +75,95 @@ QUAL_PATTERNS = [
     (re.compile(r"\b(full\s+(?:UK\s+)?driving\s+licen[cs]e|driving\s+licen[cs]e)\b", re.I), "licence"),
     (re.compile(r"\b(NVQ\s*(?:Level\s*)?[1-5])\b", re.I), "qualification"),
     (re.compile(r"\b(SC\s+clearance|DV\s+clearance|CTC\s+clearance|security\s+clearance|DBS\s+(?:check|certified))\b", re.I), "clearance"),
-    (re.compile(r"\b(\d+)\+?\s*years?\s+(?:of\s+)?experience\s+(?:in|of|with)\s+([a-zA-Z0-9+#.,/\s]{3,45})", re.I), "experience"),
+    (re.compile(r"\b(\d+)\+?\s*years?(?:'?s)?\s+(?:of\s+)?(?:relevant\s+|practical\s+|industry\s+|hands[- ]on\s+|proven\s+|post[- ]graduate\s+|UK\s+)?experience\s+(?:in|of|with)\s+([a-zA-Z0-9+#.,/\s]{3,45})", re.I), "experience"),
+    (re.compile(r"\b(\d{1,2})\s*\+?\s*years?(?:'?s)?\s+(?:of\s+)?(?:relevant\s+|practical\s+|industry\s+|hands[- ]on\s+|proven\s+|post[- ]graduate\s+|UK\s+)?experience\b(?!\s+(?:in|of|with)\b)", re.I), "experience_years"),
     (re.compile(r"\bproven\s+experience\s+(?:in|of|with)\s+([a-zA-Z0-9+#.,/\s]{3,45})", re.I), "experience"),
     # Graduation-date / recent-grad eligibility gates
     (re.compile(r"\b(graduat(?:ed|ion)\s+(?:within|in)\s+(?:the\s+)?(?:last|past)\s+\w+\s+years?|within\s+\w+\s+years?\s+of\s+graduat\w+|recent\s+graduate|2:1\s+(?:or\s+above|classification|degree))\b", re.I), "eligibility"),
 ]
 
 NEG_RE = re.compile(r"\b(?:no(?:t)?\s+(?:require|need)|without|optional|desirable|preferred|nice to have)\b", re.I)
+
+_DESIRABLE_MARK_RE = re.compile(
+    r"\b(?:desirable|desired|preferred|preferable|nice to have|advantageous|beneficial|"
+    r"a plus|an advantage|bonus|not essential|isn't essential|is not essential|"
+    r"not required|isn't required|is not required|not mandatory|not necessary|optional)\b",
+    re.I,
+)
+_MANDATORY_MARK_RE = re.compile(
+    r"\b(?:essential|required|requirement|requirements|must have|must|mandatory|minimum|"
+    r"you\s+will\s+(?:need|have)|you'll\s+(?:need|have)|need\s+to\s+have|"
+    r"looking\s+for|qualifications?|criteria|proven|demonstrable)\b",
+    re.I,
+)
+
+
+def _nearest_distance(pattern: re.Pattern, text: str, start: int, end: int) -> int | None:
+    best = None
+    for m in pattern.finditer(text):
+        # A mandatory word negated in the immediate prefix ("not mandatory",
+        # "isn't essential") is not a positive mandatory signal.
+        if pattern is _MANDATORY_MARK_RE:
+            prefix = text[max(0, m.start() - 14):m.start()].lower()
+            if re.search(r"(?:\bnot\s+|\bisn't\s+|\bis\s+not\s+|\baren't\s+|\bare\s+not\s+|\bno\s+)$", prefix):
+                continue
+        if m.end() <= start:
+            dist = start - m.end()
+        elif m.start() >= end:
+            dist = m.start() - end
+        else:
+            dist = 0
+        if best is None or dist < best:
+            best = dist
+    return best
+
+
+def classify_clause(text: str | None, start: int, end: int, pad: int = 95) -> str:
+    """Classify one requirement mention as desirable / mandatory / neutral.
+
+    Uses the nearest explicit marker within the local clause/sentence window
+    so "BSc essential; MSc preferred" or "experience is desirable but not
+    mandatory" are not confused with mandatory requirements.
+    """
+    t = text or ""
+    lo = max(0, start - pad)
+    hi = min(len(t), end + pad)
+    window = t[lo:hi]
+    s0, s1 = start - lo, end - lo
+    des_dist = _nearest_distance(_DESIRABLE_MARK_RE, window, s0, s1)
+    mand_dist = _nearest_distance(_MANDATORY_MARK_RE, window, s0, s1)
+    if des_dist is not None and (mand_dist is None or des_dist <= mand_dist + 3):
+        return "desirable"
+    if mand_dist is not None:
+        return "mandatory"
+    return "neutral"
+
+
+_WORD_NUMS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "fifteen": 15, "twenty": 20,
+}
+_CV_YEARS_RE = re.compile(
+    r"\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty)"
+    r"\s*\+?\s*(?:years?|yrs?)\b",
+    re.I,
+)
+
+
+def cv_experience_years(cv_text: str | None) -> int | None:
+    """Best-effort years of experience explicitly evidenced in the CV text."""
+    if not cv_text:
+        return None
+    vals: list[int] = []
+    for m in _CV_YEARS_RE.finditer(cv_text):
+        token = m.group(1).lower()
+        try:
+            vals.append(int(token))
+        except ValueError:
+            if token in _WORD_NUMS:
+                vals.append(_WORD_NUMS[token])
+    return max(vals) if vals else None
 
 # Acceptable stem/geology degree equivalence groups
 _DEGREE_SYNONYMS = {
@@ -172,9 +254,22 @@ def extract_requirements(description: str | None) -> dict:
     for pattern, rtype in QUAL_PATTERNS:
         for match in pattern.finditer(essential_text):
             ctx = essential_text[max(0, match.start() - 40):match.end() + 45]
-            if NEG_RE.search(ctx):
-                continue
+            clause = classify_clause(essential_text, match.start(), match.end())
             value = re.sub(r"\s+", " ", match.group(0)).strip(" .;,:")
+            if rtype in ("experience", "experience_years"):
+                band_ctx = essential_text[max(0, match.start() - 60):match.end() + 60].lower()
+                if (re.search(r"\b0\s*(?:-|\u2013|to)\s*\d{1,2}\s*years?\b", band_ctx)
+                        or re.search(r"\b(?:graduate\s+to|up\s+to|no\s+more\s+than|less\s+than|under)\b[^.]{0,30}\byears?\b", band_ctx)):
+                    continue
+            if clause == "desirable":
+                desirable.append({
+                    "type": rtype,
+                    "value": value,
+                    "evidence_snippet": _clean_snippet(essential_text, match.start(), match.end()),
+                })
+                continue
+            if NEG_RE.search(ctx) and clause != "mandatory":
+                continue
             if rtype == "qualification":
                 # Drop broken fragments like "degree in a", "degree in any"
                 low_val = value.lower()
@@ -200,6 +295,7 @@ def extract_requirements(description: str | None) -> dict:
                 "type": rtype,
                 "value": value,
                 "evidence_snippet": _clean_snippet(essential_text, match.start(), match.end()),
+                "clause": clause,
             })
         if desirable_text:
             for match in pattern.finditer(desirable_text):
@@ -245,14 +341,34 @@ def match_requirements(reqs: dict, cv_text: str | None) -> dict:
     for req in hard:
         value = _norm(req["value"])
         rtype = req["type"]
-        if rtype == "experience":
-            domain = re.sub(r"\d+\+?\s*years?\s*(?:of\s+)?experience\s*(?:in|of|with)\s*", "", value).strip()
+        if rtype == "experience_years":
+            m_years = re.search(r"\b(\d{1,2})\b", value)
+            req_years = int(m_years.group(1)) if m_years else None
+            cand_years = cv_experience_years(cv_text)
+            if req_years is None or cand_years is None:
+                uncertain.append(req)
+            elif cand_years >= req_years:
+                met.append(req)
+            else:
+                unmet.append(req)
+        elif rtype == "experience":
+            m_req = re.search(r"\b(\d{1,2})\b", req.get("value") or "")
+            req_years = int(m_req.group(1)) if m_req else None
+            cand_years = cv_experience_years(cv_text)
+            domain = re.sub(r"^\s*\d+\+?\s*years?(?:'?s)?\s+(?:of\s+)?(?:relevant\s+|practical\s+|industry\s+|hands[- ]on\s+|proven\s+|post[- ]graduate\s+|UK\s+)?experience\s*(?:in|of|with)?\s*", "", value).strip()
             domain = re.sub(r"^proven\s+experience\s*(?:in|of|with)\s*", "", domain).strip()
             domain_tokens = [t for t in domain.split() if len(t) >= 3 and t not in ("and", "the", "for", "with")]
-            if domain_tokens and all(t not in cv for t in domain_tokens[:3]):
+            domain_ok = bool(domain_tokens and any(t in cv for t in domain_tokens))
+            domain_missing = bool(domain_tokens and all(t not in cv for t in domain_tokens[:3]))
+            if domain_missing:
                 unmet.append(req)
-            elif domain_tokens and any(t in cv for t in domain_tokens):
-                met.append(req)
+            elif req_years is not None and cand_years is not None and cand_years < req_years:
+                unmet.append(req)
+            elif domain_ok and (req_years is None or cand_years is None or cand_years >= req_years):
+                if req_years is not None and cand_years is None:
+                    uncertain.append(req)
+                else:
+                    met.append(req)
             else:
                 uncertain.append(req)
         elif rtype == "licence":
@@ -319,7 +435,8 @@ def match_requirements(reqs: dict, cv_text: str | None) -> dict:
                         met.append(req)
                     else:
                         ctx = (req.get("evidence_snippet") or "").lower()
-                        if re.search(r"\b(essential|required|must have|mandatory)\b", ctx):
+                        if (req.get("clause") == "mandatory"
+                                or re.search(r"\b(essential|required|requirement|requirements|must have|mandatory|minimum|qualification|criteria)\b", ctx)):
                             unmet.append(req)
                         else:
                             uncertain.append(req)

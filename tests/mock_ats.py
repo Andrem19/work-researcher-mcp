@@ -191,6 +191,123 @@ document.getElementById('next2').addEventListener('click', () => {
 </script>
 """
 
+JOBS_JSONLD_PAGE = """
+<h1>Search results</h1>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "JobPosting",
+  "title": "Graduate Engineering Geologist",
+  "identifier": {"@type": "PropertyValue", "value": "88664422"},
+  "url": "https://uk.indeed.com/viewjob?jk=aaaa1111bbbb2222",
+  "hiringOrganization": {"@type": "Organization", "name": "North Geo Ltd"},
+  "jobLocation": {"@type": "Place", "address": {"addressLocality": "Blackpool", "addressRegion": "Lancashire", "addressCountry": "GB"}},
+  "baseSalary": {"@type": "MonetaryAmount", "currency": "GBP", "value": {"@type": "QuantitativeValue", "minValue": 36000, "maxValue": 40000, "unitText": "YEAR"}},
+  "jobLocationType": "TELECOMMUTE",
+  "description": "<p>Entry level ground investigation role with borehole logging and hybrid site visits.</p>",
+  "datePosted": "2026-12-20"
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [{
+    "@type": "JobPosting",
+    "title": "Field Geologist",
+    "identifier": "GD-778",
+    "url": "https://www.glassdoor.co.uk/job-listing/geologist-778",
+    "hiringOrganization": "Field Geo Ltd",
+    "jobLocation": {"addressLocality": "Preston", "addressCountry": "GB"},
+    "baseSalary": {"currency": "GBP", "value": {"value": 35000, "unitText": "YEAR"}},
+    "description": "Hybrid field geology role with nationwide travel and paid expenses."
+  }]
+}
+</script>
+"""
+
+JOBS_CARDS_PAGE = """
+<h1>Job cards</h1>
+<nav><a href="/">Home</a></nav>
+<main>
+  <article class="job-card" data-job-id="CARD-1001">
+    <h2><a href="https://uk.indeed.com/viewjob?jk=1111222233334444">Graduate Geologist</a></h2>
+    <span class="company">Rock Labs Ltd</span>
+    <span class="location">Blackpool</span>
+    <span class="salary">£34,000 per year</span>
+    <p>Hybrid graduate ground investigation role with logging and reporting.</p>
+  </article>
+  <article class="job-card" data-job-id="CARD-1002">
+    <h2><a href="https://www.reed.co.uk/jobs/field-geologist/57712345">Field Geologist</a></h2>
+    <span class="company">Field Geo Ltd</span>
+    <span class="location">Lancaster</span>
+    <span class="salary">£36,500 - £40,000 per year</span>
+    <p>Field based role with nationwide travel and paid overnight stays.</p>
+  </article>
+</main>
+"""
+
+JOBS_EMPTY_PAGE = """
+<h1>No matching jobs</h1>
+<p>Try broader keywords or another location.</p>
+<a href="/">Back home</a>
+"""
+
+SMART_APPLY_PAGE = """
+<h1>Employer Smart Apply</h1>
+<label>Upload CV <input type="file" id="smart_cv" name="cv_file" accept=".docx,.pdf" aria-label="Upload CV"></label>
+<div id="preview" class="preview">Old_CV_Data_Analytics.pdf</div>
+<div id="status" role="status">Idle</div>
+<div id="error" role="alert"></div>
+<script>
+const params = new URLSearchParams(location.search);
+const mode = params.get('mode') || 'ok';
+const delay = parseInt(params.get('delay') || '350', 10);
+const input = document.getElementById('smart_cv');
+const preview = document.getElementById('preview');
+const status = document.getElementById('status');
+const error = document.getElementById('error');
+if (mode === 'old') { preview.textContent = 'Candidate_CV_Engineering_Geology.pdf'; status.textContent = 'Ready'; }
+window.__uploadCount = 0;
+input.addEventListener('change', () => {
+  const f = input.files && input.files[0];
+  if (!f) return;
+  window.__uploadCount += 1;
+  const name = f.name;
+  error.textContent = '';
+  if (mode === 'reject') {
+    input.value = '';
+    status.textContent = 'Failed';
+    error.textContent = 'Upload failed: unsupported file';
+    return;
+  }
+  if (!/\\.(docx|pdf)$/i.test(name)) {
+    input.value = '';
+    status.textContent = 'Failed';
+    error.textContent = 'Upload failed: unsupported file';
+    return;
+  }
+  input.value = '';
+  if (mode === 'old') return;
+  status.textContent = 'Processing: converting ' + name + '...';
+  preview.textContent = 'Processing...';
+  setTimeout(() => {
+    if (mode === 'foreign') {
+      status.textContent = 'Ready';
+      preview.textContent = 'Existing_CV_Other.pdf';
+    } else if (mode === 'extension') {
+      status.textContent = 'Ready';
+      preview.textContent = name.replace(/\\.docx$/i, '.txt');
+    } else {
+      const pdf = name.replace(/\\.docx$/i, '.pdf');
+      status.textContent = 'Ready';
+      preview.textContent = pdf;
+    }
+  }, delay);
+});
+</script>
+"""
+
+
 NO_UPLOAD_PAGE = """
 <h1>Employer ATS — Manual only portal</h1>
 <input name="full_name" aria-label="Full name" placeholder="Full name">
@@ -241,6 +358,14 @@ class Handler(BaseHTTPRequestHandler):
         state = self.server.ats_state  # type: ignore[attr-defined]
         if path == "/simple":
             self._send(200, _page("Simple ATS", SIMPLE_FORM))
+        elif path == "/jobs-jsonld":
+            self._send(200, _page("JSON-LD jobs", JOBS_JSONLD_PAGE))
+        elif path == "/jobs-cards":
+            self._send(200, _page("Job cards", JOBS_CARDS_PAGE))
+        elif path == "/jobs-empty":
+            self._send(200, _page("No jobs", JOBS_EMPTY_PAGE))
+        elif path == "/smart-apply":
+            self._send(200, _page("Smart Apply", SMART_APPLY_PAGE))
         elif path == "/dynamic":
             self._send(200, _page("Dynamic ATS", DYNAMIC_FORM))
         elif path == "/iframe":

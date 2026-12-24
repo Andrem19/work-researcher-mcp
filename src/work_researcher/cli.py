@@ -229,11 +229,11 @@ async def cmd_profiles(args) -> int:
 
 
 async def cmd_use_profile(args) -> int:
-    from .config import CONFIG_PATH, set_active_profile
+    from .config import default_config_path, set_active_profile
 
     try:
         settings = set_active_profile(
-            Path(args.config) if args.config else CONFIG_PATH,
+            Path(args.config) if args.config else default_config_path(),
             args.profile,
         )
     except (OSError, RuntimeError) as exc:

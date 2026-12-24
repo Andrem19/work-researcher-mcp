@@ -112,8 +112,11 @@ def seniority_conflicts(title1: str | None, title2: str | None) -> bool:
     # Geologist" vs "Engineering Geologist").
     if f1["grad"] != f2["grad"]:
         return True
-    # Senior/Lead vs Junior/Assistant/Grad.
+    # Senior/Lead vs non-senior.
     if f1["senior"] != f2["senior"]:
+        return True
+    # Junior/Assistant/Trainee vs non-junior roles.
+    if f1["junior"] != f2["junior"]:
         return True
     return False
 
@@ -284,20 +287,75 @@ def card_hash(card: JobCard) -> str:
     return job_hash(card.title, card.company, card.location_text, card.salary_min)
 
 
+# Generic trade/legal/service tokens that do not identify an employer on
+# their own ("IGE Consulting" vs "Hardgate Consulting" are different firms).
+_COMPANY_GENERIC_TOKENS = frozenset({
+    "consulting", "consultancy", "solutions", "services", "associates",
+    "partners", "recruitment", "recruiters", "staffing", "international",
+})
+
+
+def _company_tokens(company: str | None) -> list[str]:
+    norm = normalize_company_identity(company)
+    if not norm:
+        return []
+    all_tokens = norm.split()
+    distinctive = [t for t in all_tokens if t not in _COMPANY_GENERIC_TOKENS]
+    return distinctive or all_tokens
+
+
 def _companies_match(c1: str | None, c2: str | None) -> bool:
+    """Conservative employer compatibility.
+
+    Accepts identical normalized names, spelling/spacing variants and a
+    parent/trading-name extension ("Tetra Tech" subset of "Tetra Tech Coffey
+    Geotechnics"), but requires the distinctive tokens to agree. Shared
+    generic words like "Consulting" alone never make two different firms match.
+    """
     n1, n2 = normalize_company_identity(c1), normalize_company_identity(c2)
     if not n1 or not n2:
         return False
     if n1 == n2:
         return True
-    return fuzz.token_set_ratio(n1, n2) >= COMPANY_THRESHOLD
+    t1, t2 = _company_tokens(c1), _company_tokens(c2)
+    if not t1 or not t2:
+        return False
+    s1, s2 = set(t1), set(t2)
+    if s1 <= s2 or s2 <= s1:
+        return True
+    return "".join(t1) == "".join(t2)
 
 
 def _companies_conflict(c1: str | None, c2: str | None) -> bool:
     n1, n2 = normalize_company_identity(c1), normalize_company_identity(c2)
     if not n1 or not n2:
         return False
-    return fuzz.token_set_ratio(n1, n2) < COMPANY_THRESHOLD
+    return not _companies_match(c1, c2)
+
+
+_GENERIC_LOCATION_TOKENS = frozenset({
+    "uk", "united", "kingdom", "england", "scotland", "wales", "northern",
+    "ireland", "remote", "hybrid", "nationwide", "various", "multiple",
+    "locations", "location", "site", "onsite", "on_site", "field", "based",
+    "area", "region", "and", "the", "near",
+})
+
+
+def _location_tokens(loc: str | None) -> set[str]:
+    return {
+        t for t in _norm(loc).split()
+        if t not in _GENERIC_LOCATION_TOKENS and len(t) > 1
+    }
+
+
+def _locations_compatible(l1: str | None, l2: str | None) -> bool:
+    """False when two explicit, specific locations share no meaningful token."""
+    if not l1 or not l2:
+        return True
+    a, b = _location_tokens(l1), _location_tokens(l2)
+    if not a or not b:
+        return True
+    return bool(a & b)
 
 
 def _external_ids_conflict(id1: dict[str, str | None], id2: dict[str, str | None]) -> bool:
@@ -344,23 +402,31 @@ async def load_pool(conn: aiosqlite.Connection, window_days: int = 90,
         (f"-{window_days} days", limit),
     )
     rows = [dict(r) for r in await cur.fetchall()]
-    # Also attach any alternate URLs from job_sources so cross-board URL
-    # identity checks work even after a job was merged previously.
+    # Also attach any alternate URLs from job_sources/job_source_urls so
+    # cross-board URL identity checks work even after a job was merged
+    # previously. Conflicting rows are still validated before any merge.
     if rows:
         hashes = [r["content_hash"] for r in rows]
         marks = ",".join("?" * len(hashes))
-        try:
-            cur2 = await conn.execute(
-                f"SELECT content_hash, source, source_url FROM job_sources WHERE content_hash IN ({marks})",  # noqa: S608
-                hashes,
-            )
-            by_h: dict[str, list[dict]] = {}
-            for sr in await cur2.fetchall():
-                by_h.setdefault(sr["content_hash"], []).append(dict(sr))
-            for r in rows:
-                r["_alt_sources"] = by_h.get(r["content_hash"], [])
-        except Exception:  # noqa: BLE001
-            pass
+        by_h: dict[str, list[dict]] = {}
+        seen_alt: set[tuple[str, str]] = set()
+        for tbl in ("job_sources", "job_source_urls"):
+            try:
+                cur2 = await conn.execute(
+                    f"SELECT content_hash, source, source_url, source_job_id FROM {tbl} WHERE content_hash IN ({marks})",  # noqa: S608
+                    hashes,
+                )
+                for sr in await cur2.fetchall():
+                    d = dict(sr)
+                    key = (str(d.get("source") or ""), str(d.get("source_url") or ""))
+                    if key in seen_alt:
+                        continue
+                    seen_alt.add(key)
+                    by_h.setdefault(d["content_hash"], []).append(d)
+            except Exception:  # noqa: BLE001
+                continue
+        for r in rows:
+            r["_alt_sources"] = by_h.get(r["content_hash"], [])
     return rows
 
 
@@ -380,6 +446,8 @@ def _fuzzy_match(card: JobCard, row: dict, cid: dict, rid: dict) -> tuple[bool, 
         return False, "distinct_company"
     if seniority_conflicts(card.title, row.get("title")):
         return False, "distinct_seniority"
+    if not _locations_compatible(card.location_text, row.get("location_text")):
+        return False, "distinct_location"
     if not (c1 and c2):
         # One side missing company: require strong location agreement.
         if not (l1 and l2 and fuzz.token_set_ratio(l1, l2) >= 85.0):
@@ -433,28 +501,37 @@ def resolve_detailed(card: JobCard, chash: str, pool: list[dict]) -> dict[str, A
                 }
 
     # 2. Exact canonical URL match (primary url, apply_url, or stored alt URLs).
+    # Already-linked URLs are checked against company/level conflicts too, so a
+    # legacy polluted link cannot absorb a different role/employer.
     url_keys = {u for u in (card_url, card_apply_url) if u}
     if url_keys:
         for row in pool:
-            row_keys = {u for u in (_url_key(row.get("url")), _url_key(row.get("apply_url"))) if u}
+            primary_keys = {u for u in (_url_key(row.get("url")), _url_key(row.get("apply_url"))) if u}
+            alt_keys: set[str] = set()
             for alt in row.get("_alt_sources") or []:
                 ak = _url_key(alt.get("source_url"))
                 if ak:
-                    row_keys.add(ak)
-            if url_keys & row_keys:
-                rid = _row_identity(row)
-                if _companies_conflict(card.company, row.get("company")):
-                    first_conflict = first_conflict or "same_url_different_company"
-                    continue
-                if _external_ids_conflict(cid, rid):
-                    first_conflict = first_conflict or "same_url_different_external_id"
-                    continue
-                return {
-                    "canonical_hash": row["content_hash"],
-                    "match_type": "exact_url",
-                    "conflict_reason": None,
-                    "similar_candidates": [],
-                }
+                    alt_keys.add(ak)
+            via_primary = bool(url_keys & primary_keys)
+            via_alt = bool(url_keys & (alt_keys - primary_keys))
+            if not (via_primary or via_alt):
+                continue
+            rid = _row_identity(row)
+            if _companies_conflict(card.company, row.get("company")):
+                first_conflict = first_conflict or "same_url_different_company"
+                continue
+            if seniority_conflicts(card.title, row.get("title")):
+                first_conflict = first_conflict or "same_url_different_seniority"
+                continue
+            if via_primary and _external_ids_conflict(cid, rid):
+                first_conflict = first_conflict or "same_url_different_external_id"
+                continue
+            return {
+                "canonical_hash": row["content_hash"],
+                "match_type": "exact_url",
+                "conflict_reason": None,
+                "similar_candidates": [],
+            }
 
     # 3. Exact content hash — ONLY if external IDs/companies/seniority do not conflict!
     for row in pool:
@@ -473,6 +550,9 @@ def resolve_detailed(card: JobCard, chash: str, pool: list[dict]) -> dict[str, A
             if _companies_conflict(card.company, row.get("company")):
                 first_conflict = first_conflict or "hash_collision_distinct_company"
                 continue
+            if seniority_conflicts(card.title, row.get("title")):
+                first_conflict = first_conflict or "hash_collision_distinct_seniority"
+                continue
             return {
                 "canonical_hash": row["content_hash"],
                 "match_type": "exact_hash",
@@ -487,6 +567,9 @@ def resolve_detailed(card: JobCard, chash: str, pool: list[dict]) -> dict[str, A
                     and str(card.source_job_id).lower() == str(row["source_job_id"]).lower()):
                 if _companies_conflict(card.company, row.get("company")):
                     first_conflict = first_conflict or "same_source_id_different_company"
+                    continue
+                if seniority_conflicts(card.title, row.get("title")):
+                    first_conflict = first_conflict or "same_source_id_different_seniority"
                     continue
                 return {
                     "canonical_hash": row["content_hash"],

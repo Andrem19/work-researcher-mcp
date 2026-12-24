@@ -21,7 +21,7 @@ import httpx
 
 from .config import Settings
 
-UA = "work-researcher-mcp/0.3.4 (job-search agent; contact via config)"
+UA = "work-researcher-mcp/0.3.5 (job-search agent; contact via config)"
 
 # Strong remote markers (not bare "work from home" buried in benefits).
 FULL_REMOTE_PAT = re.compile(
@@ -71,9 +71,19 @@ FIELD_PAT = re.compile(
     re.I,
 )
 EXPENSES_PAT = re.compile(
-    r"\b(expenses\s+(?:paid|covered|reimbursed)|paid\s+expenses|mileage\s+(?:paid|allowance)|"
-    r"travel\s+(?:and\s+)?subsistence|accommodation\s+(?:paid|provided|covered)|"
-    r"overnight\s+allowance|lodge\s+allowance|company\s+van|company\s+vehicle|car\s+allowance)\b",
+    r"\b(paid\s+(?:travel\s+)?expenses?|expenses?\s+(?:and\s+subsistence\s+)?(?:are\s+|is\s+)?(?:paid|covered|reimbursed|provided)|"
+    r"travel\s+(?:and\s+)?subsistence|travel\s+expenses?|paid\s+expenses|mileage\s+(?:paid|allowance)|"
+    r"accommodation\s+(?:paid|provided|covered)|overnight\s+allowance|lodge\s+allowance|"
+    r"company\s+(?:van|vehicle)|car\s+allowance|fuel\s+and\s+expenses?\s+cards?|disruption\s+allowance)\b",
+    re.I,
+)
+# Explicit primary field role phrasing outranks later benefit prose such as
+# "flexible and hybrid working options where duties allow".
+STRONG_FIELD_PAT = re.compile(
+    r"\b(?:primarily|predominantly|mainly|mostly|fully|100%)\s+field[\s-]?based\b|"
+    r"\b(?:the\s+)?role\s+is\s+field[\s-]?based\b|"
+    r"\bfield[\s-]?based\s+(?:role|position)\b|"
+    r"\ba\s+field\s+role\b",
     re.I,
 )
 POSTCODE_RE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b", re.I)
@@ -107,11 +117,11 @@ def classify_work_mode(title: str | None, description: str | None) -> str | None
     text_no_benefits = f"{t} {d_no_benefits}"
     has_generic_remote = bool(re.search(r"\b(remote|home[\s-]based|work\s+from\s+home|wfh)\b", text_no_benefits, re.I))
 
+    if STRONG_FIELD_PAT.search(text):
+        return "field"
     if has_hybrid:
         return "hybrid"
     if has_full_remote or has_title_remote:
-        if has_field:
-            return "hybrid"
         return "remote"
     explicit_onsite = bool(
         re.search(r"\bon-site\b", text, re.I)

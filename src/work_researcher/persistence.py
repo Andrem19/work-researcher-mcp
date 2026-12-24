@@ -68,6 +68,12 @@ CREATE TABLE IF NOT EXISTS search_results (
     novelty TEXT,
     PRIMARY KEY (search_id, job_id)
 );
+CREATE TABLE IF NOT EXISTS response_snapshots (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS applications (
     id TEXT PRIMARY KEY,
     job_id TEXT NOT NULL,
@@ -261,12 +267,22 @@ async def upsert_jobs(
     When `decisions` (from `dedup.resolution_map_detailed`) is supplied, each
     card uses its own canonical_hash so hash collisions with distinct external
     IDs never overwrite each other. Returns {card_hash: (job_id, is_new)}.
+
+    Field preservation rules:
+    - a conflicting company/level never rewrites identity, description or
+      derived facts of the stored row;
+    - a reliable advertised salary is never replaced by an aggregator estimate
+      (an estimate may be upgraded to an advertised salary);
+    - an explicitly observed work_mode is not erased by a later classifier;
+    - future client `observed_at` values are ignored (server receipt time only);
+    - re-imports only fill missing fields and never erase reliable data.
     """
-    from .dedup import _companies_conflict, _url_key
+    from .dedup import _companies_conflict, _url_key, seniority_conflicts
 
     out: dict[str, Any] = {}
     resolution = resolution or {}
     created_here: dict[str, JobCard] = {}  # canonical_hash -> representative card
+    now_dt = datetime.now(tz=UTC)
     now = now_iso()
 
     for idx, card in enumerate(cards):
@@ -281,7 +297,9 @@ async def upsert_jobs(
             created_here[canon] = card
         rep = created_here[canon]
         cur = await conn.execute(
-            "SELECT id, company, description, extra, fetched_at FROM jobs WHERE content_hash=?",
+            "SELECT id, content_hash, company, title, description, extra, fetched_at, "
+            "url, apply_url, location_text, salary_raw, salary_min, salary_max, "
+            "salary_period, contract_type FROM jobs WHERE content_hash=?",
             (canon,),
         )
         existing = await cur.fetchone()
@@ -295,14 +313,27 @@ async def upsert_jobs(
                 f"INSERT INTO jobs ({_COLS}) VALUES ({','.join('?' * 23)})", row
             )
         else:
-            # Non-destructive merge: NEVER overwrite identity fields, and NEVER
-            # replace a verified description with text from a conflicting employer.
-            old_extra = {}
+            old_extra: dict[str, Any] = {}
             if existing["extra"]:
                 try:
-                    old_extra = json.loads(existing["extra"])
+                    parsed_extra = json.loads(existing["extra"])
+                    if isinstance(parsed_extra, dict):
+                        old_extra = parsed_extra
                 except (TypeError, ValueError):
                     old_extra = {}
+            old_extra = dict(old_extra)
+            # Distrust impossible future receipt times already stored.
+            try:
+                old_obs = old_extra.get("observed_at")
+                if old_obs:
+                    old_dt = parse_dt(str(old_obs))
+                    if old_dt is not None:
+                        if old_dt.tzinfo is None:
+                            old_dt = old_dt.replace(tzinfo=UTC)
+                        if old_dt > now_dt:
+                            old_extra.pop("observed_at", None)
+            except Exception:  # noqa: BLE001
+                pass
             # Cached verified facts are reused only within their freshness TTL.
             # Older derived fields must be re-derived from fresh text instead
             # of silently treating stale facts as current.
@@ -315,26 +346,110 @@ async def upsert_jobs(
                             old_extra.pop(k, None)
                 except Exception:  # noqa: BLE001
                     pass
-            merged_extra = {**old_extra}
-            for k, v in card.extra.items():
-                if v is None:
-                    continue
-                if k in (
-                    "work_mode", "distance_miles", "distance_type",
-                    "location_status", "location_reason",
-                    "office_days_per_week", "expenses_paid",
-                    "posted_by", "posted_by_reason", "posted_by_confidence",
-                    "training_offer", "training_reason",
-                    "requirements_status", "requirements_unmet",
-                    "salary_source", "vacancy_closed", "closed_checked_at",
-                ) or old_extra.get(k) is None:
-                    merged_extra[k] = v
 
             company_conflict = _companies_conflict(existing["company"], card.company)
+            level_conflict = seniority_conflicts(existing["title"], card.title)
+            identity_conflict = company_conflict or level_conflict
+
             old_desc = existing["description"] or ""
             new_desc = card.description or ""
-            allow_desc_update = (not company_conflict) and (len(new_desc) > len(old_desc))
+            allow_desc_update = (
+                (not identity_conflict) and len(new_desc) > len(old_desc)
+            )
             desc_val = new_desc if allow_desc_update else old_desc
+
+            new_extra = card.extra or {}
+            old_salary_raw = existing["salary_raw"] or ""
+            old_salary_min = existing["salary_min"]
+            # Placeholders like "Not disclosed"/"Competitive" are not reliable salary data.
+            old_has_salary = bool(
+                old_salary_min is not None or re.search(r"\d", old_salary_raw)
+            )
+            new_has_salary = bool(
+                card.salary_min is not None or re.search(r"\d", card.salary_raw or "")
+            )
+            old_src = str(old_extra.get("salary_source") or "").lower()
+            new_src = str(new_extra.get("salary_source") or "").lower()
+            old_is_est = (
+                old_src == "aggregator_estimate"
+                or bool(old_extra.get("salary_is_predicted"))
+                or (not old_src and "estimate" in old_salary_raw.lower())
+            )
+            new_is_est = (
+                new_src == "aggregator_estimate"
+                or bool(new_extra.get("salary_is_predicted"))
+                or "estimate" in (card.salary_raw or "").lower()
+            )
+            replace_salary = bool(
+                (not identity_conflict)
+                and new_has_salary
+                and (not old_has_salary or (old_is_est and not new_is_est))
+            )
+            if replace_salary:
+                salary_raw_val = card.salary_raw
+                salary_min_val = card.salary_min
+                salary_max_val = card.salary_max
+                salary_period_val = card.salary_period
+            else:
+                salary_raw_val = old_salary_raw if old_salary_raw.strip() else card.salary_raw
+                salary_min_val = old_salary_min if old_salary_min is not None else card.salary_min
+                salary_max_val = (
+                    existing["salary_max"]
+                    if existing["salary_max"] is not None else card.salary_max
+                )
+                salary_period_val = existing["salary_period"] or card.salary_period
+
+            merged_extra = dict(old_extra)
+            if not identity_conflict:
+                for k, v in new_extra.items():
+                    if v is None:
+                        continue
+                    if k == "work_mode":
+                        old_wm_src = old_extra.get("work_mode_source")
+                        new_wm_src = new_extra.get("work_mode_source")
+                        if old_wm_src == "observed_payload" and old_extra.get("work_mode"):
+                            # Never erase an explicitly observed work mode on re-import;
+                            # an observed payload only upgrades missing/classified values.
+                            continue
+                        if new_wm_src == "observed_payload" or old_wm_src != "observed_payload":
+                            merged_extra[k] = v
+                        continue
+                    if k == "work_mode_source":
+                        old_wm_src = old_extra.get("work_mode_source")
+                        if old_wm_src == "observed_payload" and old_extra.get("work_mode"):
+                            continue
+                        if v == "observed_payload" or old_wm_src != "observed_payload":
+                            merged_extra[k] = v
+                        continue
+                    if k == "salary_source":
+                        if replace_salary:
+                            merged_extra[k] = v
+                        elif not merged_extra.get("salary_source"):
+                            merged_extra[k] = v
+                        continue
+                    if k == "observed_at":
+                        dt = parse_dt(v if isinstance(v, str) else str(v))
+                        if dt is not None:
+                            if dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=UTC)
+                            if dt > now_dt:
+                                continue
+                        merged_extra[k] = v
+                        continue
+                    if k in _VOLATILE_FACT_KEYS or k in (
+                        "posted_by", "posted_by_reason", "posted_by_confidence",
+                        "training_offer", "training_reason", "salary_is_predicted",
+                    ) or merged_extra.get(k) is None:
+                        merged_extra[k] = v
+                if replace_salary:
+                    if new_src:
+                        merged_extra["salary_source"] = new_src
+                    elif merged_extra.get("salary_source") == "aggregator_estimate":
+                        merged_extra["salary_source"] = "advertised"
+                    if "salary_is_predicted" in new_extra and new_extra.get("salary_is_predicted") is not None:
+                        merged_extra["salary_is_predicted"] = new_extra["salary_is_predicted"]
+                    elif merged_extra.get("salary_source") != "aggregator_estimate":
+                        merged_extra["salary_is_predicted"] = False
 
             await conn.execute(
                 """UPDATE jobs SET last_seen=?,
@@ -343,10 +458,7 @@ async def upsert_jobs(
                    company=CASE WHEN COALESCE(company,'')='' THEN ? ELSE company END,
                    location_text=CASE WHEN COALESCE(location_text,'')=''
                                       THEN ? ELSE location_text END,
-                   salary_raw=CASE WHEN COALESCE(salary_raw,'')=''
-                                   THEN ? ELSE salary_raw END,
-                   salary_min=COALESCE(salary_min,?), salary_max=COALESCE(salary_max,?),
-                   salary_period=COALESCE(salary_period,?),
+                   salary_raw=?, salary_min=?, salary_max=?, salary_period=?,
                    contract_type=CASE WHEN COALESCE(contract_type,'')=''
                                       THEN ? ELSE contract_type END,
                    work_from_home=COALESCE(work_from_home,?),
@@ -354,8 +466,8 @@ async def upsert_jobs(
                    posted_at=COALESCE(posted_at,?), fetched_at=?, extra=?
                    WHERE id=?""",
                 (now, card.url, card.apply_url, card.title, card.company,
-                 card.location_text, card.salary_raw, card.salary_min, card.salary_max,
-                 card.salary_period, card.contract_type,
+                 card.location_text, salary_raw_val, salary_min_val, salary_max_val,
+                 salary_period_val, card.contract_type,
                  1 if card.work_from_home else None,
                  desc_val,
                  card.posted_at.isoformat() if card.posted_at else None,
@@ -449,85 +561,63 @@ async def get_search_results(conn: aiosqlite.Connection, search_id: str, limit: 
     return rows, total
 
 
-async def find_applications_categorized(
-    conn: aiosqlite.Connection,
-    url: str | None = None,
-    title: str | None = None,
-    company: str | None = None,
-    source: str | None = None,
-    source_job_id: str | None = None,
-    job_id: str | None = None,
-) -> dict[str, list[dict]]:
-    """Unified application lookup separating confirmed from evidence-based history.
-
-    Uses the exact same URL/external-ID identity rules as `dedup.py`, plus
-    verified `application_identities` rows for prior applications whose vacancy
-    was submitted through a different board/agency row (structured evidence
-    stored by migration, never inferred from title alone). Fuzzy similarity
-    stays in `possible` and is never promoted.
-
-    Returns {confirmed, evidence, possible}.
-    """
-    from rapidfuzz import fuzz
-
-    from .dedup import (
-        _companies_conflict,
-        _companies_match,
-        _external_ids_conflict,
-        _url_key,
-        extract_external_identity,
-        normalize_company_identity,
-        seniority_conflicts,
+async def get_search_result_ids(conn, search_id: str) -> list[str]:
+    cur = await conn.execute(
+        "SELECT job_id FROM search_results WHERE search_id=? ORDER BY rank", (search_id,)
     )
+    return [r[0] for r in await cur.fetchall()]
 
-    def norm(s: str | None) -> str:
-        return re.sub(r"[^a-z0-9 ]", " ", (s or "").lower()).strip()
 
-    def norm_title(s: str | None) -> str:
-        return re.sub(r"\s+", " ", norm(s)).strip()
+async def get_search_results_for_ids(conn, search_id: str,
+                                     job_ids: list[str]) -> list[dict]:
+    if not job_ids:
+        return []
+    marks = ",".join("?" * len(job_ids))
+    cur = await conn.execute(
+        f"""SELECT j.*, sr.score, sr.rank,
+                  COALESCE(sr.is_new, 0) AS sr_is_new,
+                  sr.novelty AS sr_novelty,
+                  (SELECT COUNT(*) FROM applications a WHERE a.job_id=j.id) AS app_count,
+                  (SELECT a.status FROM applications a WHERE a.job_id=j.id
+                    ORDER BY a.updated_at DESC LIMIT 1) AS app_status,
+                  (SELECT a.submitted_at FROM applications a WHERE a.job_id=j.id
+                    ORDER BY a.updated_at DESC LIMIT 1) AS app_date
+            FROM search_results sr JOIN jobs j ON j.id=sr.job_id
+            WHERE sr.search_id=? AND sr.job_id IN ({marks})
+            ORDER BY sr.rank""",  # noqa: S608 - marks are placeholders
+        (search_id, *job_ids),
+    )
+    by_id = {str(r["id"]): dict(r) for r in await cur.fetchall()}
+    return [by_id[jid] for jid in job_ids if jid in by_id]
 
-    def employer_match(a: str | None, b: str | None) -> bool:
-        na, nb = normalize_company_identity(a), normalize_company_identity(b)
-        if not na or not nb:
-            return False
-        if na == nb:
-            return True
-        short, long_ = sorted((na, nb), key=len)
-        return len(short) >= 5 and f" {short} " in f" {long_} "
 
-    def title_match(a: str | None, b: str | None) -> bool:
-        na, nb = norm_title(a), norm_title(b)
-        if not na or not nb:
-            return False
-        if na == nb:
-            return True
-        return (
-            fuzz.token_sort_ratio(na, nb) >= 96.0
-            and not seniority_conflicts(a, b)
-        )
+async def save_response_snapshot(conn, kind: str, payload: dict) -> str:
+    snapshot_id = new_id("snap")
+    await conn.execute(
+        "INSERT INTO response_snapshots (id, kind, payload, created_at) VALUES (?,?,?,?)",
+        (snapshot_id, kind, json.dumps(payload, ensure_ascii=False), now_iso()),
+    )
+    return snapshot_id
 
-    # A check by job_id must also use that job's stored title/company/URL so
-    # prior evidence on another agency/board row is discoverable.
-    query_description = ""
-    query_vacancy_closed = None
-    if job_id:
-        cur_j = await conn.execute(
-            "SELECT title, company, url, apply_url, source, source_job_id, "
-            "COALESCE(description,'') AS description, extra FROM jobs WHERE id=?",
-            (job_id,),
-        )
-        jrow = await cur_j.fetchone()
-        if jrow:
-            title = title or jrow["title"]
-            company = company or jrow["company"]
-            url = url or jrow["apply_url"] or jrow["url"]
-            source = source or jrow["source"]
-            source_job_id = source_job_id or jrow["source_job_id"]
-            query_description = (jrow["description"] or "")[:2000]
-            try:
-                query_vacancy_closed = json.loads(jrow["extra"] or "{}").get("vacancy_closed")
-            except (TypeError, ValueError):
-                query_vacancy_closed = None
+
+async def get_response_snapshot(conn, snapshot_id: str, kind: str) -> dict | None:
+    cur = await conn.execute(
+        "SELECT payload FROM response_snapshots WHERE id=? AND kind=?",
+        (snapshot_id, kind),
+    )
+    row = await cur.fetchone()
+    if not row:
+        return None
+    try:
+        payload = json.loads(row["payload"])
+    except (TypeError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+async def _application_match_context(conn):
+    """Load application rows, alternate URLs and verified identities once."""
+    from .dedup import _url_key
 
     cur = await conn.execute(
         """SELECT a.*, j.title AS job_title, j.company, j.url AS job_url,
@@ -538,7 +628,6 @@ async def find_applications_categorized(
            ORDER BY a.updated_at DESC LIMIT 1000"""
     )
     rows = [dict(r) for r in await cur.fetchall()]
-    # Preload alternate URLs for application jobs
     alt_urls_by_hash: dict[str, set[str]] = {}
     if rows:
         hashes = list({r["content_hash"] for r in rows if r.get("content_hash")})
@@ -556,14 +645,6 @@ async def find_applications_categorized(
                             alt_urls_by_hash.setdefault(sr["content_hash"], set()).add(uk)
                 except Exception:  # noqa: BLE001
                     pass
-
-    query_id = extract_external_identity(
-        source=source, source_job_id=source_job_id, url=url, title=title,
-        description=query_description or None,
-    )
-    q_url_key = _url_key(url)
-    t = norm(title)
-
     identities_by_app: dict[str, list[dict]] = {}
     try:
         icur = await conn.execute(
@@ -574,11 +655,66 @@ async def find_applications_categorized(
             identities_by_app.setdefault(d["application_id"], []).append(d)
     except Exception:  # noqa: BLE001 - migration not applied yet on very old DB
         identities_by_app = {}
+    return rows, alt_urls_by_hash, identities_by_app
 
+
+def _categorize_from_context(
+    rows: list[dict],
+    alt_urls_by_hash: dict[str, set[str]],
+    identities_by_app: dict[str, list[dict]],
+    *,
+    query_id: dict[str, Any],
+    q_url_key: str | None,
+    title: str | None,
+    company: str | None,
+    job_id: str | None,
+    query_vacancy_closed: bool | None,
+) -> dict[str, list[dict]]:
+    from rapidfuzz import fuzz
+
+    from .dedup import (
+        _companies_conflict,
+        _companies_match,
+        _external_ids_conflict,
+        extract_external_identity,
+        normalize_company_identity,
+        seniority_conflicts,
+    )
+
+    def norm(s: str | None) -> str:
+        return re.sub(r"[^a-z0-9 ]", " ", (s or "").lower()).strip()
+
+    def norm_title(s: str | None) -> str:
+        return re.sub(r"\s+", " ", norm(s)).strip()
+
+    def employer_match(a: str | None, b: str | None) -> bool:
+        na, nb = normalize_company_identity(a), normalize_company_identity(b)
+        if not na or not nb:
+            return False
+        if na == nb:
+            return True
+        if _companies_match(a, b):
+            return True
+        short, long_ = sorted((na, nb), key=len)
+        return len(short) >= 5 and f" {short} " in f" {long_} "
+
+    def title_match(a: str | None, b: str | None) -> bool:
+        na, nb = norm_title(a), norm_title(b)
+        if not na or not nb:
+            return False
+        if na == nb:
+            return True
+        return (
+            fuzz.token_sort_ratio(na, nb) >= 96.0
+            and not seniority_conflicts(a, b)
+        )
+
+    query_description = query_id.pop("_description", "") if isinstance(query_id, dict) else ""
     confirmed: list[dict] = []
     evidence_matches: list[dict] = []
     possible: list[dict] = []
     matched_app_ids: set[str] = set()
+    t = norm(title)
 
     for r in rows:
         row_clean = {k: v for k, v in r.items() if k not in ("evidence", "job_description")}
@@ -613,7 +749,7 @@ async def find_applications_categorized(
 
         # 2. Exact canonical URL match (primary, apply_url, or alternate URLs)
         if q_url_key:
-            row_urls = {u for u in (_url_key(r.get("job_url")), _url_key(r.get("job_apply_url"))) if u}
+            row_urls = {u for u in (_url_key_local(r.get("job_url")), _url_key_local(r.get("job_apply_url"))) if u}
             row_urls |= alt_urls_by_hash.get(r.get("content_hash"), set())
             if q_url_key in row_urls:
                 if not _companies_conflict(company, r.get("company")) and not _external_ids_conflict(query_id, row_id):
@@ -625,6 +761,11 @@ async def find_applications_categorized(
         # 2b. Verified prior-application evidence identity (different board row).
         if r["id"] not in matched_app_ids:
             for ident in identities_by_app.get(r["id"], []):
+                ident_req = str(ident.get("requisition_id") or "").strip().lower() or None
+                query_req = str(query_id.get("requisition_id") or "").strip().lower() or None
+                # Never equate two different requisitions at the same employer.
+                if query_req and ident_req and query_req != ident_req:
+                    continue
                 reason = None
                 if q_url_key and ident.get("external_url_key") and q_url_key == ident["external_url_key"]:
                     reason = "prior_application_url"
@@ -673,6 +814,154 @@ async def find_applications_categorized(
         "possible": possible[:10],
         "query_vacancy_closed": query_vacancy_closed,
     }
+
+
+def _url_key_local(url: str | None) -> str | None:
+    from .dedup import _url_key
+
+    return _url_key(url)
+
+
+async def find_applications_categorized(
+    conn: aiosqlite.Connection,
+    url: str | None = None,
+    title: str | None = None,
+    company: str | None = None,
+    source: str | None = None,
+    source_job_id: str | None = None,
+    job_id: str | None = None,
+) -> dict[str, list[dict]]:
+    """Unified application lookup separating confirmed from evidence-based history.
+
+    Uses the exact same URL/external-ID identity rules as `dedup.py`, plus
+    verified `application_identities` rows for prior applications whose vacancy
+    was submitted through a different board/agency row (structured evidence
+    stored by migration, never inferred from title alone). Fuzzy similarity
+    stays in `possible` and is never promoted. Different requisitions at one
+    employer never match each other.
+
+    Returns {confirmed, evidence, possible}.
+    """
+    from .dedup import _url_key, extract_external_identity
+
+    # A check by job_id must also use that job's stored title/company/URL so
+    # prior evidence on another agency/board row is discoverable.
+    query_description = ""
+    query_vacancy_closed = None
+    if job_id:
+        cur_j = await conn.execute(
+            "SELECT title, company, url, apply_url, source, source_job_id, "
+            "COALESCE(description,'') AS description, extra FROM jobs WHERE id=?",
+            (job_id,),
+        )
+        jrow = await cur_j.fetchone()
+        if jrow:
+            title = title or jrow["title"]
+            company = company or jrow["company"]
+            url = url or jrow["apply_url"] or jrow["url"]
+            source = source or jrow["source"]
+            source_job_id = source_job_id or jrow["source_job_id"]
+            query_description = (jrow["description"] or "")[:2000]
+            try:
+                query_vacancy_closed = json.loads(jrow["extra"] or "{}").get("vacancy_closed")
+            except (TypeError, ValueError):
+                query_vacancy_closed = None
+
+    rows, alt_urls_by_hash, identities_by_app = await _application_match_context(conn)
+    query_id = extract_external_identity(
+        source=source, source_job_id=source_job_id, url=url, title=title,
+        description=query_description or None,
+    )
+    q_url_key = _url_key(url)
+    return _categorize_from_context(
+        rows, alt_urls_by_hash, identities_by_app,
+        query_id=query_id, q_url_key=q_url_key, title=title, company=company,
+        job_id=job_id, query_vacancy_closed=query_vacancy_closed,
+    )
+
+
+def summarize_history(cat: dict[str, Any]) -> dict[str, Any]:
+    """Consistent confirmed/evidence/possible/none status for every tool."""
+    confirmed = cat.get("confirmed") or []
+    evidence = cat.get("evidence") or []
+    possible = cat.get("possible") or []
+    positives = ("submitted", "interview", "offer")
+    drafts = ("planned", "applying")
+    pending = ("pending_verification", "unknown")
+    prior = ("rejected", "withdrawn", "failed")
+    all_conf = confirmed + evidence
+    kind = "none"
+    verdict = "no prior application"
+    if any((m.get("status") or "") in positives for m in confirmed):
+        kind, verdict = "confirmed", "ALREADY APPLIED — do not submit again"
+    elif any((m.get("status") or "") in positives for m in evidence):
+        kind = "evidence"
+        verdict = (
+            "PRIOR APPLICATION ON RECORD (evidence match) — do not submit "
+            "again unless the user confirms this is a different vacancy"
+        )
+    elif any((m.get("status") or "") in pending for m in all_conf):
+        kind, verdict = "pending", "submission pending verification — do NOT resubmit; check the portal/email"
+    elif any((m.get("status") or "") in drafts for m in all_conf):
+        kind, verdict = "draft", "in progress (planned/applying)"
+    elif any((m.get("status") or "") in prior for m in all_conf):
+        kind, verdict = "prior_attempt", "prior attempt (rejected/withdrawn/failed)"
+    elif possible:
+        kind, verdict = "possible", "no confirmed application (review possible_matches manually)"
+    statuses = [m.get("status") for m in all_conf if m.get("status")]
+    dates = [m.get("submitted_at") or m.get("updated_at") for m in all_conf if (m.get("submitted_at") or m.get("updated_at"))]
+    return {
+        "history_kind": kind,
+        "verdict": verdict,
+        "prior_application": bool(all_conf),
+        "application_status": statuses[0] if statuses else None,
+        "application_date": dates[0] if dates else None,
+        "confirmed_matches": confirmed,
+        "evidence_matches": evidence,
+        "possible_matches": possible,
+        "confirmed_count": len(confirmed),
+        "evidence_count": len(evidence),
+        "possible_count": len(possible),
+        "vacancy_closed": cat.get("query_vacancy_closed"),
+    }
+
+
+async def history_summaries(conn: aiosqlite.Connection,
+                            jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Batch history summary for rows using the same categorizer as every tool."""
+    from .dedup import _url_key, extract_external_identity
+
+    if not jobs:
+        return {}
+    rows, alt_urls_by_hash, identities_by_app = await _application_match_context(conn)
+    out: dict[str, dict[str, Any]] = {}
+    for job in jobs:
+        jid = str(job.get("id") or job.get("job_id") or "")
+        if not jid:
+            continue
+        extra = {}
+        raw_extra = job.get("extra")
+        if isinstance(raw_extra, dict):
+            extra = raw_extra
+        elif isinstance(raw_extra, str) and raw_extra:
+            try:
+                extra = json.loads(raw_extra)
+            except (TypeError, ValueError):
+                extra = {}
+        desc = (job.get("description") or "")[:2000]
+        url = job.get("apply_url") or job.get("url")
+        query_id = extract_external_identity(
+            source=job.get("source"), source_job_id=job.get("source_job_id"),
+            url=url, title=job.get("title"), description=desc or None,
+        )
+        cat = _categorize_from_context(
+            rows, alt_urls_by_hash, identities_by_app,
+            query_id=query_id, q_url_key=_url_key(url),
+            title=job.get("title"), company=job.get("company"), job_id=jid,
+            query_vacancy_closed=extra.get("vacancy_closed"),
+        )
+        out[jid] = summarize_history(cat)
+    return out
 
 
 async def upsert_application_identity(

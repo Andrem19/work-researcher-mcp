@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from mcp.server import MCPServer
+from mcp.types import CallToolResult, TextContent
 
 from . import __version__, dedup
 from . import persistence as db
@@ -41,7 +42,7 @@ from .ranking import score_job
 from .textutils import now_iso
 
 INSTRUCTIONS = (
-    "Work Researcher MCP v0.3.4 (32 tools): UK job search, strict screening, safe applications.\n"
+    "Work Researcher MCP v0.3.5 (32 tools): UK job search, strict screening, safe applications.\n"
     "LOOP: (1) get_status/manage_profiles list + list_cvs(cv_id=include_text=true) -> confirm active "
     "profile and exact CV; pin via search_jobs(cv_id=..., role_domain=...) on one search_id; synonyms "
     "keep the pin, a different role starts a NEW search_id; current user constraints override config "
@@ -81,6 +82,143 @@ ResponseProfile = Literal["auto", "compact", "balanced", "wide"]
 _PAGE_BYTE_BUDGET = 28_000
 FETCH_BATCH_BUDGET_S = 24.0
 FETCH_ITEM_TIMEOUT_S = 12.0
+
+# Final serialized-response budget (Stage 2 card 01). The whole JSON-RPC line
+# (tool payload + MCP content wrapper + framing) is kept under 40 000 UTF-8
+# bytes; _RESULT_TARGET_BYTES leaves headroom for marker/notes while packing
+# pages. Search and evaluation responses use compact JSON (not pretty-printed)
+# so the budget pays for data, not indentation, and always expose a
+# `resultBudget` marker for live verification.
+RESULT_BUDGET_BYTES = 40_000
+_RESULT_TARGET_BYTES = 38_500
+_SEARCH_COVERAGE_KEYS = (
+    "source", "status", "method", "ok", "reason", "browser_required",
+    "browser_fallback", "queries_attempted", "queries_ok", "queries_empty",
+    "queries_error", "queries_blocked", "queries_browser_required",
+    "queries_reused", "jobs_sum", "new_jobs_sum", "cards_sum",
+    "unique_jobs_in_run",
+)
+_REPORT_KEYS = (
+    "provider", "source", "status", "method", "ok", "jobs", "new_jobs",
+    "reused", "browser_required", "browser_fallback", "error",
+)
+_SHORT_HINTS = [
+    "Excerpts are 240-char snippets — use get_job(include_description=true) or fetch_job_description for full JDs",
+    "Run browser pass on browser-only/blocked sources and save via submit_job_observations(search_id=...)",
+    "Verify finalists before recommending; unknown requirements/employer/salary stay in needs_clarification",
+]
+
+
+def _compact_json(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, default=str, separators=(",", ":"))
+
+
+def _wire_bytes(text: str) -> int:
+    """UTF-8 size of the final stdio JSON-RPC line for a text tool result."""
+    envelope = {
+        "jsonrpc": "2.0",
+        "id": "x" * 24,
+        "result": {"content": [{"type": "text", "text": text}], "isError": False},
+    }
+    return len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
+
+
+def _finish_budgeted(
+    payload: dict[str, Any],
+    *,
+    trimmed: bool = False,
+    omitted: list[str] | None = None,
+    details: bool = True,
+    page: dict[str, Any] | None = None,
+) -> tuple[str, int]:
+    """Attach the resultBudget marker and return (compact_json, wire_bytes)."""
+    marker: dict[str, Any] = {
+        "limitBytes": RESULT_BUDGET_BYTES,
+        "wireBytes": 0,
+        "trimmed": bool(trimmed),
+        "truncated": False,
+    }
+    if omitted:
+        marker["omitted"] = list(omitted)
+    if details:
+        marker["detailsAvailable"] = True
+    if page:
+        marker["page"] = page
+    payload["resultBudget"] = marker
+    text = ""
+    wire = 0
+    for _ in range(6):
+        text = _compact_json(payload)
+        wire = _wire_bytes(text)
+        if marker["wireBytes"] == wire:
+            break
+        marker["wireBytes"] = wire
+    return text, wire
+
+
+def _refresh_budget_marker(payload: dict[str, Any]) -> tuple[str, int]:
+    marker = payload.get("resultBudget")
+    if not isinstance(marker, dict):
+        return _finish_budgeted(payload)
+    text = ""
+    wire = 0
+    for _ in range(6):
+        text = _compact_json(payload)
+        wire = _wire_bytes(text)
+        if marker.get("wireBytes") == wire:
+            break
+        marker["wireBytes"] = wire
+    return text, wire
+
+
+def _budgeted_result(
+    payload: dict[str, Any],
+    *,
+    trimmed: bool | None = None,
+    omitted: list[str] | None = None,
+    details: bool = True,
+    page: dict[str, Any] | None = None,
+) -> CallToolResult:
+    if isinstance(payload.get("resultBudget"), dict) and trimmed is None and omitted is None:
+        text, _ = _refresh_budget_marker(payload)
+    else:
+        text, _ = _finish_budgeted(
+            payload,
+            trimmed=bool(trimmed),
+            omitted=omitted,
+            details=details,
+            page=page,
+        )
+    return CallToolResult(content=[TextContent(type="text", text=text)])
+
+
+def _compact_source_coverage(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {k: e[k] for k in _SEARCH_COVERAGE_KEYS if k in e}
+        for e in entries if isinstance(e, dict)
+    ]
+
+
+def _compact_reports(reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {k: r[k] for k in _REPORT_KEYS if k in r}
+        for r in reports if isinstance(r, dict)
+    ]
+
+
+def _compact_coverage_queries(coverage: Any) -> list[dict[str, Any]]:
+    """Per-query change summary without repeating nested provider reports."""
+    if not isinstance(coverage, list):
+        return []
+    out = []
+    for cov in coverage:
+        if not isinstance(cov, dict):
+            continue
+        item = {k: cov[k] for k in ("query", "source_type", "method", "at", "cards", "new_jobs") if k in cov}
+        reports = cov.get("reports") or []
+        item["reports"] = len(reports) if isinstance(reports, list) else 0
+        out.append(item)
+    return out
 
 
 def _json_bytes(obj: Any) -> int:
@@ -181,8 +319,10 @@ def _aggregate_source_coverage(
             e["queries_reused"] += 1
         if rep.get("browser_required") or st == "browser_required":
             e["browser_required"] = True
-        if (rep.get("method") or "http") == "browser" and st == "ok":
-            e["_browser_ok"] = True
+        if (rep.get("method") or "http").lower() == "browser":
+            e.setdefault("_browser_statuses", set()).add(st)
+            if st == "ok":
+                e["_browser_ok"] = True
         if rep.get("browser_fallback"):
             e["browser_fallback"] = e["browser_fallback"] or rep.get("browser_fallback")
         if rep.get("error") and st not in ("ok", "empty"):
@@ -222,13 +362,40 @@ def _aggregate_source_coverage(
         e = by_source[src]
         statuses = e.pop("statuses")
         browser_ok = bool(e.pop("_browser_ok", False))
+        browser_statuses = set(e.pop("_browser_statuses", set()) or set())
         uniq = set(statuses)
-        if uniq <= {"ok", "empty"}:
+        if browser_statuses:
+            # A real browser pass supersedes HTTP-only blocked/browser-required
+            # markers for the same board; it must keep an honest empty/partial
+            # outcome instead of pretending the board was never checked.
+            if "partial" in browser_statuses:
+                agg = "partial"
+                e["method"] = "browser"
+            elif "ok" in browser_statuses:
+                agg = "ok"
+                e["method"] = "browser"
+            elif "empty" in browser_statuses:
+                agg = "empty"
+                e["method"] = "browser"
+            elif "blocked" in browser_statuses:
+                agg = "blocked"
+            elif "error" in browser_statuses:
+                agg = "error"
+            elif "not_configured" in browser_statuses:
+                agg = "not_configured"
+            elif "skipped_by_domain" in browser_statuses:
+                agg = "skipped_by_domain"
+            else:
+                agg = "browser_required" if "browser_required" in browser_statuses else "error"
+        elif uniq <= {"ok", "empty"}:
             agg = "ok" if "ok" in uniq else ("empty" if "empty" in uniq else "ok")
         elif browser_ok and uniq <= {"ok", "empty", "browser_required", "blocked"}:
-            # The browser pass fulfilled a browser-only/blocked board for this run.
+            # Legacy browser-ok report shape (method recorded only on a later
+            # aggregate): browser fulfilled a browser-only/blocked board.
             agg = "ok"
             e["method"] = "browser"
+        elif "partial" in uniq:
+            agg = "partial"
         elif uniq == {"skipped_by_domain"}:
             agg = "skipped_by_domain"
         elif uniq == {"not_configured"}:
@@ -250,7 +417,7 @@ def _aggregate_source_coverage(
                 agg = "error"
         e["status"] = agg
         e["browser_required"] = agg == "browser_required"
-        e["ok"] = agg in ("ok", "empty", "skipped_by_domain")
+        e["ok"] = agg in ("ok", "empty", "partial", "skipped_by_domain")
         entries.append(e)
 
     status_counts: dict[str, int] = {}
@@ -564,7 +731,15 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         async def _eval_geo(card: JobCard) -> dict:
             async with sem:
                 try:
-                    wm = geo_mod.classify_work_mode(card.title, card.description)
+                    explicit_wm = card.extra.get("work_mode")
+                    wm_source = card.extra.get("work_mode_source")
+                    use_explicit = (
+                        explicit_wm in ("remote", "hybrid", "on_site", "field")
+                        and wm_source in (None, "observed_payload")
+                    )
+                    wm = explicit_wm if use_explicit else geo_mod.classify_work_mode(
+                        card.title, card.description
+                    )
                     lat, lon = card.extra.get("latitude"), card.extra.get("longitude")
                     if lat is None:
                         g = await geo_mod.geocode(settings, card.location_text, conn)
@@ -572,7 +747,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                             lat, lon = g["lat"], g["lon"]
                     office_days = geo_mod.extract_office_days(card.description)
                     expenses = geo_mod.has_paid_expenses(card.description)
-                    return geo_mod.evaluate_location(
+                    ev = geo_mod.evaluate_location(
                         work_mode=wm,
                         job_lat=lat,
                         job_lon=lon,
@@ -584,9 +759,14 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         expenses_paid=expenses,
                         **home_settings,
                     )
+                    ev["work_mode_source"] = (
+                        "observed_payload" if use_explicit else ("classified" if wm else None)
+                    )
+                    return ev
                 except Exception:  # noqa: BLE001
                     return {
                         "work_mode": None,
+                        "work_mode_source": None,
                         "distance_miles": None,
                         "distance_type": None,
                         "office_days_per_week": None,
@@ -604,6 +784,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             ev = ev_by_canon[canon]
             card.extra.update({
                 "work_mode": ev.get("work_mode"),
+                "work_mode_source": ev.get("work_mode_source"),
                 "distance_miles": ev.get("distance_miles"),
                 "distance_type": ev.get("distance_type"),
                 "office_days_per_week": ev.get("office_days_per_week"),
@@ -635,7 +816,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             rep = rep_cards.get(canon)
             if rep is not None and rep is not card:
                 for k in (
-                    "work_mode", "distance_miles", "distance_type",
+                    "work_mode", "work_mode_source", "distance_miles", "distance_type",
                     "office_days_per_week", "expenses_paid",
                     "location_status", "location_reason",
                     "posted_by", "posted_by_reason", "posted_by_confidence",
@@ -734,11 +915,19 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         cv_fp = await _cv_fingerprint(conn)
         cache_sig = _cache_signature(params, settings.profile_id, cv_fp)
         run_id = search_id
+        old_search_job_ids: set[str] = set()
+        existing_run_before = False
         if run_id:
             cur = await conn.execute("SELECT id, stats FROM searches WHERE id=?", (run_id,))
             srow = await cur.fetchone()
             if srow is None:
                 run_id = None
+            else:
+                existing_run_before = True
+                idcur = await conn.execute(
+                    "SELECT job_id FROM search_results WHERE search_id=?", (run_id,)
+                )
+                old_search_job_ids = {str(r[0]) for r in await idcur.fetchall()}
         if run_id is None:
             run_id = db.new_id("sch")
             stats = {
@@ -817,6 +1006,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 for rank, (jid, sc, is_n, nov) in enumerate(ranked, 1)
             ])
 
+        new_to_search_ids = [
+            jid for jid, _sc, _is_n, _nov in sorted(best.values(), key=lambda x: -x[1])
+            if jid not in old_search_job_ids
+        ]
         return {
             "search_id": run_id,
             "duplicates_merged": merged,
@@ -827,6 +1020,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "cv_used": cv_pick_reason,
             "cv_pinning": cv_pinning,
             "new_jobs": sum(new_by_provider.values()),
+            "new_to_search_ids": new_to_search_ids,
+            "existing_run": existing_run_before,
             "per_item": per_item,
         }
 
@@ -1023,6 +1218,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         params: SearchParams,
         response_policy: dict[str, Any],
         attach_search_id: str | None = None,
+        offset: int = 0,
+        order_snapshot: list[str] | None = None,
+        snapshot_id: str | None = None,
+        include_details: bool = False,
     ) -> dict:
         # Full-signature cache guard (only when NOT explicitly attaching to an existing search_id)
         async def _recent_duplicate(cv_fp: str) -> str | None:
@@ -1053,10 +1252,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             cv_fp = await _cv_fingerprint(conn)
         dup_id = await _recent_duplicate(cv_fp)
         if dup_id:
-            out = await _page_results(dup_id, response_policy, offset=0)
+            out = await _page_results(
+                dup_id, response_policy, offset=offset, include_details=include_details,
+            )
             out["note_duplicate"] = (
                 "identical search (same params, profile, location_policy, CV fingerprint) "
-                "ran in the last 10 minutes — returning cached search; page with search_id+offset"
+                "ran in the last 10 minutes — returning cached search; page with search_id+next_cursor"
             )
             out["cache_hit"] = True
             return out
@@ -1093,10 +1294,17 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             )
             await conn.commit()
 
+        delta_ids: list[str] | None = None
+        if (
+            ev_summary.get("existing_run")
+            and order_snapshot is None and snapshot_id is None
+            and offset == 0
+        ):
+            delta_ids = list(ev_summary.get("new_to_search_ids") or [])
         return await _page_results(
             ev_summary["search_id"],
             response_policy=response_policy,
-            offset=0,
+            offset=offset,
             reports=report_dicts,
             merged=ev_summary["duplicates_merged"],
             blocked_skipped=ev_summary["blocked_skipped"],
@@ -1105,6 +1313,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             req_skipped=ev_summary["req_skipped"],
             cv_used=ev_summary["cv_used"],
             new_jobs=ev_summary["new_jobs"],
+            order_snapshot=order_snapshot,
+            snapshot_id=snapshot_id,
+            include_details=include_details,
+            delta_job_ids=delta_ids,
         )
 
     async def _saved_response_policy(search_id: str) -> dict[str, Any] | None:
@@ -1133,120 +1345,235 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         req_skipped: int | None = None,
         cv_used: str | None = None,
         new_jobs: int | None = None,
+        order_snapshot: list[str] | None = None,
+        snapshot_id: str | None = None,
+        include_details: bool = False,
+        delta_job_ids: list[str] | None = None,
     ) -> dict:
         limit = response_policy["page_limit"]
+
+        def _compact_brief(brief: dict[str, Any], max_chars: int = 120) -> dict[str, Any]:
+            b = dict(brief)
+            for k in (
+                "title", "company", "location_text", "description_excerpt",
+                "posted_by_reason", "location_reason", "salary_evidence",
+            ):
+                v = b.get(k)
+                if isinstance(v, str) and len(v) > max_chars:
+                    b[k] = v[:max_chars] + "…"
+            return b
+
         async with db.connect(settings.db_path) as conn:
-            rows, total = await db.get_search_results(conn, search_id, limit, offset)
+            loaded_scope: str | None = None
+            loaded_overall: int | None = None
+            if order_snapshot is None and snapshot_id:
+                loaded = await db.get_response_snapshot(conn, snapshot_id, "search_order")
+                if loaded and loaded.get("search_id") == search_id:
+                    order_snapshot = [str(x) for x in (loaded.get("order") or []) if isinstance(x, str)]
+                    loaded_scope = loaded.get("scope") if isinstance(loaded.get("scope"), str) else None
+                    if isinstance(loaded.get("overall_total"), int):
+                        loaded_overall = loaded["overall_total"]
+                elif loaded is None:
+                    return _error_payload(
+                        "unknown_search_cursor",
+                        f"search snapshot {snapshot_id} not found",
+                        next_action="call search_jobs(search_id=...) without cursor to restart from the start",
+                        retryable=False,
+                    )
+            if delta_job_ids is not None:
+                full_order = [str(x) for x in delta_job_ids if isinstance(x, str)]
+                page_total = len(full_order)
+                scope = "new_in_query"
+                overall_total = len(await db.get_search_result_ids(conn, search_id))
+                snap_id = (
+                    await db.save_response_snapshot(conn, "search_order", {
+                        "search_id": search_id, "order": full_order,
+                        "scope": scope, "overall_total": overall_total,
+                    })
+                    if full_order else None
+                )
+            elif order_snapshot is not None:
+                full_order = [str(x) for x in order_snapshot if isinstance(x, str)]
+                page_total = len(full_order)
+                overall_total = loaded_overall if loaded_overall is not None else page_total
+                scope = loaded_scope or "search_page"
+                snap_id = snapshot_id
+            else:
+                full_order = await db.get_search_result_ids(conn, search_id)
+                page_total = len(full_order)
+                overall_total = page_total
+                scope = "search_page"
+                snap_id = (
+                    await db.save_response_snapshot(conn, "search_order", {
+                        "search_id": search_id, "order": full_order,
+                        "scope": scope, "overall_total": overall_total,
+                    })
+                    if full_order else None
+                )
+            page_ids = full_order[offset: offset + limit] if offset < page_total else []
+            rows = await db.get_search_results_for_ids(conn, search_id, page_ids)
             cur_s = await conn.execute("SELECT stats FROM searches WHERE id=?", (search_id,))
             srow = await cur_s.fetchone()
             saved_stats = json.loads(srow["stats"] or "{}") if srow and srow["stats"] else {}
             channel = await _channel_stats(conn, search_id)
-            source_coverage, coverage_summary = _aggregate_source_coverage(
+            source_coverage_full, coverage_summary = _aggregate_source_coverage(
                 saved_stats, channel.get("unique_jobs_by_source") or {}
             )
-            if not rows and offset == 0:
-                return {
-                    "active_profile": {"id": settings.profile_id, "display_name": settings.profile_name},
-                    "search_id": search_id,
-                    "total": 0,
-                    "returned": 0,
-                    "offset": 0,
-                    "has_more": False,
-                    "next_offset": None,
-                    "truncated": False,
-                    "results": [],
-                    "provider_reports": reports if reports is not None else list((saved_stats.get("providers") or {}).values()),
-                    "coverage": saved_stats.get("coverage"),
-                    "source_coverage": source_coverage,
-                    "coverage_summary": coverage_summary,
-                    "unique_jobs_by_channel": channel,
-                    "blocked_skipped": blocked_skipped if blocked_skipped is not None else saved_stats.get("blocked_skipped", 0),
-                    "training_offers_skipped": training_skipped if training_skipped is not None else saved_stats.get("training_skipped", 0),
-                    "location_skipped": location_skipped if location_skipped is not None else saved_stats.get("location_skipped", 0),
-                    "req_skipped": req_skipped if req_skipped is not None else saved_stats.get("req_skipped", 0),
-                    "cv_used": cv_used or saved_stats.get("cv_used"),
-                    "cv_pinning": saved_stats.get("cv_pinning"),
-                    "note": "0 matching results after filters — inspect provider_reports & skip counts; also run browser pass for blocked/browser-only sources.",
-                }
+            raw_reports = reports if reports is not None else list((saved_stats.get("providers") or {}).values())
+            if include_details:
+                source_cov_out = source_coverage_full
+                reports_out = raw_reports
+                coverage_out = saved_stats.get("coverage") or []
+            else:
+                source_cov_out = _compact_source_coverage(source_coverage_full)
+                reports_out = _compact_reports(raw_reports)
+                coverage_out = _compact_coverage_queries(saved_stats.get("coverage"))
+
+            out: dict[str, Any] = {
+                "active_profile": {"id": settings.profile_id, "display_name": settings.profile_name},
+                "search_id": search_id,
+                "total": overall_total,
+                "returned": 0,
+                "offset": offset,
+                "limit": limit,
+                "results_scope": scope,
+                "page_total": page_total,
+                "showing": f"0 of {page_total}",
+                "has_more": False,
+                "next_offset": None,
+                "next_cursor": None,
+                "truncated": False,
+                "page_limited_by_budget": False,
+                "response_policy": response_policy,
+                "cv_used": cv_used or saved_stats.get("cv_used"),
+                "cv_pinning": saved_stats.get("cv_pinning"),
+                "results": [],
+                "coverage": coverage_out,
+                "source_coverage": source_cov_out,
+                "coverage_summary": coverage_summary,
+                "unique_jobs_by_channel": channel,
+                "provider_reports": reports_out,
+                "hints": list(_SHORT_HINTS),
+                "details_available": True,
+            }
+            if scope == "new_in_query":
+                out["delta_total"] = page_total
+            changes: dict[str, Any] = {}
+            for key, val in (
+                ("new_jobs", new_jobs), ("duplicates_merged", merged),
+                ("blocked_skipped", blocked_skipped),
+                ("training_offers_skipped", training_skipped),
+                ("location_skipped", location_skipped), ("req_skipped", req_skipped),
+            ):
+                if val is not None:
+                    out[key] = val
+                    changes[key] = val
+            if changes:
+                out["current_query_changes"] = changes
+
+            def _render(visible: list[dict[str, Any]], cut_by_budget: bool) -> int:
+                next_pos = offset + len(visible)
+                nxt = next_pos if next_pos < page_total else None
+                out["results"] = visible
+                out["returned"] = len(visible)
+                prefix = "new " if scope == "new_in_query" else ""
+                out["showing"] = (
+                    f"{prefix}{offset + 1}-{offset + len(visible)} of {page_total}"
+                    if visible else f"{prefix}0 of {page_total}"
+                )
+                out["has_more"] = nxt is not None
+                out["next_offset"] = nxt
+                out["next_cursor"] = (
+                    _encode_cursor({"search_id": search_id, "offset": nxt, "snap": snap_id})
+                    if nxt is not None and snap_id else None
+                )
+                if nxt is not None:
+                    out["next_page"] = {
+                        "search_id": search_id,
+                        "offset": nxt,
+                        "response_profile": response_policy["profile"],
+                        "limit": limit,
+                    }
+                else:
+                    out.pop("next_page", None)
+                out["page_limited_by_budget"] = bool(cut_by_budget)
+                _, wire = _finish_budgeted(
+                    out,
+                    trimmed=bool(cut_by_budget),
+                    omitted=["results_after_page_budget"] if cut_by_budget else None,
+                    details=True,
+                    page={"returned": len(visible), "total": page_total, "searchTotal": overall_total,
+                          "offset": offset, "hasMore": nxt is not None, "scope": scope},
+                )
+                return wire
+
             if not rows:
-                return {
-                    "search_id": search_id, "total": total, "returned": 0,
-                    "offset": offset, "has_more": False, "next_offset": None,
-                    "truncated": False, "results": [],
-                    "source_coverage": source_coverage,
-                    "coverage_summary": coverage_summary,
-                    "unique_jobs_by_channel": channel,
-                    "note": "end of results",
-                }
+                if page_total == 0 and offset == 0:
+                    out["note"] = (
+                        "0 matching results after filters — inspect provider_reports & skip counts; "
+                        "also run browser pass for blocked/browser-only sources."
+                        if scope != "new_in_query" else
+                        "no new results for this query; see current_query_changes and provider_reports"
+                    )
+                else:
+                    out["note"] = "end of results"
+                _finish_budgeted(
+                    out, trimmed=False, details=True,
+                    page={"returned": 0, "total": page_total, "searchTotal": overall_total,
+                          "offset": offset, "hasMore": False, "scope": scope},
+                )
+                return out
+
             src_map = await db.sources_for_hashes(conn, [r["content_hash"] for r in rows])
-            briefs = []
+            try:
+                page_hist = await db.history_summaries(conn, rows)
+            except Exception:  # noqa: BLE001
+                page_hist = {}
+            briefs: list[dict[str, Any]] = []
             for r in rows:
                 b = db.brief_from_row(
                     r, r["rank"], bool(r.get("sr_is_new")),
                     [s["source"] for s in src_map.get(r["content_hash"], [])],
                 )
+                h = page_hist.get(r["id"])
+                if h:
+                    b["already_applied"] = bool(h.get("prior_application"))
+                    b["application_status"] = h.get("application_status") or b.get("application_status")
+                    b["application_date"] = h.get("application_date") or b.get("application_date")
+                    b["history_kind"] = h.get("history_kind")
+                    b["possible_matches_count"] = h.get("possible_count", 0)
                 method, _u, _c = tracker_mod._apply_method(r)
                 b["apply_method"] = method
                 b["description_excerpt_only"] = True
                 b["full_description_available"] = True
                 briefs.append(b)
-            visible, cut_by_budget = _fit_items(briefs)
-            next_offset = offset + len(visible) if offset + len(visible) < total else None
-            out: dict[str, Any] = {
-                "active_profile": {"id": settings.profile_id, "display_name": settings.profile_name},
-                "search_id": search_id,
-                "total": total,
-                "returned": len(visible),
-                "offset": offset,
-                "limit": limit,
-                "showing": f"{offset + 1}-{offset + len(visible)} of {total}" if visible else f"0 of {total}",
-                "has_more": next_offset is not None,
-                "next_offset": next_offset,
-                "next_cursor": (
-                    _encode_cursor({"search_id": search_id, "offset": next_offset})
-                    if next_offset is not None else None
-                ),
-                "truncated": False,
-                "page_limited_by_budget": cut_by_budget,
-                "response_policy": response_policy,
-                "cv_used": cv_used or saved_stats.get("cv_used"),
-                "cv_pinning": saved_stats.get("cv_pinning"),
-                "results": visible,
-                "coverage": saved_stats.get("coverage"),
-                "source_coverage": source_coverage,
-                "coverage_summary": coverage_summary,
-                "unique_jobs_by_channel": channel,
-                "hints": [
-                    "Description excerpts are 240-char snippets only — call get_job(include_description=true) or fetch_job_description for the full JD before judging requirements",
-                    "ALWAYS run browser pass on applicable browser sources (Indeed, Totaljobs if blocked, GOV.UK Work Hub, CV-Library, Glassdoor) and save via submit_job_observations(search_id=...)",
-                    "Verify finalists with fetch_job_description (batches of 2-3 IDs) before recommending",
-                    "Separate 'Подходят сейчас' from 'Нужны уточнения' (unknown requirements/employer/work_mode/salary)",
-                ],
-            }
-            if next_offset is not None:
-                out["next_page"] = {
-                    "search_id": search_id,
-                    "offset": next_offset,
-                    "cursor": out["next_cursor"],
-                    "response_profile": response_policy["profile"],
-                    "limit": limit,
-                }
-            if reports is not None:
-                out["provider_reports"] = reports
-            else:
-                out["provider_reports"] = list((saved_stats.get("providers") or {}).values())
-            if merged is not None:
-                out["duplicates_merged"] = merged
-            if new_jobs is not None:
-                out["new_jobs"] = new_jobs
-            if blocked_skipped:
-                out["blocked_skipped"] = blocked_skipped
-            if training_skipped:
-                out["training_offers_skipped"] = training_skipped
-            if location_skipped:
-                out["location_skipped"] = location_skipped
-            if req_skipped:
-                out["req_skipped"] = req_skipped
+            visible: list[dict[str, Any]] = []
+            cut_by_budget = False
+            for brief in briefs:
+                trial = visible + [brief]
+                wire = _render(trial, False)
+                if wire <= _RESULT_TARGET_BYTES:
+                    visible = trial
+                    continue
+                if not visible:
+                    compact = _compact_brief(trial[0], 120)
+                    wire2 = _render([compact], True)
+                    if wire2 <= RESULT_BUDGET_BYTES:
+                        visible = [compact]
+                    cut_by_budget = True
+                    break
+                cut_by_budget = True
+                break
+            if len(visible) < len(briefs):
+                cut_by_budget = True
+            final_wire = _render(visible, cut_by_budget)
+            while final_wire > RESULT_BUDGET_BYTES and visible:
+                compacted = _compact_brief(visible[0], 40)
+                if compacted == visible[0]:
+                    break
+                visible = [compacted]
+                cut_by_budget = True
+                final_wire = _render(visible, cut_by_budget)
             return out
 
     @mcp.tool()
@@ -1273,8 +1600,14 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         cursor: str | None = None,
         cv_id: str | None = None,
         role_domain: str | None = None,
+        include_details: bool = False,
     ) -> dict:
         """Run a UK job search OR page an earlier search_id.
+
+        Responses are compact JSON with a `resultBudget` marker; the whole
+        serialized response stays under the client budget regardless of
+        context_window. Page with `next_cursor`; `include_details=true` restores
+        verbose coverage reports on request.
 
         To combine multiple queries into one run, pass `search_id` together with
         `query`! To page an existing run without re-searching, pass `search_id`
@@ -1289,11 +1622,17 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "invalid_cursor", "cursor is malformed",
                 next_action="call search_jobs again without cursor to restart from offset=0",
             )
+        order_snapshot: list[str] | None = None
+        snapshot_id: str | None = None
         if cursor_data:
             if search_id is None and isinstance(cursor_data.get("search_id"), str):
                 search_id = cursor_data["search_id"]
             if isinstance(cursor_data.get("offset"), int) and cursor_data["offset"] >= 0:
                 offset = cursor_data["offset"]
+            if isinstance(cursor_data.get("order"), list):
+                order_snapshot = [x for x in cursor_data["order"] if isinstance(x, str)]
+            if isinstance(cursor_data.get("snap"), str):
+                snapshot_id = cursor_data["snap"]
         # Pagination only (no new query)
         if search_id and not query and not profile:
             if response_profile == "auto" and context_window is None and limit is None:
@@ -1301,7 +1640,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             else:
                 response_policy = _resolve_response_policy(response_profile, context_window, limit)
             response_policy = response_policy or _resolve_response_policy()
-            return await _page_results(search_id, response_policy, offset)
+            result = await _page_results(
+                search_id, response_policy, offset,
+                order_snapshot=order_snapshot, snapshot_id=snapshot_id,
+                include_details=include_details,
+            )
+            return _budgeted_result(result)
 
         response_policy = _resolve_response_policy(response_profile, context_window, limit)
         from .cvmanager import normalize_domain as _norm_domain
@@ -1383,7 +1727,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         params = SearchParams(**{k: v for k, v in params_kwargs.items() if v is not None})
         if not params.query:
             return {"error": "query or profile is required"}
-        return await _run_search(params, response_policy, attach_search_id=search_id)
+        result = await _run_search(
+            params, response_policy, attach_search_id=search_id,
+            offset=offset, order_snapshot=order_snapshot, snapshot_id=snapshot_id,
+            include_details=include_details,
+        )
+        return _budgeted_result(result) if isinstance(result, dict) and "resultBudget" in result else result
 
     @mcp.tool()
     async def get_job(
@@ -1456,6 +1805,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 app = await db.application_for_job(conn, jid)
                 if app:
                     job["application"] = {k: app[k] for k in ("id", "status", "submitted_at", "updated_at")}
+                try:
+                    hist = (await db.history_summaries(conn, [job])).get(jid)
+                except Exception:  # noqa: BLE001
+                    hist = None
+                if hist:
+                    job["history"] = _compact_history(hist)
                 out_jobs.append(job)
         metadata = {
             "profile": response_policy["profile"],
@@ -1809,7 +2164,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
             sql = (
                 "SELECT j.id, j.title, j.company, j.location_text, j.salary_raw, "
-                "j.posted_at, j.source, j.url, j.extra, j.description, "
+                "j.posted_at, j.source, j.source_job_id, j.url, j.apply_url, "
+                "j.extra, j.description, "
                 "j.first_seen, j.last_seen, "
                 "(SELECT a.status FROM applications a WHERE a.job_id=j.id ORDER BY a.updated_at DESC LIMIT 1) AS app_status "
                 f"FROM jobs j{joins} WHERE {' AND '.join(where)} "
@@ -1817,8 +2173,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 + " LIMIT 500"
             )
             cur = await conn.execute(sql, args)
+            raw_rows = [dict(r) for r in await cur.fetchall()]
             filtered: list[dict[str, Any]] = []
-            for r in await cur.fetchall():
+            hist_input: dict[str, dict[str, Any]] = {}
+            for r in raw_rows:
                 extra = {}
                 try:
                     extra = json.loads(r["extra"] or "{}")
@@ -1840,6 +2198,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     if app_status.lower() != "none" and (ast or "").lower() != app_status.lower():
                         continue
                 desc = (r["description"] or "").strip()
+                hist_input[r["id"]] = {
+                    "id": r["id"], "title": r["title"], "company": r["company"],
+                    "url": r["url"], "apply_url": r["apply_url"],
+                    "source": r["source"], "source_job_id": r["source_job_id"],
+                    "description": r["description"], "extra": r["extra"],
+                }
                 filtered.append({
                     "job_id": r["id"],
                     "title": r["title"],
@@ -1866,6 +2230,17 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "discovered_via": extra.get("discovered_via"),
                     "canonical_url_key": extra.get("canonical_url_key"),
                 })
+            try:
+                list_hist = await db.history_summaries(conn, list(hist_input.values()))
+            except Exception:  # noqa: BLE001
+                list_hist = {}
+            for item in filtered:
+                h = list_hist.get(item["job_id"])
+                if h:
+                    item["app_status"] = h.get("application_status") or item.get("app_status")
+                    item["history_kind"] = h.get("history_kind")
+                    item["prior_application"] = bool(h.get("prior_application"))
+                    item["possible_matches_count"] = h.get("possible_count", 0)
             candidate_page = filtered[offset:offset + limit]
             page, cut_by_budget = _fit_items(candidate_page)
             next_offset = offset + len(page) if offset + len(page) < len(filtered) else None
@@ -1888,25 +2263,41 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
     @mcp.tool()
     async def submit_job_observations(
-        observations: list[dict],
+        observations: list[dict] | None = None,
         observation_type: str = "search_cards",
         task_id: str | None = None,
         search_id: str | None = None,
         query: str | None = None,
         location_policy: str = "auto",
+        source_statuses: dict[str, str] | None = None,
     ) -> dict:
-        """Feed browser-discovered jobs into the SAME unified dedup, seller, geo,
-        requirements, and ranking pipeline as HTTP providers.
+        """Feed browser-discovered jobs into the SAME unified dedup/screening pipeline.
 
-        Validates per item (one invalid row never discards valid rows), preserves
-        each item's real `source`, and returns detailed per-item results."""
+        Validates each item; one bad row never discards valid rows. `source_statuses`
+        records an honest browser pass even with zero findings, e.g.
+        {"cv-library": "empty", "glassdoor": "partial"}; allowed statuses are
+        ok|empty|partial|blocked|browser_required|error."""
         from .domain import ObservationIn
         from .textutils import parse_salary
 
+        status_map: dict[str, str] = {}
+        allowed_statuses = {"ok", "empty", "partial", "blocked", "browser_required", "error"}
+        for raw_src, raw_st in (source_statuses or {}).items():
+            src = str(raw_src or "").strip().lower()
+            st = str(raw_st or "").strip().lower()
+            if not src:
+                continue
+            if st not in allowed_statuses:
+                return _error_payload(
+                    "invalid_source_status",
+                    f"invalid status {st!r} for source {src!r}",
+                    next_action="use ok|empty|partial|blocked|browser_required|error",
+                )
+            status_map[src] = st
         valid_cards: list[JobCard] = []
         valid_indices: list[int] = []
         errors: list[dict[str, Any]] = []
-        for idx, o in enumerate(observations):
+        for idx, o in enumerate(observations or []):
             if not isinstance(o, dict):
                 errors.append({"index": idx, "error": "observation must be an object"})
                 continue
@@ -1924,12 +2315,50 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 errors.append({"index": idx, "error": "observation needs title or url"})
                 continue
             sal = parse_salary(obs.salary_raw)
-            observed_at = (obs.observed_at or datetime.now(UTC)).isoformat()
+            # Server receipt time is always recorded; a client-claimed
+            # observed_at is accepted only when it is not in the future.
+            received_at = datetime.now(UTC)
+            received_iso = received_at.isoformat(timespec="seconds")
+            observed_value = received_iso
+            future_claim = False
+            if obs.observed_at is not None:
+                ro = obs.observed_at
+                if ro.tzinfo is None:
+                    ro = ro.replace(tzinfo=UTC)
+                if ro <= received_at:
+                    observed_value = ro.isoformat()
+                else:
+                    future_claim = True
             discovered_via = (obs.discovered_via or "browser_observation").strip()
             ext_id = dedup.extract_external_identity(
                 source=obs.source, source_job_id=obs.source_job_id,
                 url=obs.url, title=obs.title, description=obs.description,
             )
+            salary_source = obs.salary_source
+            if salary_source is None and obs.salary_raw:
+                raw_sal_low = obs.salary_raw.strip().lower()
+                if "estimate" in raw_sal_low or "predicted" in raw_sal_low:
+                    salary_source = "aggregator_estimate"
+                elif re.search(r"\d", obs.salary_raw):
+                    salary_source = "advertised"
+                elif raw_sal_low not in ("not disclosed", "competitive", "unspecified", "negotiable"):
+                    salary_source = None
+            extra_obs: dict[str, Any] = {
+                "observed": True,
+                "discovered_via": discovered_via,
+                "observed_at": observed_value,
+                "received_at": received_iso,
+                "provenance": "browser_or_manual_observation",
+                "external_identity": ext_id,
+                "canonical_url_key": dedup._url_key(obs.url),
+            }
+            if future_claim:
+                extra_obs["observed_at_future_ignored"] = True
+            if salary_source:
+                extra_obs["salary_source"] = salary_source
+            if obs.work_mode:
+                extra_obs["work_mode"] = obs.work_mode
+                extra_obs["work_mode_source"] = "observed_payload"
             valid_cards.append(JobCard(
                 source=obs.source.strip().lower(),
                 source_job_id=obs.source_job_id,
@@ -1946,18 +2375,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 work_from_home=obs.work_from_home,
                 description=obs.description,
                 posted_at=obs.posted_at,
-                extra={
-                    "observed": True,
-                    "discovered_via": discovered_via,
-                    "observed_at": observed_at,
-                    "provenance": "browser_or_manual_observation",
-                    "external_identity": ext_id,
-                    "canonical_url_key": dedup._url_key(obs.url),
-                },
+                extra=extra_obs,
             ))
             valid_indices.append(idx)
 
-        if not valid_cards:
+        if not valid_cards and not status_map:
             return {
                 "stored": 0,
                 "invalid": len(errors),
@@ -1966,7 +2388,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "items": errors,
             }
 
-        eff_query = query or (valid_cards[0].title or "browser observation")
+        eff_query = query or ((valid_cards[0].title if valid_cards else None) or "browser observation")
         pinned_cv = None
         pinned_domain = None
         if search_id:
@@ -1997,17 +2419,30 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         per_source_counts: dict[str, int] = {}
         for c in valid_cards:
             per_source_counts[c.source] = per_source_counts.get(c.source, 0) + 1
-        src_reports = [
-            {
-                "provider": src, "ok": True, "status": "ok", "jobs": cnt,
-                "new_jobs": 0, "error": None, "duration_ms": 0,
-                "method": "browser", "query": eff_query,
-                "browser_required": False, "browser_fallback": None,
-                "observed": True, "provenance": "browser_or_manual_observation",
-            }
-            for src, cnt in per_source_counts.items()
-        ]
+        all_sources = sorted(set(per_source_counts) | set(status_map))
+        src_reports = []
+        for src in all_sources:
+            cnt = per_source_counts.get(src, 0)
+            st = status_map.get(src, "ok" if cnt else "empty")
+            if cnt and st == "empty":
+                st = "ok"
+            src_reports.append({
+                "provider": src,
+                "ok": st in ("ok", "empty", "partial"),
+                "status": st,
+                "jobs": cnt,
+                "new_jobs": 0,
+                "error": None if st in ("ok", "empty") else f"browser pass: {st}",
+                "duration_ms": 0,
+                "method": "browser",
+                "query": eff_query,
+                "browser_required": st == "browser_required",
+                "browser_fallback": None,
+                "observed": True,
+                "provenance": "browser_or_manual_observation",
+            })
 
+        cov_out = cov_summary_out = channel_out = None
         async with db.connect(settings.db_path) as conn:
             ev_summary = await _evaluate_and_store_cards(
                 conn,
@@ -2018,8 +2453,28 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 observation_mode=True,
                 cv_id=pinned_cv,
             )
+            hist_map: dict[str, dict[str, Any]] = {}
+            try:
+                seen_jobs: dict[str, dict[str, Any]] = {}
+                for detail in ev_summary["per_item"]:
+                    jid = detail.get("job_id")
+                    if jid and jid not in seen_jobs:
+                        jrow = await db.get_job(conn, jid)
+                        if jrow:
+                            seen_jobs[jid] = jrow
+                hist_map = await db.history_summaries(conn, list(seen_jobs.values()))
+            except Exception:  # noqa: BLE001
+                hist_map = {}
             for src, cnt in per_source_counts.items():
                 await db.log_observation(conn, task_id, observation_type, src, cnt, ev_summary["search_id"])
+            if status_map:
+                cur_s = await conn.execute("SELECT stats FROM searches WHERE id=?", (ev_summary["search_id"],))
+                row_s = await cur_s.fetchone()
+                saved_stats = json.loads(row_s["stats"] or "{}") if row_s and row_s["stats"] else {}
+                channel_out = await _channel_stats(conn, ev_summary["search_id"])
+                cov_out, cov_summary_out = _aggregate_source_coverage(
+                    saved_stats, channel_out.get("unique_jobs_by_source") or {}
+                )
             await conn.commit()
 
         items: list[dict[str, Any]] = list(errors)
@@ -2043,6 +2498,15 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             sims = detail.get("similar_candidates") or []
             if sims:
                 d["similar_candidates"] = sims[:3]
+            h = hist_map.get(str(detail.get("job_id") or ""))
+            if h:
+                d["prior_application"] = bool(h.get("prior_application"))
+                d["already_applied"] = bool(h.get("prior_application"))
+                d["history_kind"] = h.get("history_kind")
+                d["history_verdict"] = h.get("verdict")
+                d["possible_matches_count"] = h.get("possible_count", 0)
+                if h.get("application_status") and not d.get("application_status"):
+                    d["application_status"] = h.get("application_status")
             items.append(d)
         items.sort(key=lambda x: x["index"])
         total_items = len(items)
@@ -2062,6 +2526,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "truncated": cut_by_budget,
             "has_more_items": cut_by_budget,
         }
+        if status_map:
+            out["source_statuses"] = status_map
+            out["source_coverage"] = cov_out
+            out["coverage_summary"] = cov_summary_out
+            out["unique_jobs_by_channel"] = channel_out
         if cut_by_budget:
             out["omitted_indexes"] = [it["index"] for it in items[len(visible_items):]]
             out["note"] = (
@@ -2596,30 +3065,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             }
 
     def _history_verdict(cat: dict[str, Any]) -> tuple[str, str | None]:
-        confirmed = cat.get("confirmed") or []
-        evidence = cat.get("evidence") or []
-        possible = cat.get("possible") or []
-        positives = ("submitted", "interview", "offer")
-        drafts = ("planned", "applying")
-        pending = ("pending_verification", "unknown")
-        prior = ("rejected", "withdrawn", "failed")
-        if any((m.get("status") or "") in positives for m in confirmed):
-            return "ALREADY APPLIED — do not submit again", "confirmed"
-        if any((m.get("status") or "") in positives for m in evidence):
-            return (
-                "PRIOR APPLICATION ON RECORD (evidence match) — do not submit "
-                "again unless the user confirms this is a different vacancy",
-                "evidence",
-            )
-        if any((m.get("status") or "") in pending for m in confirmed + evidence):
-            return "submission pending verification — do NOT resubmit; check the portal/email", "pending"
-        if any((m.get("status") or "") in drafts for m in confirmed + evidence):
-            return "in progress (planned/applying)", "draft"
-        if any((m.get("status") or "") in prior for m in confirmed + evidence):
-            return "prior attempt (rejected/withdrawn/failed)", "prior_attempt"
-        if possible:
-            return "no confirmed application (review possible_matches manually)", "possible"
-        return "no prior application", "none"
+        summary = db.summarize_history(cat)
+        return summary["verdict"], summary["history_kind"]
 
     def _compact_match(m: dict[str, Any], *, evidence: bool = False) -> dict[str, Any]:
         out = {
@@ -2644,6 +3091,27 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             })
         return out
 
+    def _compact_history(summary: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "history_kind": summary.get("history_kind"),
+            "verdict": summary.get("verdict"),
+            "prior_application": bool(summary.get("prior_application")),
+            "application_status": summary.get("application_status"),
+            "application_date": summary.get("application_date"),
+            "confirmed_matches": [
+                _compact_match(m) for m in (summary.get("confirmed_matches") or [])[:3]
+            ],
+            "evidence_matches": [
+                _compact_match(m, evidence=True)
+                for m in (summary.get("evidence_matches") or [])[:3]
+            ],
+            "possible_matches": [
+                _compact_match(m) for m in (summary.get("possible_matches") or [])[:2]
+            ],
+            "possible_matches_count": summary.get("possible_count", 0),
+            "vacancy_closed": summary.get("vacancy_closed"),
+        }
+
     async def _check_one(conn, job_id: str | None, url: str | None, title: str | None,
                          company: str | None, source: str | None,
                          source_job_id: str | None) -> dict[str, Any]:
@@ -2651,22 +3119,23 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             conn, url=url, title=title, company=company,
             source=source, source_job_id=source_job_id, job_id=job_id,
         )
-        verdict, kind = _history_verdict(cat)
-        confirmed = cat.get("confirmed") or []
-        evidence = cat.get("evidence") or []
-        possible = cat.get("possible") or []
-        statuses = [m.get("status") for m in confirmed + evidence if m.get("status")]
+        summary = db.summarize_history(cat)
+        confirmed = summary["confirmed_matches"]
+        evidence = summary["evidence_matches"]
+        possible = summary["possible_matches"]
         return {
-            "verdict": verdict,
-            "history_kind": kind,
+            "verdict": summary["verdict"],
+            "history_kind": summary["history_kind"],
+            "prior_application": bool(summary["prior_application"]),
             "confirmed_matches": [_compact_match(m) for m in confirmed[:5]],
             "evidence_matches": [_compact_match(m, evidence=True) for m in evidence[:5]],
             "possible_matches": [_compact_match(m) for m in possible[:3]],
             # Legacy key kept for backward compatibility (confirmed only!)
             "matches": [_compact_match(m) for m in confirmed[:5]],
-            "application_status": statuses[0] if statuses else None,
+            "application_status": summary["application_status"],
+            "application_date": summary["application_date"],
             "application_count": len(confirmed) + len(evidence),
-            "vacancy_closed": cat.get("query_vacancy_closed"),
+            "vacancy_closed": summary["vacancy_closed"],
         }
 
     @mcp.tool()
@@ -2748,6 +3217,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         constraints: dict | None = None,
         cv_id: str | None = None,
         limit: int = 12,
+        cursor: str | None = None,
+        include_details: bool = False,
     ) -> dict:
         """Strict hard-gate screening with evidence and three final groups.
 
@@ -2755,23 +3226,51 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         reason, source URL and check date. Only jobs with ALL applicable gates
         verified_match may appear in `suitable_now`; any verified_fail goes to
         `excluded`; remaining jobs go to `needs_clarification` with concrete
-        questions. Pass `constraints` derived from the CURRENT request (never old
-        defaults), e.g.:
-        {"entry_level": true, "direct_employer_only": true,
-         "home_location": "Blackpool", "home_lat": 53.8175, "home_lon": -3.0357,
-         "daily_commute_miles": 25, "occasional_commute_miles": 50,
-         "max_office_days_far": 2, "field_min_salary": 35000,
-         "field_strict_gt": true, "field_requires_expenses": true,
-         "available_from": "2026-12-23", "max_start_months": 3,
-         "min_salary": null, "salary_strict_gt": false}
-        Jobs can be passed by `job_ids` or taken from `search_id` top results
-        (search_id's pinned CV is reused automatically)."""
+        questions. Responses are compact JSON bounded by `resultBudget`; page with
+        `next_cursor` (continues from the stored snapshot without re-evaluating).
+
+        `constraints` may separate `mandatory`, `preferences` and technical
+        `defaults`; only user-given conditions become hard gates (no automatic
+        25/50-mile caps or 3-month start window). Salary ranges straddling a
+        strict threshold become unknown; aggregator estimates never prove match
+        or fail. Permanent field travel is separated from possible trips and
+        paid expenses are checked separately. Conflicting stored/description
+        facts add a `data_conflict` gate requiring live primary-source recheck.
+        Duplicate job_ids are counted once (`evaluated`/`unique_evaluated`)."""
         from . import evaluation
+
+        if cursor:
+            cursor_data = _decode_cursor(cursor)
+            if not isinstance(cursor_data, dict):
+                return _error_payload(
+                    "invalid_cursor", "evaluation cursor is malformed",
+                    next_action="call evaluate_jobs again without cursor to restart",
+                )
+            eval_id = cursor_data.get("evaluation_id")
+            offset = cursor_data.get("offset", 0)
+            if not isinstance(eval_id, str) or not isinstance(offset, int) or offset < 0:
+                return _error_payload(
+                    "invalid_cursor", "evaluation cursor is missing evaluation_id/offset",
+                    next_action="call evaluate_jobs again without cursor to restart",
+                )
+            async with db.connect(settings.db_path) as conn:
+                snapshot = await db.get_response_snapshot(conn, eval_id, "evaluation")
+                if snapshot is None:
+                    return _error_payload(
+                        "unknown_evaluation_cursor",
+                        f"evaluation snapshot {eval_id} not found",
+                        next_action="re-run evaluate_jobs with the job_ids/constraints (stored snapshots are local and may expire)",
+                        retryable=False,
+                    )
+            return _budgeted_result(
+                _render_evaluation_page(snapshot, offset, eval_id, reused=True, include_details=include_details)
+            )
 
         if not job_ids and not search_id:
             return _error_payload("no_jobs", "pass job_ids and/or search_id",
                                   next_action="call search_jobs first, then evaluate_jobs(job_ids=[...]) or evaluate_jobs(search_id=...)")
-        constraints = dict(constraints or {})
+        raw_constraints_input = dict(constraints or {})
+        constraints, cmeta = evaluation.normalize_constraints(raw_constraints_input)
         limit = max(1, min(int(limit), 20))
         search_context_map: dict[str, dict[str, Any]] = {}
         pin_cv_id = None
@@ -2812,11 +3311,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                             "is_new": bool(r["is_new"]), "novelty": r["novelty"],
                             "seen_before": not bool(r["is_new"]),
                         }
-            clean_ids: list[str] = []
-            for jid in job_ids or []:
-                if jid and jid not in clean_ids:
-                    clean_ids.append(jid)
-            clean_ids = clean_ids[:limit]
+            raw_job_ids = list(job_ids or [])
+            unique_requested_ids = list(dict.fromkeys(str(j) for j in raw_job_ids if j))
+            duplicates_removed = len([j for j in raw_job_ids if j]) - len(unique_requested_ids)
+            truncated_job_ids = unique_requested_ids[limit:]
+            clean_ids = unique_requested_ids[:limit]
             if not clean_ids:
                 return _error_payload("no_jobs", "no job_ids to evaluate",
                                       next_action="pass stored job_ids")
@@ -2871,40 +3370,206 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     continue
                 ctx = search_context_map.get(jid)
                 evaluated.append(await evaluation.evaluate_job(
-                    conn, settings, job, constraints, cv_text,
+                    conn, settings, job, raw_constraints_input, cv_text,
                     cv_id=chosen_cv_id, cv_filename=cv_filename, search_context=ctx,
                 ))
             groups = evaluation.rank_and_group(evaluated)
-            out: dict[str, Any] = {
+            # Count each unique job_id once; groups are disjoint by construction.
+            evaluated_job_ids = [item["card"]["job_id"] for item in evaluated]
+            unique_evaluated_ids = list(dict.fromkeys(evaluated_job_ids))
+            counts = {k: len(v) for k, v in groups.items()}
+            rules = {
+                "suitable_now": "ALL applicable hard gates verified_match only",
+                "needs_clarification": "no verified_fail, at least one unknown gate + concrete question",
+                "excluded": "at least one verified_fail with reason",
+                "unknown_stays_unknown": True,
+            }
+            cv_info = {
+                "cv_id": chosen_cv_id, "filename": cv_filename,
+                "purpose": chosen_doc.get("purpose") if chosen_doc else None,
+                "role_domain": chosen_domain,
+                "pinned": bool(pin_cv_id and chosen_cv_id == pin_cv_id),
+                "source": cv_source,
+            }
+            verdicts: list[dict[str, Any]] = []
+            for gname in ("suitable_now", "needs_clarification", "excluded"):
+                for card in groups.get(gname) or []:
+                    verdicts.append({
+                        "job_id": card.get("job_id"),
+                        "group": gname,
+                        "gates": {g.get("gate"): g.get("status") for g in (card.get("gates") or [])},
+                    })
+            snapshot: dict[str, Any] = {
                 "search_id": search_id,
-                "cv": {
-                    "cv_id": chosen_cv_id, "filename": cv_filename,
-                    "purpose": chosen_doc.get("purpose") if chosen_doc else None,
-                    "role_domain": chosen_domain,
-                    "pinned": bool(pin_cv_id and chosen_cv_id == pin_cv_id),
-                    "source": cv_source,
-                },
+                "cv": cv_info,
                 "constraints_used": constraints,
-                "evaluated": len(evaluated),
-                "errors": errors,
-                "counts": {k: len(v) for k, v in groups.items()},
-                "groups": groups,
-                "rules": {
-                    "suitable_now": "ALL applicable hard gates verified_match only",
-                    "needs_clarification": "no verified_fail, at least one unknown gate + concrete question",
-                    "excluded": "at least one verified_fail with reason",
-                    "unknown_stays_unknown": True,
+                "constraints_split": {
+                    "mandatory": cmeta.get("mandatory") or {},
+                    "preferences": cmeta.get("preferences") or {},
+                    "defaults": cmeta.get("defaults") or {},
+                    "technical_defaults_ignored": cmeta.get("technical_defaults_ignored") or {},
                 },
+                "requested": len(raw_job_ids),
+                "unique_requested": len(unique_requested_ids),
+                "duplicates_removed": duplicates_removed,
+                "truncated_job_ids": truncated_job_ids,
+                "evaluated": len(evaluated),
+                "unique_evaluated": len(unique_evaluated_ids),
+                "evaluated_job_ids": unique_evaluated_ids,
+                "errors": errors,
+                "counts": counts,
+                "groups": groups,
+                "rules": rules,
+                "verdicts": verdicts,
             }
             if search_id:
                 channel = await _channel_stats(conn, search_id)
-                source_coverage, coverage_summary = _aggregate_source_coverage(
+                source_coverage_full, coverage_summary = _aggregate_source_coverage(
                     saved_stats, channel.get("unique_jobs_by_source") or {}
                 )
-                out["coverage_summary"] = coverage_summary
-                out["source_coverage"] = source_coverage
-                out["unique_jobs_by_channel"] = channel
+                snapshot["coverage_summary"] = coverage_summary
+                snapshot["source_coverage"] = source_coverage_full
+                snapshot["unique_jobs_by_channel"] = channel
+            snap_id = await db.save_response_snapshot(conn, "evaluation", snapshot)
+            await conn.commit()
+        return _budgeted_result(
+            _render_evaluation_page(snapshot, 0, snap_id, reused=False, include_details=include_details)
+        )
+
+    def _render_evaluation_page(
+        snapshot: dict[str, Any],
+        offset: int,
+        snap_id: str | None,
+        *,
+        reused: bool,
+        include_details: bool,
+    ) -> dict:
+        groups_full = snapshot.get("groups") or {}
+        flat: list[tuple[str, dict[str, Any]]] = []
+        for gname in ("suitable_now", "needs_clarification", "excluded"):
+            for card in groups_full.get(gname) or []:
+                flat.append((gname, card))
+        total = len(flat)
+
+        def _compact_card(card: dict[str, Any], level: int = 1) -> dict[str, Any]:
+            c = dict(card)
+            c.pop("rank_points_components", None)
+            if level >= 1:
+                c["gates"] = [
+                    {k: g.get(k) for k in ("gate", "status", "reason", "source", "checked_at") if k in g}
+                    for g in (c.get("gates") or []) if isinstance(g, dict)
+                ]
+            if level >= 2:
+                for k in ("posted_by_reason", "salary_evidence", "location_reason"):
+                    v = c.get(k)
+                    if isinstance(v, str) and len(v) > 160:
+                        c[k] = v[:160] + "…"
+            return c
+
+        def _build(snapshot_id_val: str | None) -> dict[str, Any]:
+            out: dict[str, Any] = {
+                "search_id": snapshot.get("search_id"),
+                "cv": snapshot.get("cv"),
+                "constraints_used": snapshot.get("constraints_used") or {},
+                "evaluated": snapshot.get("evaluated", total),
+                "unique_evaluated": snapshot.get("unique_evaluated", snapshot.get("evaluated", total)),
+                "requested": snapshot.get("requested"),
+                "unique_requested": snapshot.get("unique_requested"),
+                "duplicates_removed": snapshot.get("duplicates_removed", 0),
+                "truncated_job_ids": snapshot.get("truncated_job_ids") or [],
+                "errors": snapshot.get("errors") or [],
+                "counts": snapshot.get("counts") or {},
+                "total_cards": total,
+                "returned": 0,
+                "offset": offset,
+                "has_more": False,
+                "next_offset": None,
+                "next_cursor": None,
+                "truncated": False,
+                "page_limited_by_budget": False,
+                "evaluationRun": {"id": snapshot_id_val, "reused": bool(reused)},
+                "groups": {"suitable_now": [], "needs_clarification": [], "excluded": []},
+                "verdicts": snapshot.get("verdicts") or [],
+                "rules": snapshot.get("rules") or {},
+                "details_available": True,
+            }
+            if snapshot.get("search_id"):
+                out["coverage_summary"] = snapshot.get("coverage_summary")
+                src_cov = snapshot.get("source_coverage") or []
+                out["source_coverage"] = src_cov if include_details else _compact_source_coverage(src_cov)
+                out["unique_jobs_by_channel"] = snapshot.get("unique_jobs_by_channel")
+            for extra_key in ("constraints_split", "evaluated_job_ids"):
+                if extra_key in snapshot:
+                    out[extra_key] = snapshot.get(extra_key)
             return out
+
+        out = _build(snap_id)
+
+        def _render(visible: list[tuple[str, dict[str, Any]]], cut: bool) -> int:
+            page_groups: dict[str, list[dict[str, Any]]] = {
+                "suitable_now": [], "needs_clarification": [], "excluded": [],
+            }
+            for gname, card in visible:
+                page_groups[gname].append(card)
+            nxt = offset + len(visible) if offset + len(visible) < total else None
+            out["groups"] = page_groups
+            out["returned"] = len(visible)
+            out["has_more"] = nxt is not None
+            out["next_offset"] = nxt
+            out["next_cursor"] = (
+                _encode_cursor({"evaluation_id": snap_id, "offset": nxt})
+                if nxt is not None and snap_id else None
+            )
+            out["page_limited_by_budget"] = bool(cut)
+            _, wire = _finish_budgeted(
+                out,
+                trimmed=bool(cut),
+                omitted=["groups_after_page_budget"] if cut else None,
+                details=True,
+                page={"returned": len(visible), "total": total, "offset": offset, "hasMore": nxt is not None},
+            )
+            return wire
+
+        if total == 0 or offset >= total:
+            out["note"] = "no evaluation cards at this offset" if total else "no jobs evaluated"
+            _finish_budgeted(
+                out, trimmed=False, details=True,
+                page={"returned": 0, "total": total, "offset": offset, "hasMore": False},
+            )
+            return out
+
+        visible: list[tuple[str, dict[str, Any]]] = []
+        cut = False
+        for pair in flat[offset:]:
+            trial = visible + [pair]
+            wire = _render(trial, False)
+            if wire <= _RESULT_TARGET_BYTES:
+                visible = trial
+                continue
+            if not visible:
+                compact = _compact_card(pair[1], 1)
+                wire2 = _render([(pair[0], compact)], True)
+                if wire2 > RESULT_BUDGET_BYTES:
+                    compact = _compact_card(pair[1], 2)
+                    wire2 = _render([(pair[0], compact)], True)
+                if wire2 <= RESULT_BUDGET_BYTES:
+                    visible = [(pair[0], compact)]
+                cut = True
+                break
+            cut = True
+            break
+        if len(visible) < len(flat) - offset:
+            cut = True
+        final_wire = _render(visible, cut)
+        while final_wire > RESULT_BUDGET_BYTES and visible:
+            gname, card = visible[0]
+            more = _compact_card(card, 2)
+            if more == card:
+                break
+            visible = [(gname, more)]
+            cut = True
+            final_wire = _render(visible, cut)
+        return out
 
     @mcp.tool()
     async def check_statement(
@@ -3035,10 +3700,14 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             return {"error": str(exc)}
 
     @mcp.tool()
-    async def browser_open(url: str, headless: bool | None = None) -> dict:
-        """Open a URL in the persistent application browser; returns first snapshot."""
+    async def browser_open(url: str, headless: bool | None = None,
+                           extract: Literal["jobs"] | None = None) -> dict:
+        """Open a URL in the persistent browser; returns first snapshot.
+        extract="jobs" also extracts structured job cards in the same pass
+        (no browser_eval needed): url, source/IDs, title, company, location,
+        salary, work_mode, text. Universal DOM/JSON-LD fallback; elements/text stay."""
         try:
-            return await get_session(settings).open(url, headless)
+            return await get_session(settings).open(url, headless, extract=extract)
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
@@ -3048,9 +3717,16 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         filter_text: str | None = None,
         text_chars: int = 800,
         modal_only: bool = False,
+        extract: Literal["jobs"] | None = None,
     ) -> dict:
-        """Look at the page: numbered interactive elements + text."""
+        """Look at the page: numbered elements + text; extract="jobs" adds
+        structured job cards (URL, IDs, title, company, location, salary,
+        mode, text) in the same pass; elements/text remain as fallback."""
         try:
+            if extract == "jobs":
+                return await get_session(settings).snapshot(
+                    focus, filter_text, text_chars, modal_only, extract="jobs",
+                )
             return await get_session(settings).snapshot(focus, filter_text, text_chars, modal_only)
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}

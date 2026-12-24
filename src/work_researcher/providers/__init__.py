@@ -44,8 +44,10 @@ BROWSER_BOARDS: dict[str, dict[str, str]] = {
 
 # Sources whose prior failure must not be re-requested for every synonym in the
 # same search_id run (prevents repeated blocked/not-configured HTTP calls).
+# skipped_by_domain is query-dependent (Earthworks skips non-geoscience queries),
+# so it must be re-evaluated on each unrelated query of the same run.
 NON_RETRYABLE_PRIOR = frozenset({
-    "blocked", "browser_required", "not_configured", "skipped_by_domain",
+    "blocked", "browser_required", "not_configured",
 })
 
 BROWSER_ONLY_NOTES = {
