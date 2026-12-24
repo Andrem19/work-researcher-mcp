@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import aiosqlite
 
+from . import applicant_profile as profile_mod
 from . import persistence as db
 from . import statement as statement_mod
 from .config import Settings
@@ -71,8 +72,9 @@ PLAYBOOKS: dict[str, str] = {
         "button. On the employer site: upload CV, fill form, submit."
     ),
     "website_form": (
-        "Employer career sites (Workday/SmartRecruiters/Greenhouse/iCIMS): "
-        "browser_open(url) → browser_form() → browser_set per field → upload CV → "
+        "Employer career sites (Workday/SmartRecruiters/Eploy/SuccessFactors/Greenhouse/iCIMS): "
+        "browser_open(url) → browser_form(employer=..., job_source=...) → use profile_suggestions "
+        "with browser_set per field (never invent ask_user/unknown values) → upload CV → "
         "next/submit → confirm → browser_screenshot. Workday flows are multi-page: "
         "expect 2-4 form pages."
     ),
@@ -413,41 +415,84 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
 
     # Surface applicant profile conflicts & unconfirmed essentials instead of guessing.
     questions_for_user: list[str] = []
-    if chosen and settings.applicant.get("still_in_education") is False:
-        cv_txt = (chosen.get("full_text") or "").lower()
-        if _re.search(r"\b(msc|bsc|m\.sc|b\.sc|master'?s|university)\b.{0,80}\b(present|current|expected|in progress|2026\s*[–-]\s*2027|2026\s*[–-]\s*present)\b", cv_txt):
-            msg = (
-                "CONFLICT: config applicant.still_in_education is False, "
-                "but the selected CV indicates an ongoing degree (in progress / present). "
-                "Confirm education status before answering screening forms."
-            )
-            cautions.append(msg)
-            questions_for_user.append(msg)
-
-    for field_key, label in (
-        ("right_to_work_docs", "Right-to-work document type"),
-        ("salary_expectation", "Salary expectation"),
-        ("notice_period", "Notice period"),
-    ):
-        if not settings.applicant.get(field_key):
-            questions_for_user.append(
-                f"{label} is not set in config.toml — ask the user before answering this screening question; do not invent it."
-            )
-    desc_low = (job.get("description") or "").lower()
-    if _re.search(
-        r"\b(willing to travel|travel required|travel across|nationwide travel|"
-        r"travel expectations?|flexible (?:on|with) travel|travel percentage)\b",
-        desc_low,
-    ):
-        travel_q = (
-            "Travel expectations: the advert mentions travel/willingness to travel — "
-            "confirm the expected travel percentage or overnight frequency with the user; "
-            "never infer a percentage from 'willing to travel' or employer preferences."
+    profile_data = profile_mod.load_profile(settings)
+    profile_active = bool(profile_data.get("exists")) and not profile_mod._is_profile_empty(profile_data)
+    plan_applicant: dict = dict(settings.applicant)
+    profile_payload: dict | None = None
+    if profile_active:
+        profile_values, _profile_meta = profile_mod.resolved_values(profile_data, settings=settings)
+        plan_applicant.update(profile_mod.flattened_application_values(profile_data, settings=settings))
+        # Effective education status comes from the permanent profile (e.g. an
+        # in-progress Master's no longer contradicts the legacy config flag).
+        if profile_values.get("still_in_education") is not None:
+            plan_applicant["still_in_education"] = bool(profile_values.get("still_in_education"))
+        profile_payload = profile_mod.plan_profile_payload(
+            profile_data, settings, employer=job.get("company")
         )
-        questions_for_user.append(travel_q)
-    questions_for_user.append(
-        "Do not invent right-to-work, education, experience, notice-period, salary or equal-opportunities/demographic answers: use only confirmed profile values or ask the user in ONE consolidated message."
-    )
+        salary_entry = (profile_data.get("sections", {}).get("application_specific") or {}).get("salary_expectation")
+        salary_val = profile_mod._entry_value(salary_entry) if salary_entry is not None else None
+        salary_ask = isinstance(salary_entry, dict) and bool(salary_entry.get("ask_user"))
+        if salary_val not in (None, "") and not salary_ask:
+            pass
+        else:
+            questions_for_user.append(
+                "Salary expectation is application-specific / variable — ask the user before answering this screening question; do not invent it."
+            )
+        if not profile_values.get("notice_period"):
+            questions_for_user.append(
+                "Notice period is not confirmed in the permanent profile — ask the user before answering this screening question."
+            )
+        desc_low = (job.get("description") or "").lower()
+        if _re.search(
+            r"\b(willing to travel|travel required|travel across|nationwide travel|"
+            r"travel expectations?|flexible (?:on|with) travel|travel percentage)\b",
+            desc_low,
+        ):
+            if profile_values.get("max_travel_percentage") in (None, ""):
+                questions_for_user.append(
+                    "Travel expectations: the advert mentions travel; confirm the expected travel percentage with the user (the permanent profile has no travel percentage)."
+                )
+            else:
+                cautions.append(
+                    f"Permanent profile answers travel up to {profile_values.get('max_travel_percentage')}% "
+                    "for application forms only; it does not change search salary/expense/location criteria."
+                )
+    else:
+        if chosen and settings.applicant.get("still_in_education") is False:
+            cv_txt = (chosen.get("full_text") or "").lower()
+            if _re.search(r"\b(msc|bsc|m\.sc|b\.sc|master'?s|university)\b.{0,80}\b(present|current|expected|in progress|2026\s*[–-]\s*2027|2026\s*[–-]\s*present)\b", cv_txt):
+                msg = (
+                    "CONFLICT: config applicant.still_in_education is False, "
+                    "but the selected CV indicates an ongoing degree (in progress / present). "
+                    "Confirm education status before answering screening forms."
+                )
+                cautions.append(msg)
+                questions_for_user.append(msg)
+
+        for field_key, label in (
+            ("right_to_work_docs", "Right-to-work document type"),
+            ("salary_expectation", "Salary expectation"),
+            ("notice_period", "Notice period"),
+        ):
+            if not settings.applicant.get(field_key):
+                questions_for_user.append(
+                    f"{label} is not set in config.toml — ask the user before answering this screening question; do not invent it."
+                )
+        desc_low = (job.get("description") or "").lower()
+        if _re.search(
+            r"\b(willing to travel|travel required|travel across|nationwide travel|"
+            r"travel expectations?|flexible (?:on|with) travel|travel percentage)\b",
+            desc_low,
+        ):
+            travel_q = (
+                "Travel expectations: the advert mentions travel/willingness to travel — "
+                "confirm the expected travel percentage or overnight frequency with the user; "
+                "never infer a percentage from 'willing to travel' or employer preferences."
+            )
+            questions_for_user.append(travel_q)
+        questions_for_user.append(
+            "Do not invent right-to-work, education, experience, notice-period, salary or equal-opportunities/demographic answers: use only confirmed profile values or ask the user in ONE consolidated message."
+        )
 
     app_id = await db.create_application(conn, job_id,
                                          (chosen or {}).get("id") if chosen else cv_id,
@@ -486,12 +531,15 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
         cv_alternatives=[r for r in recs if not chosen or r["cv_id"] != chosen.get("id")],
         apply_url=apply_url,
         apply_method=method,
-        applicant={k: v for k, v in settings.applicant.items() if v},
+        applicant=({k: v for k, v in plan_applicant.items() if v not in (None, "")}
+                   if profile_active else {k: v for k, v in settings.applicant.items() if v}),
         steps=steps,
         cautions=cautions + method_cautions,
     )
     result = {"ok": True, "already_exists": False,
               "plan": plan.model_dump(mode="json")}
+    result["plan"]["applicant_profile"] = profile_payload
+    result["plan"]["profile_loaded"] = bool(profile_active)
     result["plan"]["playbook"] = PLAYBOOKS.get(method, PLAYBOOKS["website_form"])
     result["plan"]["channels"] = channels
     result["plan"]["questions_for_user"] = questions_for_user

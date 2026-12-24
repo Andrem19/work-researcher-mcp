@@ -1,4 +1,4 @@
-# Work Researcher MCP v0.3.6
+# Work Researcher MCP v0.4.0
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -110,7 +110,7 @@ uv run --directory /path/to/work-researcher-mcp work-researcher serve --transpor
 
 Board coverage and tiers: `JOB_SITES.md`. Full setup guide: `SETUP.md`.
 
-## Intended agent workflow (v0.3.6)
+## Intended agent workflow (v0.4.0)
 
 See `WORKFLOW.md` for the single workflow diagram, invariants and Stage 1 lessons learned.
 Short version: confirm profile and pin the matching CV (`search_jobs(cv_id=..., role_domain=...)`,

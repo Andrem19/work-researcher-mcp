@@ -32,6 +32,7 @@ from mcp.server import MCPServer
 from mcp.types import CallToolResult, TextContent
 
 from . import __version__, dedup
+from . import applicant_profile as profile_mod
 from . import persistence as db
 from . import statement as statement_mod
 from . import tracker as tracker_mod
@@ -42,7 +43,7 @@ from .ranking import score_job
 from .textutils import now_iso
 
 INSTRUCTIONS = (
-    "Work Researcher MCP v0.3.6 (32 tools): UK job search, strict screening, safe applications.\n"
+    "Work Researcher MCP v0.4.0 (32 tools): UK job search, strict screening, safe applications.\n"
     "LOOP: (1) get_status/manage_profiles list + list_cvs(cv_id=include_text=true) -> confirm active "
     "profile and exact CV; pin via search_jobs(cv_id=..., role_domain=...) on one search_id; synonyms "
     "keep the pin, a different role starts a NEW search_id; current user constraints override config "
@@ -1042,14 +1043,47 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
     # ----------------------------------------------------------- profile ----
     @mcp.tool()
     async def manage_profiles(
-        action: Literal["list", "switch"] = "list",
+        action: Literal["list", "switch", "profile_get", "profile_update"] = "list",
         profile: str | None = None,
+        updates: dict[str, Any] | None = None,
+        source: str | None = None,
     ) -> dict:
-        """List candidate profiles or switch the active candidate.
+        """List/switch candidate profiles and manage the permanent applicant profile.
 
-        ``switch`` persists [general].active_profile in config.toml, closes
-        the previous candidate's browser, and isolates CV folder, DB, and
-        browser logins."""
+        ``switch`` persists [general].active_profile and isolates data. ``profile_get``
+        returns the active candidate's local permanent applicant profile (loaded only on
+        demand, never during search). ``profile_update`` applies a partial update to
+        ``permanent_facts`` / ``standing_preferences`` / ``employer_specific`` /
+        ``application_specific``; every leaf records source and confirmation date and
+        the latest confirmation wins. Use it for new confirmed answers only."""
+        if action == "profile_get":
+            target = settings
+            if profile and profile != settings.profile_id:
+                try:
+                    target = load_settings(settings.config_path, profile=profile)
+                except RuntimeError as exc:
+                    return {"ok": False, "error": str(exc)}
+            payload = profile_mod.profile_get_payload(target)
+            payload["active_profile"] = settings.profile_id
+            payload["profile_id"] = target.profile_id
+            return payload
+        if action == "profile_update":
+            if not isinstance(updates, dict) or not updates:
+                return {"ok": False, "error": "updates must be a non-empty object"}
+            target = settings
+            if profile and profile != settings.profile_id:
+                try:
+                    target = load_settings(settings.config_path, profile=profile)
+                except RuntimeError as exc:
+                    return {"ok": False, "error": str(exc)}
+            try:
+                result = profile_mod.update_profile(
+                    target, updates=updates, source=source or "user-confirmed"
+                )
+            except (ValueError, TypeError) as exc:
+                return {"ok": False, "error": str(exc)}
+            result["active_profile"] = settings.profile_id
+            return result
         if action == "list":
             try:
                 fresh = load_settings(settings.config_path, profile=settings.profile_id)
@@ -3743,10 +3777,30 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             return {"error": str(exc)}
 
     @mcp.tool()
-    async def browser_form() -> dict:
-        """The dominant form with human labels per field + submit buttons."""
+    async def browser_form(employer: str | None = None,
+                           job_source: str | None = None) -> dict:
+        """The dominant form with human labels per field + submit buttons.
+
+        When the active candidate has a local permanent profile, also returns
+        ``profile_suggestions`` (semantic match per field with value/option or
+        ``ask_user``/``unknown``) and ``profile_questions`` for truly unknown
+        required fields. Pass the vacancy employer/job_source so employer-specific
+        answers and the job-board source are matched; never copy a consent from
+        one employer to another."""
         try:
-            return await get_session(settings).form()
+            data = await get_session(settings).form()
+            profile = profile_mod.load_profile(settings)
+            if profile.get("exists") and not profile_mod._is_profile_empty(profile):
+                suggestions, questions = profile_mod.resolve_form_fields(
+                    data.get("fields") or [], profile, settings=settings,
+                    employer=employer, job_source=job_source,
+                )
+                data["profile_loaded"] = True
+                data["profile_suggestions"] = suggestions
+                data["profile_questions"] = questions
+            else:
+                data["profile_loaded"] = False
+            return data
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 

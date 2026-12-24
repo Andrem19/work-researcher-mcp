@@ -308,6 +308,239 @@ input.addEventListener('change', () => {
 """
 
 
+INDEED_SMART_APPLY_FORM = """
+<h1>Indeed Smart Apply — mock</h1>
+<form action="/submit" method="post" enctype="multipart/form-data">
+  <input type="hidden" name="flow" value="indeed-profile">
+  <label for="i_name">Full name</label><input id="i_name" name="full_name">
+  <label for="i_email">Email address</label><input id="i_email" name="email" type="email">
+  <label for="i_phone">Phone number</label><input id="i_phone" name="phone">
+  <label for="i_rtw">Do you have the right to work in the UK?</label>
+  <select id="i_rtw" name="right_to_work"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="i_sponsor">Will you require visa sponsorship now or in the future?</label>
+  <select id="i_sponsor" name="sponsorship"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="i_salary">Salary expectations</label><input id="i_salary" name="salary" required>
+  <label for="i_notice">Notice period</label><input id="i_notice" name="notice">
+  <label for="i_relocate">Are you willing to relocate?</label>
+  <select id="i_relocate" name="relocate"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="i_travel">Are you willing to travel up to 100%?</label>
+  <select id="i_travel" name="travel"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="i_qual">Highest completed qualification</label>
+  <select id="i_qual" name="qualification"><option value="">Select</option><option value="bachelors">Bachelor's degree</option><option value="masters">Master's degree</option><option value="phd">PhD</option></select>
+  <label for="i_masters">Do you have a Master's degree?</label>
+  <select id="i_masters" name="masters"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="i_licence">Do you have a full UK driving licence?</label>
+  <select id="i_licence" name="licence"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="i_dbs">Are you willing to undergo a DBS check?</label>
+  <select id="i_dbs" name="dbs"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="i_gov">Are you currently employed by a government entity?</label>
+  <select id="i_gov" name="gov"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="i_relgov">Do you have a relative employed by a government entity?</label>
+  <select id="i_relgov" name="relgov"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="i_hear">How did you hear about us?</label>
+  <select id="i_hear" name="hear"><option value="">Select</option><option value="boards">Job sites / Job boards</option><option value="indeed">Indeed</option><option value="reed">Reed</option><option value="linkedin">LinkedIn</option></select>
+  <label for="i_cv">Upload CV</label><input id="i_cv" type="file" name="cv_file" accept=".docx,.pdf">
+  <button type="submit">Submit application</button>
+</form>
+"""
+
+SMARTRECRUITERS_FORM = """
+<h1>SmartRecruiters — mock</h1>
+<div class="application-form">
+  <label for="sr_first">First name</label><input id="sr_first" name="first_name">
+  <label for="sr_last">Last name</label><input id="sr_last" name="last_name">
+  <label for="sr_email">Email</label><input id="sr_email" name="email" type="email">
+  <label for="sr_phone">Mobile phone</label><input id="sr_phone" name="phone">
+  <label for="sr_auth">Are you authorised to work in the United Kingdom without sponsorship?</label>
+  <select id="sr_auth" name="auth"><option value="">Choose</option><option value="y">Yes</option><option value="n">No</option></select>
+  <label for="sr_notsponsor">Do you NOT require visa sponsorship now or in the future?</label>
+  <select id="sr_notsponsor" name="notsponsor"><option value="">Choose</option><option value="y">Yes</option><option value="n">No</option></select>
+  <label for="sr_manual">Are you able to drive a manual transmission vehicle?</label>
+  <select id="sr_manual" name="manual"><option value="">Choose</option><option value="y">Yes</option><option value="n">No</option></select>
+  <label for="sr_points">How many penalty points do you have on your driving licence?</label>
+  <select id="sr_points" name="points"><option value="">Choose</option><option value="none">None</option><option value="minor">1-2</option><option value="more">3+</option></select>
+  <label for="sr_cgeol">Do you hold Chartered Geologist (CGeol) status?</label>
+  <select id="sr_cgeol" name="cgeol"><option value="">Choose</option><option value="y">Yes</option><option value="n">No</option></select>
+  <label for="sr_qual">What is your highest completed academic qualification?</label>
+  <select id="sr_qual" name="qual"><option value="">Choose</option><option value="bachelor">Bachelor's degree</option><option value="master">Master's degree</option><option value="phd">PhD</option></select>
+  <label for="sr_subject">What is your Bachelor's degree subject?</label><input id="sr_subject" name="subject">
+  <label for="sr_conv">Do you have an unspent criminal conviction?</label>
+  <select id="sr_conv" name="conv"><option value="">Choose</option><option value="y">Yes</option><option value="n">No</option></select>
+  <label for="sr_current_sc">Do you currently hold security clearance?</label>
+  <select id="sr_current_sc" name="current_sc"><option value="">Choose</option><option value="y">Yes</option><option value="n">No</option></select>
+  <label for="sr_bpss">Are you willing to undergo BPSS checks?</label>
+  <select id="sr_bpss" name="bpss"><option value="">Choose</option><option value="y">Yes</option><option value="n">No</option></select>
+  <label for="sr_talent">Do you consent to joining our talent pool?</label>
+  <select id="sr_talent" name="talent"><option value="">Choose</option><option value="y">Yes</option><option value="n">No</option></select>
+  <label for="sr_eth">How would you describe your ethnicity?</label>
+  <select id="sr_eth" name="ethnicity"><option value="">Choose</option><option value="w1">White – Any other white background</option><option value="w2">White – English</option><option value="a">Asian</option><option value="b">Black</option></select>
+  <label for="sr_gender_same">Gender identity matches sex assigned at birth?</label>
+  <select id="sr_gender_same" name="gender_same"><option value="">Choose</option><option value="y">Yes</option><option value="n">No</option></select>
+  <label for="sr_pronouns">Preferred pronouns</label>
+  <select id="sr_pronouns" name="pronouns"><option value="">Choose</option><option value="he">He/Him</option><option value="she">She/Her</option><option value="they">They/Them</option></select>
+  <label for="sr_sexuality">Sexual orientation</label>
+  <select id="sr_sexuality" name="sexuality"><option value="">Choose</option><option value="het">Heterosexual</option><option value="gay">Gay/Lesbian</option><option value="bi">Bisexual</option></select>
+  <label for="sr_religion">Religion</label>
+  <select id="sr_religion" name="religion"><option value="">Choose</option><option value="christian">Christian</option><option value="none">No religion</option><option value="other">Other</option></select>
+  <label for="sr_marital">Marital status</label>
+  <select id="sr_marital" name="marital"><option value="">Choose</option><option value="married">Married</option><option value="single">Single</option></select>
+  <label for="sr_disability">Do you have a disability?</label>
+  <select id="sr_disability" name="disability"><option value="">Choose</option><option value="y">Yes</option><option value="n">No</option></select>
+  <label for="sr_veteran">Are you a veteran?</label>
+  <select id="sr_veteran" name="veteran"><option value="">Choose</option><option value="y">Yes</option><option value="n">No</option></select>
+  <label for="sr_cv">Upload CV</label><input id="sr_cv" type="file" name="cv_file" accept=".docx,.pdf">
+  <button type="submit">Submit application</button>
+</div>
+"""
+
+EPLOY_FORM = """
+<h1>Eploy — mock</h1>
+<form action="/submit" method="post" enctype="multipart/form-data">
+  <input type="hidden" name="flow" value="eploy-profile">
+  <label for="e_china">Are you a resident of Mainland China?</label>
+  <select id="e_china" name="china"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_ukeu">Are you a resident of the UK or a European country?</label>
+  <select id="e_ukeu" name="ukeu"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_since">When did your continuous UK residence begin?</label><input id="e_since" name="since">
+  <label for="e_years">How many years have you lived in the UK?</label><input id="e_years" name="years">
+  <label for="e_nat">Nationality</label><input id="e_nat" name="nationality">
+  <label for="e_country">Country of residence</label><input id="e_country" name="country">
+  <label for="e_weekend">Are you available to work weekends?</label>
+  <select id="e_weekend" name="weekend"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_nights">Are you available to work night shifts?</label>
+  <select id="e_nights" name="nights"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_overtime">Are you willing to work overtime?</label>
+  <select id="e_overtime" name="overtime"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_fixed">Are you willing to work on a fixed-term contract?</label>
+  <select id="e_fixed" name="fixed"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_perm">Are you seeking permanent employment?</label>
+  <select id="e_perm" name="perm"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_part">Are you available for part-time employment?</label>
+  <select id="e_part" name="part"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_full">Are you available for full-time employment?</label>
+  <select id="e_full" name="full"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_train">Are you willing to undertake training?</label>
+  <select id="e_train" name="train"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_addqual">Willing to obtain additional qualifications?</label>
+  <select id="e_addqual" name="addqual"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_prev">Permission to contact previous employers?</label>
+  <select id="e_prev" name="prev"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_cur">Permission to contact current employer before job offer?</label>
+  <select id="e_cur" name="cur"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_retain">Consent to retain CV for future opportunities?</label>
+  <select id="e_retain" name="retain"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_talent">Consent to join talent pool?</label>
+  <select id="e_talent" name="talent"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_contact">Preferred contact method</label>
+  <select id="e_contact" name="contact"><option value="">Select</option><option value="email">Email</option><option value="phone">Phone</option><option value="post">Post</option></select>
+  <label for="e_notice">What is your notice period?</label><input id="e_notice" name="notice">
+  <label for="e_reloc">Are you willing to relocate?</label>
+  <select id="e_reloc" name="reloc"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_reloc_no">Are you willing to relocate at your own expense?</label>
+  <select id="e_reloc_no" name="reloc_no"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="e_relgov_details">Please provide details of your government-employed relative</label><input id="e_relgov_details" name="relgov_details">
+  <label for="e_cv">Upload CV</label><input id="e_cv" type="file" name="cv_file" accept=".docx,.pdf">
+  <button type="submit">Submit application</button>
+</form>
+"""
+
+WORKDAY_FORM = """
+<h1>Workday — mock</h1>
+<div data-automation="application-form">
+  <label for="w_name">Legal Name</label><input id="w_name" name="legal_name">
+  <label for="w_email">Email Address</label><input id="w_email" name="email" type="email">
+  <label for="w_auth">Do you have authorization to work in the country where this job is located?</label>
+  <select id="w_auth" name="auth"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_sponsor">Will you now or in the future require sponsorship for employment visa status?</label>
+  <select id="w_sponsor" name="sponsor"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_notice">What is your notice period?</label><input id="w_notice" name="notice">
+  <label for="w_masters">Do you have a Master's degree?</label>
+  <select id="w_masters" name="masters"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_mcompletion">Expected Master's completion</label><input id="w_mcompletion" name="mcompletion">
+  <label for="w_edu">What is your highest level of education?</label>
+  <select id="w_edu" name="education"><option value="">Select One</option><option value="bachelor">Bachelor's degree</option><option value="master">Master's degree</option><option value="phd">PhD</option></select>
+  <label for="w_subject">Bachelor's Degree Subject</label><input id="w_subject" name="subject">
+  <label for="w_rqf">UK NARIC / RQF equivalence</label><input id="w_rqf" name="rqf">
+  <label for="w_english">English proficiency level</label>
+  <select id="w_english" name="english"><option value="">Select One</option><option value="b2">B2 — Upper Intermediate</option><option value="c1">C1</option><option value="b1">B1</option></select>
+  <label for="w_memberships">Professional memberships</label><input id="w_memberships" name="memberships">
+  <label for="w_cscs">Do you have a CSCS card?</label>
+  <select id="w_cscs" name="cscs"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_licence">Do you have a full UK driving licence?</label>
+  <select id="w_licence" name="licence"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_clean">Is your driving licence clean?</label>
+  <select id="w_clean" name="clean"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_points">Do you have any penalty points on your licence?</label>
+  <select id="w_points" name="points"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_own">Do you own a vehicle?</label>
+  <select id="w_own" name="own"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_transport">Do you have access to personal transport?</label>
+  <select id="w_transport" name="transport"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_van">Are you willing to drive a company van?</label>
+  <select id="w_van" name="van"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_gov">Are you currently employed by a government entity?</label>
+  <select id="w_gov" name="gov"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_relgov">Do you have a relative employed by a government entity?</label>
+  <select id="w_relgov" name="relgov"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_reldetails">Government-employed relative details</label><input id="w_reldetails" name="reldetails">
+  <label for="w_dismissed">Have you been dismissed for disciplinary misconduct?</label>
+  <select id="w_dismissed" name="dismissed"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_restrict">Do contractual restrictions prevent you joining another employer?</label>
+  <select id="w_restrict" name="restrict"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_sc">Are you willing to undergo SC clearance?</label>
+  <select id="w_sc" name="sc"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_dv">Are you willing to undergo DV clearance?</label>
+  <select id="w_dv" name="dv"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_cur_sc">Do you currently hold SC clearance?</label>
+  <select id="w_cur_sc" name="cur_sc"><option value="">Select One</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="w_hear">How did you hear about us?</label>
+  <select id="w_hear" name="hear"><option value="">Select One</option><option value="boards">Job boards</option><option value="indeed">Indeed</option><option value="reed">Reed</option><option value="other">Other</option></select>
+  <label for="w_cv">Upload CV</label><input id="w_cv" type="file" name="cv_file" accept=".docx,.pdf">
+  <button type="submit">Submit application</button>
+</div>
+"""
+
+SUCCESSFACTORS_FORM = """
+<h1>SAP SuccessFactors — mock</h1>
+<form action="/submit" method="post" enctype="multipart/form-data">
+  <input type="hidden" name="flow" value="successfactors-profile">
+  <label for="sf_prev">Have you previously worked for AECOM or its subsidiaries?</label>
+  <select id="sf_prev" name="prev_aecom"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="sf_refs">I authorize AECOM to contact unlisted references</label>
+  <select id="sf_refs" name="authorize_refs"><option value="">Select</option><option value="authorize">Test reference authorization for AECOM</option><option value="decline">Decline</option></select>
+  <label for="sf_privacy">I have read and accept the AECOM Global Privacy Notice</label>
+  <select id="sf_privacy" name="privacy"><option value="">Select</option><option value="accepted">Test privacy acceptance</option><option value="declined">Declined</option></select>
+  <label for="sf_gender_same">Gender identity matches sex assigned at birth?</label>
+  <select id="sf_gender_same" name="gender_same"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="sf_firstgen">First-generation university graduate?</label>
+  <select id="sf_firstgen" name="firstgen"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="sf_caring">Do you have caring responsibilities?</label>
+  <select id="sf_caring" name="caring"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="sf_adjust">Do you require interview adjustments?</label>
+  <select id="sf_adjust" name="adjust"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="sf_dbs">Are you willing to undergo a DBS check?</label>
+  <select id="sf_dbs" name="dbs"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="sf_bpss">Are you willing to undergo BPSS checks?</label>
+  <select id="sf_bpss" name="bpss"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="sf_sc">Are you willing to undergo SC clearance?</label>
+  <select id="sf_sc" name="sc"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="sf_dv">Are you willing to undergo DV clearance?</label>
+  <select id="sf_dv" name="dv"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="sf_cur_sc">Do you currently hold security clearance?</label>
+  <select id="sf_cur_sc" name="cur_sc"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="sf_qual">Highest completed qualification</label>
+  <select id="sf_qual" name="qual"><option value="">Select</option><option value="bachelor">Bachelor's degree</option><option value="master">Master's degree</option></select>
+  <label for="sf_masters">Do you hold a Master's degree?</label>
+  <select id="sf_masters" name="masters"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="sf_cert">Professional certification</label><input id="sf_cert" name="cert">
+  <label for="sf_travel">Are you comfortable with occasional travel?</label>
+  <select id="sf_travel" name="travel"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
+  <label for="sf_cv">Upload CV</label><input id="sf_cv" type="file" name="cv_file" accept=".docx,.pdf">
+  <button type="submit">Submit application</button>
+</form>
+"""
+
+
 NO_UPLOAD_PAGE = """
 <h1>Employer ATS — Manual only portal</h1>
 <input name="full_name" aria-label="Full name" placeholder="Full name">
@@ -366,6 +599,16 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, _page("No jobs", JOBS_EMPTY_PAGE))
         elif path == "/smart-apply":
             self._send(200, _page("Smart Apply", SMART_APPLY_PAGE))
+        elif path == "/ats/indeed-smart-apply":
+            self._send(200, _page("Indeed Smart Apply mock", INDEED_SMART_APPLY_FORM))
+        elif path == "/ats/smartrecruiters":
+            self._send(200, _page("SmartRecruiters mock", SMARTRECRUITERS_FORM))
+        elif path == "/ats/eploy":
+            self._send(200, _page("Eploy mock", EPLOY_FORM))
+        elif path == "/ats/workday":
+            self._send(200, _page("Workday mock", WORKDAY_FORM))
+        elif path == "/ats/successfactors":
+            self._send(200, _page("SuccessFactors mock", SUCCESSFACTORS_FORM))
         elif path == "/dynamic":
             self._send(200, _page("Dynamic ATS", DYNAMIC_FORM))
         elif path == "/iframe":

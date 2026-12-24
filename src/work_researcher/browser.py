@@ -97,6 +97,8 @@ _FORM_JS = r"""
     label = (label || el.getAttribute('aria-label') || el.placeholder || '').trim().slice(0, 90);
     fields.push({
       n, tag: el.tagName.toLowerCase(), type: el.type || null, label,
+      name: el.name || el.id || null,
+      accept: el.type === 'file' ? (el.accept || null) : undefined,
       required: el.required || el.hasAttribute('aria-required'),
       value: (el.value || '').slice(0, 50) || null,
       options: el.tagName === 'SELECT'

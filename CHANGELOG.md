@@ -2,6 +2,30 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.4.0] - 2026-12-24
+
+### Added
+- Permanent Applicant Profile stored only in the local, gitignored
+  `<profile data_dir>/applicant_profile.json`: four sections (`permanent_facts`,
+  `standing_preferences`, `employer_specific`, `application_specific`), per-answer
+  `source` and `confirmed_at`, partial updates through existing
+  `manage_profiles(action="profile_get" | "profile_update")`, latest confirmation wins,
+  and strict per-candidate data-directory isolation. Derived UK residence duration is
+  calculated relative to the current date; relocation is conditional on employer
+  assistance; salary expectations are application-specific and ask the user.
+- `browser_form(employer=..., job_source=...)` returns semantic `profile_suggestions`
+  (resolved value/form option with condition, or `ask_user`/`unknown` without inventing)
+  and `profile_questions`; employer-specific answers (e.g. AECOM) never transfer to
+  another employer. `start_application` loads the profile only at application stage and
+  leaves only truly unknown facts (primarily salary expectations) for the user.
+- Local mock ATS forms for Indeed Smart Apply, SmartRecruiters, Eploy, Workday and
+  SAP SuccessFactors, plus `tests/test_permanent_applicant_profile.py` covering negations,
+  conditional relocation/travel, education status, check willingness vs current
+  clearance, persistence across restart, profile isolation and source/date precedence.
+
+### Tests
+- Full isolated suite 137 passed on Windows and WSL Linux.
+
 ## [0.3.6] - 2026-12-24
 
 ### Fixed
