@@ -1,4 +1,4 @@
-# Workflow and lessons learned (v0.4.0)
+# Workflow and lessons learned (v0.5.0)
 
 One compact path from a request to a verified, honest answer:
 
@@ -21,6 +21,23 @@ get_status / manage_profiles list
 
 ## Invariants moved into the MCP (not model memory)
 
+- **Two canonical CVs + automatic sync (v0.5.0):** `list_cvs()` exposes exactly two
+  active CVs — Engineering Geology and Data Engineering. The MCP checks both public
+  Google Drive file IDs at task start (`get_status`, `list_cvs`, new `search_jobs`,
+  `evaluate_jobs`) and at a new application stage (`start_application`, CV
+  `browser_upload`), TTL-guarded inside one task. It downloads into memory, rejects
+  HTML/corrupt downloads, compares SHA-256, writes changed/missing/corrupt files via a
+  verified temp file + atomic replace and reindexes only stale SQLite entries. Drive
+  outage → last verified local copy + warning; missing/corrupt local CV + Drive outage
+  → CV unavailable and applications refused. Superseded checksums are kept in
+  `cv_versions`; application history stays intact and old CV rows are archived
+  (`is_active=0`), never selectable for new searches/applications/uploads.
+- **Two search directions:** `engineering_geology` CV covers Engineering/Geotechnical/
+  Geo-Environmental/Environmental Geoscience/Geophysics/Ground Investigation and adjacent
+  geology/engineering roles; `data_engineering` CV covers Data/Software Engineering,
+  Data Analytics, Geospatial/GIS, Backend, Database, Data & Systems, Automation/IT.
+  A general request without a direction runs BOTH tracks with separate `search_id`s;
+  selection matches the role track first, then actual CV text skills (never invented).
 - **Pinned CV/domain:** `search_id` stores `cv_pinning` (`cv_id`, `filename`, `purpose`,
   `role_domain`). Synonyms reuse it; conflicting `cv_id`/`role_domain` returns
   `cv_pin_conflict`/`domain_pin_conflict`; another role uses a NEW `search_id`.

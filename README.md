@@ -1,4 +1,4 @@
-# Work Researcher MCP v0.4.0
+# Work Researcher MCP v0.5.0
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -53,8 +53,16 @@ record_application ──► SQLite memory: never apply to the same job twice
 - **Application memory** — SQLite-backed history; searches mark
   `already_applied`; `start_application` refuses duplicates; `check_applied`
   matches by URL or fuzzy title+company across boards.
-- **Local CV management** — every candidate has a clearly reported local CV
-  folder. Copy files there manually; `sync_cvs` parses, tags and indexes them.
+- **Two canonical CVs + automatic Google Drive sync (v0.5.0)** — exactly two
+  active CVs per configured candidate: Engineering Geology and Data
+  Engineering. Before a new task and before a new application stage the MCP
+  downloads both DOCX files from public Google Drive links into memory (no
+  OAuth, API key, token store, cookies, cron or background process), verifies
+  they are real DOCX archives, compares SHA-256 with local files, atomically
+  replaces only changed/missing/corrupt files and repairs a stale SQLite
+  index. If Drive is unavailable the last verified local copy is used with a
+  warning; superseded checksums stay in `cv_versions` and historical CV rows
+  referenced by applications are archived, never deleted.
 - **Agent-optimized browser** — persistent login profile (real Edge by
   default), Google SSO walkthrough, every action returns a fresh snapshot,
   application forms with human-readable field labels, apply-wizard isolation
@@ -80,7 +88,7 @@ record_application ──► SQLite memory: never apply to the same job twice
 |---|---|
 | profile | `manage_profiles` (list/switch candidate; live and persistent) |
 | search | `get_status`, `search_jobs`, `get_job`, `list_stored_jobs`, `fetch_job_description`, `submit_job_observations`, `evaluate_jobs` |
-| cv | `list_cvs`, `sync_cvs` (local files only) |
+| cv | `list_cvs` (exactly two active CVs), `sync_cvs` (manual Drive refresh + reindex) |
 | apply | `start_application`, `record_application`, `list_applications`, `check_applied`, `manage_blocklist`, `make_cover_letter` |
 | statements | `check_statement` (quality gate), `record_sift_feedback` (panel scores → fixes) |
 | browser | `browser_login`, `browser_open`, `browser_snapshot`, `browser_form`, `browser_click`, `browser_set`, `browser_type`, `browser_upload`, `browser_press`, `browser_wait`, `browser_screenshot`, `browser_eval`, `browser_tabs`, `browser_close` |
@@ -100,8 +108,12 @@ uv run work-researcher serve --transport stdio
    (right-to-work, date of birth, etc. — boards ask these on apply).
 2. Free API keys (optional but recommended): Adzuna, Reed, Jooble —
    see `SETUP.md`.
-3. Copy each candidate's CV files into the folder shown by
-   `work-researcher profiles`, then run `work-researcher index-cvs`.
+3. Configure the two canonical CVs in `[profiles.<id>.cv_sync]` (or a legacy
+   top-level `[cv_sync]`) with their fixed Google Drive file IDs and filenames
+   (see `config.example.toml`), then run `work-researcher sync-cvs` once (the
+   MCP also checks automatically). Keep `CV_collection/` to exactly these two
+   DOCX files; cover letters/statements belong outside it (`data/cover_letters/`)
+   and old CVs are archived from history, never selected for new applications.
 4. Connect to your MCP host with the stdio command:
 
 ```
@@ -110,7 +122,61 @@ uv run --directory /path/to/work-researcher-mcp work-researcher serve --transpor
 
 Board coverage and tiers: `JOB_SITES.md`. Full setup guide: `SETUP.md`.
 
-## Intended agent workflow (v0.4.0)
+## Canonical CV sync and two tracks (v0.5.0)
+
+Google Drive is the single source of truth for the two canonical CVs; sync is
+strictly one-way (Drive → local) and uses fixed file IDs (never filename search):
+
+```toml
+[profiles.andrew_remniow.cv_sync]
+enabled = true
+auto_check = true
+min_interval_seconds = 300
+timeout_seconds = 20
+download_url_template = "https://drive.google.com/uc?export=download&id={file_id}"
+
+[[profiles.andrew_remniow.cv_sync.documents]]
+track = "engineering_geology"
+filename = "Andrew_Remniow_CV_Engineering_Geology.docx"
+drive_file_id = "16D1bPUoJG7l9pVCBvALr_OlYOpBoML2N"
+
+[[profiles.andrew_remniow.cv_sync.documents]]
+track = "data_engineering"
+filename = "Andrew_Remniow_CV_Data_Engineering.docx"
+drive_file_id = "1pLauXGAd-Z9SGsacZisp0BXj6qhpaYnJ"
+```
+
+- **When it runs:** MCP-level automatic check. `get_status` (the task-start
+  snapshot) always verifies Google Drive, even inside the TTL; `list_cvs` and
+  a new `search_jobs` task (not synonyms/pagination) start a check outside the
+  short startup burst; `start_application` checks a new application stage;
+  `evaluate_jobs` / CV `browser_upload` reuse the TTL result. Repeated calls
+  inside one task therefore do not re-download. `sync_cvs` forces a check.
+- **What it does:** public direct download into memory → DOCX signature/zip/XML
+  validation (HTML pages rejected) → SHA-256 compare → temp-file write with
+  fsync + verification + `os.replace` → reindex only stale entries. No write
+  and no reindex when checksums match.
+- **Failure safety:** Drive unavailable → last verified local copy with a
+  warning; never delete working files or corrupt the index. A local file that
+  is missing/corrupt while Drive is unreachable is marked unavailable and the
+  MCP refuses to start/record an application with an unverified CV.
+- **Two tracks:** `engineering_geology` CV for Engineering Geology,
+  Geotechnical Engineering, Geo-Environmental Engineering, Ground Investigation,
+  Environmental Geoscience, Geophysics and adjacent geological/engineering
+  roles; `data_engineering` CV for Data Engineering, Software Engineering, Data
+  Analytics, Geospatial Data Engineering, GIS, Backend Development, Database
+  Engineering, Data & Systems Engineering, Automation and adjacent IT roles.
+  A general request without a direction searches both tracks with separate
+  `search_id`s. CV selection matches the role track first, then real skills
+  from the CV text (no invented skills).
+- **History:** applied CV ID, actual filename, SHA-256 and Drive version are
+  recorded on submission; superseded checksums live in `cv_versions`; old CV
+  rows referenced by applications are archived (`is_active=0`) and refused for
+  new applications/searches/uploads. Cover letters are generated per vacancy
+  via `make_cover_letter` outside `CV_collection/`; PDF copies (when a portal
+  requires one) are temporary and never stored in the collection.
+
+## Intended agent workflow (v0.5.0)
 
 See `WORKFLOW.md` for the single workflow diagram, invariants and Stage 1 lessons learned.
 Short version: confirm profile and pin the matching CV (`search_jobs(cv_id=..., role_domain=...)`,

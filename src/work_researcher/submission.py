@@ -110,8 +110,23 @@ async def resolve_actual_cv(
     conn,
     actual_cv_id: str | None,
     actual_cv_filename: str | None,
+    *,
+    allow_inactive: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Validate actual submitted CV identity. Returns (cv, error)."""
+    async def _meta(doc: dict[str, Any], filename: str) -> dict[str, Any]:
+        state = await db.get_cv_sync_state_by_filename(conn, doc["filename"])
+        version = (state or {}).get("drive_version") or doc.get("sha256")
+        return {
+            "id": doc["id"],
+            "filename": filename,
+            "stored_filename": doc["filename"],
+            "sha256": doc.get("sha256"),
+            "version": version,
+            "drive_file_id": (state or {}).get("drive_file_id"),
+            "is_active": int(doc.get("is_active") if doc.get("is_active") is not None else 1) == 1,
+        }
+
     if actual_cv_id:
         doc = await db.get_cv(conn, actual_cv_id)
         if not doc:
@@ -120,6 +135,15 @@ async def resolve_actual_cv(
             return None, {
                 "code": "not_a_cv",
                 "error": f"actual document {doc['filename']} is '{doc.get('doc_type')}', not a CV",
+            }
+        is_active = int(doc.get("is_active") if doc.get("is_active") is not None else 1) == 1
+        if not is_active and not allow_inactive:
+            return None, {
+                "code": "inactive_actual_cv",
+                "error": (
+                    f"actual CV {doc['filename']} is archived/inactive and cannot be used "
+                    "for a new application"
+                ),
             }
         if actual_cv_filename and not filenames_match(doc["filename"], actual_cv_filename):
             return None, {
@@ -130,21 +154,13 @@ async def resolve_actual_cv(
                 ),
                 "cv": {"id": doc["id"], "filename": doc["filename"]},
             }
-        return {
-            "id": doc["id"],
-            "filename": actual_cv_filename or doc["filename"],
-            "stored_filename": doc["filename"],
-        }, None
+        return await _meta(doc, actual_cv_filename or doc["filename"]), None
     if actual_cv_filename:
-        docs = await db.list_cvs(conn, include_non_cv=False)
+        docs = await db.list_cvs(conn, include_non_cv=False, include_inactive=allow_inactive)
         matches = [d for d in docs if filenames_match(d.get("filename"), actual_cv_filename)]
         if len(matches) == 1:
             doc = matches[0]
-            return {
-                "id": doc["id"],
-                "filename": actual_cv_filename,
-                "stored_filename": doc["filename"],
-            }, None
+            return await _meta(doc, actual_cv_filename), None
         if len(matches) > 1:
             return None, {
                 "code": "ambiguous_actual_cv",
@@ -177,6 +193,7 @@ async def validate_submission(
     actual_cv_id: str | None,
     actual_cv_filename: str | None,
     portal_status: str | None,
+    allow_inactive: bool = False,
 ) -> dict[str, Any]:
     """Validate a `submitted` recording attempt; return decision dict."""
     if user_confirmed is not True:
@@ -189,7 +206,9 @@ async def validate_submission(
                 "and approved this exact role)."
             ),
         }
-    cv, cv_err = await resolve_actual_cv(conn, actual_cv_id, actual_cv_filename)
+    cv, cv_err = await resolve_actual_cv(
+        conn, actual_cv_id, actual_cv_filename, allow_inactive=allow_inactive
+    )
     if cv_err:
         return {"decision": "refused", **cv_err}
 

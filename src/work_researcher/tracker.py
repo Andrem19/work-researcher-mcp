@@ -270,6 +270,13 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
                 return {"ok": False, "error": f"unknown cv_id {cv_id}"}
             if (chosen_swap.get("doc_type") or "cv") != "cv":
                 return {"ok": False, "error": f"document {chosen_swap['filename']} is classified as '{chosen_swap.get('doc_type')}', not a CV"}
+            if int(chosen_swap.get("is_active") if chosen_swap.get("is_active") is not None else 1) != 1:
+                return {"ok": False, "code": "cv_not_ready",
+                        "error": f"CV {chosen_swap['filename']} is archived/inactive and cannot be selected for a new application"}
+            from . import cv_sync as cv_sync_mod
+            cv_ok, cv_err = await cv_sync_mod.validate_cv_for_submission(settings, conn, chosen_swap)
+            if not cv_ok:
+                return {"ok": False, "code": "cv_not_ready", "error": cv_err}
             updated = await db.update_application(
                 conn, existing["id"], cv_id=chosen_swap["id"]
             )
@@ -410,8 +417,35 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
                 "error": f"document {chosen['filename']} is classified as "
                          f"'{chosen.get('doc_type')}', not a CV. Pick a CV via list_cvs.",
             }
+        if int(chosen.get("is_active") if chosen.get("is_active") is not None else 1) != 1:
+            return {
+                "ok": False,
+                "code": "cv_not_ready",
+                "error": f"CV {chosen['filename']} is archived/inactive and cannot be selected for a new application. "
+                         "Use the two active CVs from list_cvs.",
+            }
     elif recs and recs[0]["score"] > 0:
         chosen = await db.get_cv(conn, recs[0]["cv_id"])
+
+    if chosen is not None:
+        from . import cv_sync as cv_sync_mod
+        cv_ok, cv_err = await cv_sync_mod.validate_cv_for_submission(settings, conn, chosen)
+        if not cv_ok:
+            return {
+                "ok": False,
+                "code": "cv_not_ready",
+                "error": cv_err,
+                "cv": {"id": chosen.get("id"), "filename": chosen.get("filename")},
+            }
+    elif (settings.cv_sync or {}).get("enabled"):
+        return {
+            "ok": False,
+            "code": "cv_not_ready",
+            "error": (
+                "No verified active CV is available for this application — restore the "
+                "Google Drive CVs with sync_cvs() before starting an application."
+            ),
+        }
 
     # Surface applicant profile conflicts & unconfirmed essentials instead of guessing.
     questions_for_user: list[str] = []
@@ -518,6 +552,9 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
     criteria = statement_mod.extract_criteria(job.get("description")) if protocol else []
     if protocol:
         steps = _protocol_steps(job, apply_url, criteria) + steps
+    chosen_state = (
+        await db.get_cv_sync_state_by_filename(conn, chosen["filename"]) if chosen else None
+    )
     plan = ApplyPlan(
         application_id=app_id,
         job={k: job.get(k) for k in
@@ -526,7 +563,10 @@ async def start_application(conn: aiosqlite.Connection, settings: Settings,
         cv={"id": chosen["id"], "filename": chosen["filename"],
             "path": chosen["path"], "tags": chosen.get("tags"),
             "doc_type": chosen.get("doc_type") or "cv",
-            "purpose": chosen.get("purpose")}
+            "purpose": chosen.get("purpose"),
+            "sha256": chosen.get("sha256"),
+            "version": (chosen_state or {}).get("drive_version") or chosen.get("sha256"),
+            "drive_file_id": (chosen_state or {}).get("drive_file_id")}
         if chosen else None,
         cv_alternatives=[r for r in recs if not chosen or r["cv_id"] != chosen.get("id")],
         apply_url=apply_url,

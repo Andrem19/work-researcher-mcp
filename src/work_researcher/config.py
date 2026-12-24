@@ -100,6 +100,18 @@ DEFAULTS: dict = {
         "earthworks": {"enabled": True, "uk_only": True},
         "findajob": {"enabled": True, "browser_only": True},
     },
+    # One-way public Google Drive -> local CV_collection sync. Disabled unless
+    # a profile configures the two canonical CV documents.
+    "cv_sync": {
+        "enabled": False,
+        "auto_check": True,
+        "min_interval_seconds": 300,
+        "task_boundary_seconds": 20,
+        "timeout_seconds": 20,
+        "max_bytes": 25 * 1024 * 1024,
+        "download_url_template": "https://drive.google.com/uc?export=download&id={file_id}",
+        "documents": [],
+    },
 }
 
 
@@ -133,6 +145,7 @@ class Settings:
     browser: dict = field(default_factory=dict)
     auth: dict = field(default_factory=dict)
     providers: dict = field(default_factory=dict)
+    cv_sync: dict = field(default_factory=dict)
     search_profiles: dict = field(default_factory=dict)
     blocklist_companies: list = field(default_factory=list)
 
@@ -297,6 +310,15 @@ def _profile_merged_config(raw: dict, profile_id: str | None, profiles: dict) ->
         profile_general.setdefault("cv_dir", f"profiles/{profile_id}/CV_collection")
     merged["general"] = _merge(merged["general"], profile_general)
 
+    # One-way CV sync is candidate-scoped. The main/legacy profile may inherit
+    # a top-level [cv_sync] block; isolated profiles must configure their own
+    # documents so one candidate's Drive IDs can never land in another folder.
+    if inherit_legacy:
+        cv_sync_base = _merge(DEFAULTS["cv_sync"], raw.get("cv_sync", {}) or {})
+        merged["cv_sync"] = _merge(cv_sync_base, profile.get("cv_sync", {}) or {})
+    else:
+        merged["cv_sync"] = _merge(DEFAULTS["cv_sync"], profile.get("cv_sync", {}) or {})
+
     return merged
 
 
@@ -378,6 +400,7 @@ def load_settings(config_path: Path | None = None, profile: str | None = None) -
         browser=merged["browser"],
         auth=merged["auth"],
         providers=merged["providers"],
+        cv_sync=merged.get("cv_sync", {}),
         search_profiles=merged.get("search", {}).get("profiles", {}),
         blocklist_companies=list(merged.get("blocklist", {}).get("companies", [])),
     )

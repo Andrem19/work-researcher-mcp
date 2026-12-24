@@ -81,25 +81,54 @@ candidate even if another task changes the default profile in `config.toml`.
 Without keys the server still searches Totaljobs + Reed(HTML) + Earthworks
 and tells you which providers are missing credentials in `get_status`.
 
-## 3. Local CV folders
+## 3. Two canonical CVs with automatic Google Drive sync
 
-CV storage is deliberately manual. Run `work-researcher profiles` or call
-`manage_profiles(action="list")` to see the exact `cv_dir` for every candidate.
-Copy `.docx`, `.pdf`, or `.doc` files into that directory, then run:
+Each candidate has exactly two active CVs, configured under
+`[profiles.<id>.cv_sync]` (or a legacy top-level `[cv_sync]`):
 
-```text
-work-researcher index-cvs
+```toml
+[profiles.andrew_remniow.cv_sync]
+enabled = true
+auto_check = true
+min_interval_seconds = 300
+timeout_seconds = 20
+download_url_template = "https://drive.google.com/uc?export=download&id={file_id}"
+
+[[profiles.andrew_remniow.cv_sync.documents]]
+track = "engineering_geology"
+filename = "Andrew_Remniow_CV_Engineering_Geology.docx"
+drive_file_id = "16D1bPUoJG7l9pVCBvALr_OlYOpBoML2N"
+
+[[profiles.andrew_remniow.cv_sync.documents]]
+track = "data_engineering"
+filename = "Andrew_Remniow_CV_Data_Engineering.docx"
+drive_file_id = "1pLauXGAd-Z9SGsacZisp0BXj6qhpaYnJ"
 ```
 
-An MCP agent uses `sync_cvs()` after you add, replace or remove files.
+Google Drive is the single source of truth; sync is one-way (Drive → local),
+using fixed file IDs and public direct links — no OAuth, Google Cloud project,
+API key, token store, cookies, cron, schedule task or background process.
+Before a new task and before a new application stage the MCP downloads both
+DOCX files into memory, verifies they are real DOCX archives (HTML pages are
+rejected), compares SHA-256 with the local files, atomically replaces only
+changed/missing/corrupt files and reindexes only stale SQLite entries. If the
+checksums match, nothing is written or reindexed. If Google Drive is
+unavailable, the last verified local copy is used and the agent receives a
+warning; if a local CV is missing/corrupt while Drive is unreachable, CV use
+and applications are blocked.
 
-Google Drive master copies: the candidate keeps link-shared CVs in a public
-Drive folder. `uv run python scripts/sync_cv_from_drive.py` lists that folder,
-downloads every `.docx`, replaces changed local copies (sha256 compare) and
-reindexes only what changed. A daily ZCode automation runs the same script, so
-the local index follows the Drive master without manual steps. New files
-added to the folder are picked up automatically; the fallback ID list in the
-script only covers the current six CVs.
+Optional manual check / repair:
+
+```text
+work-researcher sync-cvs      # one-shot Drive → local sync + index check
+work-researcher doctor        # shows active CVs and last sync state
+```
+
+Keep `CV_collection/` to exactly these two DOCX files. Cover letters and
+statements are generated per vacancy outside the collection
+(`data/cover_letters/`); converted PDFs for portals are temporary only. Old
+CVs from application history are archived and cannot be selected for new
+searches/applications.
 
 Default locations:
 
@@ -119,7 +148,8 @@ manual sign-in in that window — the profile persists afterwards.
 ## 5. Verify
 
 ```
-uv run work-researcher doctor     # config / DB / providers / local CV folder
+uv run work-researcher doctor     # config / DB / providers / active CVs + sync state
+uv run work-researcher sync-cvs   # one-shot public Drive CV check
 uv run work-researcher selftest   # in-process smoke test
 ```
 
@@ -127,7 +157,7 @@ uv run work-researcher selftest   # in-process smoke test
 
 - `config.toml` — all settings (see the annotated `config.example.toml`)
 - `data/work_researcher.db` — jobs, searches, applications, CV index, blocklist
-- `CV_collection/` — manually managed CV files for the existing default profile
-- `profiles/<id>/CV_collection/` — manually managed CV files for new profiles
+- `CV_collection/` — the two synchronized canonical DOCX CVs for the default profile
+- `profiles/<id>/CV_collection/` — two synchronized canonical DOCX CVs for new profiles
 - `data/browser_profile/` — persistent browser logins
 - `data/screenshots/` — application evidence

@@ -43,9 +43,14 @@ from .ranking import score_job
 from .textutils import now_iso
 
 INSTRUCTIONS = (
-    "Work Researcher MCP v0.4.0 (32 tools): UK job search, strict screening, safe applications.\n"
+    f"Work Researcher MCP v{__version__} (32 tools): UK job search, strict screening, safe applications.\n"
+    "CVS: exactly two active canonical CVs sync automatically from public Google Drive before a new task "
+    "and before a new application stage (list_cvs shows both; Engineering Geology track vs Data Engineering "
+    "track; general requests cover BOTH tracks with separate search_ids). Never edit/copy CVs or use "
+    "archived CVs from history; if Drive is unavailable use the verified local copy and report the warning.\n"
     "LOOP: (1) get_status/manage_profiles list + list_cvs(cv_id=include_text=true) -> confirm active "
-    "profile and exact CV; pin via search_jobs(cv_id=..., role_domain=...) on one search_id; synonyms "
+    "profile and exact CV; pin via search_jobs(cv_id=..., role_domain=engineering_geology|data_engineering) "
+    "on one search_id; synonyms "
     "keep the pin, a different role starts a NEW search_id; current user constraints override config "
     "defaults. (2) Run synonym queries with the same search_id + context_window=1000000, page via "
     "next_cursor; then browser pass with THIS server's browser_* tools only for applicable browser/blocked "
@@ -633,15 +638,148 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
     from .cvmanager import index_cvs as _index_cvs
     from .cvmanager import pick_cvs_for_query as _pick_cvs
     from .cvmanager import recommend_cv as _recommend_cv
+    from . import cv_sync as cv_sync_mod
 
     profile_lock = asyncio.Lock()
+    cv_sync_lock = asyncio.Lock()
+    cv_sync_mem: dict[str, Any] = {
+        "profile_id": settings.profile_id,
+        "last_attempt": 0.0,
+        "last_result": None,
+        "last_trigger": None,
+    }
 
     async def _cv_fingerprint(conn) -> str:
         cur = await conn.execute(
-            "SELECT COUNT(*) AS cnt, MAX(indexed_at) AS latest FROM cvs WHERE COALESCE(doc_type,'cv')='cv'"
+            "SELECT COUNT(*) AS cnt, MAX(indexed_at) AS latest FROM cvs "
+            "WHERE COALESCE(doc_type,'cv')='cv' AND COALESCE(is_active,1)=1"
         )
         r = await cur.fetchone()
         return f"{r['cnt']}:{r['latest'] or ''}"
+
+    async def _run_cv_sync(trigger: str) -> dict[str, Any]:
+        """Run one Drive -> local -> index check under a process-wide lock."""
+        async with cv_sync_lock:
+            try:
+                result = await cv_sync_mod.sync_cvs_from_drive(settings, trigger=trigger)
+            except Exception as exc:  # noqa: BLE001 - never break the tool on sync failure
+                logger.warning("CV Drive sync failed: %s", exc)
+                result = {
+                    "enabled": True,
+                    "trigger": trigger,
+                    "documents": [],
+                    "updated": [],
+                    "unchanged": [],
+                    "failed": [],
+                    "warnings": [f"CV sync failed: {type(exc).__name__}: {str(exc)[:180]}"],
+                    "error": f"{type(exc).__name__}: {str(exc)[:180]}",
+                    "submission_ready": False,
+                }
+            cv_sync_mem.update({
+                "profile_id": settings.profile_id,
+                "last_attempt": time.monotonic(),
+                "last_result": result,
+                "last_trigger": trigger,
+            })
+            return result
+
+    async def _auto_sync_cvs(trigger: str, *, force: bool = False) -> dict[str, Any] | None:
+        """Automatic MCP-level freshness check.
+
+        - ``get_status`` starts a new task/session snapshot, so it always
+          performs the Drive check (even within the TTL).
+        - ``list_cvs`` (without a specific cv_id) and a new ``search_jobs``
+          (no search_id) also trigger a check when the previous check is older
+          than the short task-boundary window; a check already done by
+          get_status in the same startup burst is reused.
+        - ``start_application`` checks when the application stage begins;
+          repeated start/upload calls inside the same stage reuse the result.
+        - ``evaluate_jobs`` / ``browser_upload`` / paging reuse the TTL result.
+        """
+        cfg = dict(settings.cv_sync or {})
+        if not cfg.get("enabled") or not cv_sync_mod.configured_documents(settings):
+            return None
+        if not cfg.get("auto_check", True) and not force:
+            return None
+        if force or cv_sync_mem.get("profile_id") != settings.profile_id or cv_sync_mem.get("last_result") is None:
+            return await _run_cv_sync(trigger)
+
+        interval = float(cfg.get("min_interval_seconds", 300) or 0)
+        boundary = float(cfg.get("task_boundary_seconds", 20) or 0)
+        now = time.monotonic()
+        elapsed = now - float(cv_sync_mem.get("last_attempt") or 0)
+        last_trigger = cv_sync_mem.get("last_trigger")
+
+        run = False
+        if trigger == "get_status":
+            # New task/session start: always verify Google Drive.
+            run = True
+        elif trigger in ("list_cvs", "search_jobs"):
+            if last_trigger == "get_status" and elapsed < boundary:
+                run = False  # same startup burst; get_status just checked
+            elif elapsed >= boundary:
+                run = True  # likely a new task started with list/search
+            elif elapsed >= interval:
+                run = True
+            else:
+                run = False
+        elif trigger == "start_application":
+            if last_trigger == "start_application" and elapsed < interval:
+                run = False  # same application batch
+            elif last_trigger == "get_status" and elapsed < boundary:
+                run = False  # startup burst just checked
+            elif elapsed >= boundary:
+                run = True  # new independent application stage
+            else:
+                run = False
+        else:  # evaluate_jobs, browser_upload, other hooks
+            run = elapsed >= interval
+
+        if not run:
+            cached = dict(cv_sync_mem["last_result"])
+            cached["cached_check"] = True
+            cached["trigger"] = trigger
+            cv_sync_mem["last_result"] = cached
+            return cached
+        return await _run_cv_sync(trigger)
+
+    def _cv_sync_summary(result: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not result:
+            return None
+        if result.get("error") and not result.get("documents"):
+            return {
+                "enabled": result.get("enabled", True),
+                "trigger": result.get("trigger"),
+                "error": result.get("error"),
+                "warnings": result.get("warnings") or [],
+            }
+        return {
+            "trigger": result.get("trigger"),
+            "checked_at": result.get("checked_at"),
+            "updated": result.get("updated") or [],
+            "unchanged": result.get("unchanged") or [],
+            "restored": result.get("restored") or [],
+            "repaired": result.get("repaired") or [],
+            "failed": result.get("failed") or [],
+            "files_written": result.get("files_written", 0),
+            "reindexed": result.get("reindexed", 0),
+            "index_stale": bool(result.get("index_stale")),
+            "all_checksums_match": result.get("all_checksums_match"),
+            "submission_ready": result.get("submission_ready"),
+            "cached_check": bool(result.get("cached_check")),
+            "warnings": result.get("warnings") or [],
+            "documents": [
+                {
+                    k: d.get(k)
+                    for k in (
+                        "track", "filename", "status", "checksum_match", "local_sha256",
+                        "cloud_sha256", "drive_version", "trusted", "cloud_fresh",
+                        "used_cached", "submission_ready", "warning", "error",
+                    )
+                }
+                for d in (result.get("documents") or [])
+            ],
+        }
 
     async def _evaluate_and_store_cards(
         conn,
@@ -1133,6 +1271,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "active_profile": settings.profile_id,
                 }
             settings.activate_from(persisted)
+            cv_sync_mem.update({
+                "profile_id": settings.profile_id,
+                "last_attempt": 0.0,
+                "last_result": None,
+                "last_trigger": None,
+            })
             configure_logging(settings)
             async with db.connect(settings.db_path) as conn:
                 await db.ensure_seed_blocklist(conn, settings)
@@ -1154,15 +1298,22 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
     async def get_status() -> dict:
         """Health/config snapshot + concise source_plan (built-in vs browser
         sources, readiness, fallback paths). Call first in a session."""
+        await _auto_sync_cvs("get_status")
         async with db.connect(settings.db_path) as conn:
             jobs = await db.count_rows(conn, "jobs")
             apps = await db.count_rows(conn, "applications")
-            cvs = await db.count_rows(conn, "cvs")
+            cvs_total = await db.count_rows(conn, "cvs")
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM cvs WHERE COALESCE(is_active,1)=1"
+            )
+            cvs = (await cur.fetchone())["cnt"]
             searches = await db.count_rows(conn, "searches")
             cur = await conn.execute(
-                "SELECT COALESCE(doc_type,'cv') AS dt, COUNT(*) AS cnt FROM cvs GROUP BY dt"
+                "SELECT COALESCE(doc_type,'cv') AS dt, COUNT(*) AS cnt FROM cvs "
+                "WHERE COALESCE(is_active,1)=1 GROUP BY dt"
             )
             doc_counts = {r["dt"]: r["cnt"] for r in await cur.fetchall()}
+            sync_states = await db.list_cv_sync_states(conn)
 
         providers = {}
         source_plan = []
@@ -1227,6 +1378,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             },
             "database": {
                 "jobs": jobs, "applications": apps, "cvs": cvs,
+                "cvs_total": cvs_total, "cvs_archived": max(0, cvs_total - cvs),
                 "doc_types": doc_counts, "searches": searches,
                 "path": str(settings.db_path),
             },
@@ -1234,9 +1386,34 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "source_plan": source_plan,
             "browser_only_sources": BROWSER_ONLY_NOTES,
             "cv_storage": {
-                "mode": "local_manual",
+                "mode": "google_drive_sync" if (settings.cv_sync or {}).get("enabled") else "local_manual",
                 "directory": str(settings.cv_dir),
                 "extensions": [".docx", ".pdf", ".doc"],
+                "cv_sync": {
+                    "enabled": bool((settings.cv_sync or {}).get("enabled")),
+                    "auto_check": bool((settings.cv_sync or {}).get("auto_check", True)),
+                    "documents": [
+                        {
+                            "track": d.get("track"),
+                            "filename": d.get("filename"),
+                            "drive_file_id": d.get("drive_file_id"),
+                        }
+                        for d in cv_sync_mod.configured_documents(settings)
+                    ],
+                    "last_check": _cv_sync_summary(cv_sync_mem.get("last_result")),
+                    "states": [
+                        {
+                            k: s.get(k)
+                            for k in (
+                                "doc_key", "track", "filename", "drive_file_id", "sha256",
+                                "drive_version", "source", "cloud_fresh", "trusted",
+                                "last_checked_at", "last_verified_at", "last_synced_at",
+                                "last_status", "last_error",
+                            )
+                        }
+                        for s in sync_states
+                    ],
+                },
             },
             "playwright": pw,
             "browser_profile": str(settings.browser_profile_dir),
@@ -1693,6 +1870,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             return _budgeted_result(result)
 
         response_policy = _resolve_response_policy(response_profile, context_window, limit)
+        # A brand-new search starts a new task: check the two Drive CVs first.
+        # Synonyms reuse search_id and pagination returns above, so the check is
+        # not repeated on every query/tool call.
+        if not search_id:
+            await _auto_sync_cvs("search_jobs")
         from .cvmanager import normalize_domain as _norm_domain
 
         # Pin/verify CV & role domain when merging into an existing search_id.
@@ -1736,6 +1918,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 return _error_payload(
                     "not_a_cv", f"document {doc['filename']} is '{doc.get('doc_type')}', not a CV",
                     next_action="choose a confirmed doc_type='cv' document via list_cvs()",
+                )
+            if int(doc.get("is_active") if doc.get("is_active") is not None else 1) != 1:
+                return _error_payload(
+                    "inactive_cv_id",
+                    f"CV {doc['filename']} is archived/inactive and cannot be used for a new search/application",
+                    next_action="call list_cvs() and use one of the two active canonical CVs",
                 )
 
         params_kwargs: dict[str, Any] = {}
@@ -2591,17 +2779,28 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         cv_id: str | None = None,
         include_text: bool = False,
         include_non_cv: bool = False,
+        include_inactive: bool = False,
     ) -> dict:
         """List indexed documents for the active profile.
 
-        By default returns ONLY confirmed `doc_type='cv'` documents (plus a
-        summary count of cover letters / supporting statements / certificates).
-        Pass `cv_id` with `include_text=true` to read the FULL text of one CV."""
+        By default returns ONLY active confirmed `doc_type='cv'` documents — with
+        the canonical Drive sync configured there are exactly two: Engineering
+        Geology and Data Engineering. Pass `cv_id` with `include_text=true` to
+        read the FULL text of one CV."""
+        await _auto_sync_cvs("list_cvs")
         async with db.connect(settings.db_path) as conn:
             if cv_id:
                 doc = await db.get_cv(conn, cv_id)
                 if not doc:
                     return {"error": f"unknown cv_id {cv_id}"}
+                is_active = int(doc.get("is_active") if doc.get("is_active") is not None else 1) == 1
+                if not is_active and not include_inactive:
+                    return {
+                        "error": f"cv_id {cv_id} is archived/inactive and cannot be selected for new work",
+                        "code": "inactive_cv_id",
+                        "note": "call list_cvs() to use one of the two active canonical CVs",
+                    }
+                state = await db.get_cv_sync_state_by_filename(conn, doc["filename"])
                 out = {
                     "active_profile": settings.profile_id,
                     "cv": {
@@ -2614,13 +2813,21 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         "language": doc.get("language"),
                         "indexed_at": doc.get("indexed_at"),
                         "text_preview": doc.get("text_preview"),
+                        "sha256": doc.get("sha256"),
+                        "size": doc.get("size"),
+                        "is_active": is_active,
+                        "version": (state or {}).get("drive_version") or doc.get("sha256"),
+                        "drive_file_id": (state or {}).get("drive_file_id"),
+                        "sync_status": (state or {}).get("last_status"),
                     },
                 }
                 if include_text:
                     out["cv"]["full_text"] = doc.get("full_text") or ""
                 return out
 
-            all_docs = await db.list_cvs(conn, include_non_cv=True)
+            all_docs = await db.list_cvs(
+                conn, include_non_cv=True, include_inactive=include_inactive
+            )
             cvs_only = [d for d in all_docs if (d.get("doc_type") or "cv") == "cv"]
             non_cv_counts: dict[str, int] = {}
             for d in all_docs:
@@ -2642,6 +2849,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "cv_count": len(cvs_only),
                 "excluded_non_cv_counts": non_cv_counts or None,
                 "recommendations_for_job": recs or None,
+                "cv_sync": _cv_sync_summary(cv_sync_mem.get("last_result"))
+                if (settings.cv_sync or {}).get("enabled") else None,
                 "note": "Read one CV completely via list_cvs(cv_id='<id>', include_text=true)",
             }
 
@@ -2650,15 +2859,23 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         force: bool = False,
         doc_type_overrides: dict[str, str] | None = None,
     ) -> dict:
-        """Index CV files from the active profile's cv_dir and classify doc_type.
-        Optionally pass `doc_type_overrides={filename_or_id: 'cv'|'cover_letter'|'supporting_statement'|'certificate'|'unknown'}`."""
+        """Refresh the two CVs from public Google Drive (if configured), reindex
+        stale entries and classify doc_type. Existing local-only configurations
+        keep the local_manual behaviour. Optionally pass
+        `doc_type_overrides={filename_or_id: 'cv'|'cover_letter'|'supporting_statement'|'certificate'|'unknown'}`."""
+        drive_result = None
+        if (settings.cv_sync or {}).get("enabled") and cv_sync_mod.configured_documents(settings):
+            drive_result = await _run_cv_sync("sync_cvs")
         result = await _index_cvs(settings, force=force, doc_type_overrides=doc_type_overrides)
-        return {
+        out = {
             "active_profile": settings.profile_id,
             "cv_dir": str(settings.cv_dir),
-            "storage": "local_manual",
+            "storage": "google_drive_sync" if drive_result is not None else "local_manual",
             **result,
         }
+        if drive_result is not None:
+            out["sync"] = _cv_sync_summary(drive_result)
+        return out
 
     # ------------------------------------------------------------- apply ----
     @mcp.tool()
@@ -2671,6 +2888,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         """Begin applying to a job (requires explicit user_confirmed=true for THIS
         vacancy; refuses double-apply on confirmed applications; allows updating
         `cv_id` on an existing draft without creating a second application)."""
+        # A new application stage starts here: verify the two Drive CVs first.
+        await _auto_sync_cvs("start_application")
         async with db.connect(settings.db_path) as conn:
             result = await tracker_mod.start_application(
                 conn, settings, job_id, cv_id, notes, user_confirmed=user_confirmed
@@ -2733,6 +2952,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             if current is None:
                 return {"ok": False, "code": "unknown_application_id",
                         "error": f"unknown application_id {application_id}"}
+            hist_submitted = current.get("status") in ("submitted", "interview", "offer")
             for key, cv_value in (("cv_id", cv_id), ("actual_cv_id", actual_cv_id)):
                 if not cv_value:
                     continue
@@ -2743,6 +2963,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 if (doc.get("doc_type") or "cv") != "cv":
                     return {"ok": False, "code": "not_a_cv",
                             "error": f"document {doc['filename']} is '{doc.get('doc_type')}', not a CV"}
+                is_active = int(doc.get("is_active") if doc.get("is_active") is not None else 1) == 1
+                if not is_active and not (key == "actual_cv_id" and hist_submitted):
+                    return {"ok": False, "code": "inactive_cv_id",
+                            "error": f"{key} {cv_value} ({doc['filename']}) is archived/inactive and cannot be used for a new application"}
                 if key == "actual_cv_id" and not actual_cv_filename:
                     actual_cv_filename = doc["filename"]
             job = await db.get_job(conn, current["job_id"])
@@ -2765,6 +2989,18 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 }
 
             if status_norm == "submitted":
+                if not hist_submitted and actual_cv_id:
+                    _actual_doc = await db.get_cv(conn, actual_cv_id)
+                    if _actual_doc is not None:
+                        _cv_ok, _cv_err = await cv_sync_mod.validate_cv_for_submission(
+                            settings, conn, _actual_doc
+                        )
+                        if not _cv_ok:
+                            return {
+                                "ok": False,
+                                "code": "cv_not_ready",
+                                "error": _cv_err,
+                            }
                 val = await submission_mod.validate_submission(
                     conn, current, job,
                     user_confirmed=user_confirmed,
@@ -2776,6 +3012,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     actual_cv_id=actual_cv_id,
                     actual_cv_filename=actual_cv_filename,
                     portal_status=portal_status,
+                    allow_inactive=current.get("status") in ("submitted", "interview", "offer"),
                 )
                 decision = val.get("decision")
 
@@ -2872,6 +3109,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                             cv_id=cv_id,
                             actual_cv_id=cv_meta.get("id"),
                             actual_cv_filename=cv_meta.get("filename"),
+                            actual_cv_sha256=cv_meta.get("sha256"),
+                            actual_cv_version=cv_meta.get("version"),
                         )
                     except ValueError as exc:
                         return {"ok": False, "code": "invalid_status", "error": str(exc)}
@@ -2902,6 +3141,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                             cover_letter=cover_letter, evidence=ev_in, cv_id=cv_id,
                             actual_cv_id=cv_meta.get("id"),
                             actual_cv_filename=cv_meta.get("filename"),
+                            actual_cv_sha256=cv_meta.get("sha256"),
+                            actual_cv_version=cv_meta.get("version"),
                         )
                     except ValueError as exc:
                         return {"ok": False, "code": "invalid_status", "error": str(exc)}
@@ -2951,6 +3192,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "confirmation_class": val.get("confirmation_class"),
                     "actual_cv_id": cv_meta["id"],
                     "actual_cv_filename": cv_meta["filename"],
+                    "actual_cv_sha256": cv_meta.get("sha256"),
+                    "actual_cv_version": cv_meta.get("version"),
+                    "actual_cv_drive_file_id": cv_meta.get("drive_file_id"),
                     "idempotency_key": idempotency_key,
                     "recorded_at": now_iso(),
                 }
@@ -2978,6 +3222,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         conn, application_id, status="submitted", notes=notes,
                         cover_letter=cover_letter, evidence=ev_in, cv_id=cv_id,
                         actual_cv_id=cv_meta["id"], actual_cv_filename=cv_meta["filename"],
+                        actual_cv_sha256=cv_meta.get("sha256"),
+                        actual_cv_version=cv_meta.get("version"),
                     )
                 except ValueError as exc:
                     return {"ok": False, "code": "invalid_status", "error": str(exc)}
@@ -3082,6 +3328,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "cv_id": a.get("cv_id"),
                     "actual_cv_id": a.get("actual_cv_id"),
                     "actual_cv_filename": a.get("actual_cv_filename"),
+                    "actual_cv_sha256": a.get("actual_cv_sha256"),
+                    "actual_cv_version": a.get("actual_cv_version"),
                     "job_title": a.get("job_title"),
                     "company": a.get("company"),
                     "job_url": a.get("job_url"),
@@ -3311,6 +3559,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 _render_evaluation_page(snapshot, offset, eval_id, reused=True, include_details=include_details)
             )
 
+        await _auto_sync_cvs("evaluate_jobs")
         if not job_ids and not search_id:
             return _error_payload("no_jobs", "pass job_ids and/or search_id",
                                   next_action="call search_jobs first, then evaluate_jobs(job_ids=[...]) or evaluate_jobs(search_id=...)")
@@ -3387,6 +3636,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 if (chosen_doc.get("doc_type") or "cv") != "cv":
                     return _error_payload("not_a_cv", f"{chosen_doc['filename']} is {chosen_doc.get('doc_type')}, not a CV",
                                           next_action="choose a doc_type='cv' document")
+                if int(chosen_doc.get("is_active") if chosen_doc.get("is_active") is not None else 1) != 1:
+                    return _error_payload(
+                        "inactive_cv_id",
+                        f"CV {chosen_doc['filename']} is archived/inactive and cannot be used for new work",
+                        next_action="start a NEW search/evaluation with one of the two active CVs from list_cvs()",
+                    )
                 cv_filename = chosen_doc.get("filename")
                 cv_text = chosen_doc.get("full_text") or ""
                 cv_source = "pinned_search_id" if chosen_cv_id == pin_cv_id and pin_cv_id else "explicit_cv_id"
@@ -3836,6 +4091,23 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         size, sha256, input_files, input_ref, frame_url}. Refuses directories,
         unsupported/empty/too-large files and files outside cv_dir/data_dir.
         On failure returns a diagnosable error + next_action."""
+        from pathlib import Path as _Path
+
+        if (settings.cv_sync or {}).get("enabled") and _Path(file_path).name in {
+            d["filename"] for d in cv_sync_mod.configured_documents(settings)
+        }:
+            # Uploading a canonical CV is an application-stage boundary: verify
+            # the local copy is current before attaching it.
+            await _auto_sync_cvs("browser_upload")
+            async with db.connect(settings.db_path) as uconn:
+                ok_up, err_up = await cv_sync_mod.validate_cv_upload(settings, uconn, file_path)
+            if not ok_up:
+                return {
+                    "ok": False,
+                    "error": err_up,
+                    "code": "cv_not_verified",
+                    "next_action": "call sync_cvs() when Google Drive is reachable, then retry the upload once",
+                }
         try:
             return await get_session(settings).upload(n, file_path)
         except Exception as exc:  # noqa: BLE001

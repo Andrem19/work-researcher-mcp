@@ -2,6 +2,61 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.5.0] - 2026-12-24
+
+### Added
+- **Two canonical CVs + automatic public Google Drive sync.** `[cv_sync]`
+  (profile-scoped) pins exactly two documents by fixed Drive file ID and local
+  filename: Engineering Geology and Data Engineering. Each check uses
+  unauthenticated direct download into memory (no OAuth, API key, token store,
+  cookies, cron or background process), validates a real DOCX archive (HTML
+  pages rejected), compares SHA-256 with local files, atomically replaces only
+  changed/missing/corrupt files via temp file + fsync + verification, and
+  reindexes only stale SQLite entries. Unchanged checksums cause zero file
+  writes and zero reindexing.
+- MCP-level automatic freshness check on `get_status`, `list_cvs`, a new
+  `search_jobs` task (not synonyms/pagination), `evaluate_jobs`,
+  `start_application` and a canonical CV `browser_upload`, TTL-guarded by
+  `min_interval_seconds`; `sync_cvs` forces a manual check. Restarting the MCP
+  re-checks cleanly.
+- Failure safety: Drive unavailable → last verified local copy with a warning;
+  missing/corrupt local CV with Drive unavailable → CV unavailable and
+  applications refused (`cv_not_ready`); failed atomic update keeps the
+  previous working file and blocks submission until updated.
+- SQLite `cv_sync_state` (last checksum/version/status) and `cv_versions`
+  (every indexed checksum with first_seen/retired timestamps). Active `cvs`
+  rows gain `is_active`/`archived_at`; history-referenced old CV rows are
+  archived instead of deleted, and archived CVs cannot be listed/selected/
+  searched/uploaded for new applications.
+- Application records now store `actual_cv_sha256` and `actual_cv_version`
+  (Drive `Last-Modified` when available) alongside `actual_cv_id` and
+  `actual_cv_filename`; `start_application` plan exposes CV checksum/version/
+  Drive ID. `list_applications` returns the new fields.
+- Two search tracks: Engineering Geology CV for Engineering Geology,
+  Geotechnical Engineering, Geo-Environmental Engineering, Ground Investigation,
+  Environmental Geoscience, Geophysics and adjacent roles; Data Engineering CV
+  for Data Engineering, Software Engineering, Data Analytics, Geospatial Data
+  Engineering, GIS, Backend Development, Database Engineering, Data & Systems
+  Engineering, Automation and adjacent IT roles. CV selection matches role
+  track first, then real CV text; general requests without a direction use
+  both tracks with separate `search_id`s.
+- `scripts/consolidate_cvs.py` (dry-run by default, `--apply`) performs the
+  one-time backup outside `CV_collection/`, cleanup, two-CV sync, reindex and
+  history/checksum verification. New CLI command `work-researcher sync-cvs`;
+  `doctor` reports active CVs and sync state.
+
+### Tests
+- `tests/test_cv_drive_sync.py` (42 tests): initial sync, unchanged repeat
+  (0 writes/0 reindex), one/both CV changed, deleted/corrupt local repair,
+  stale index repair without file rewrite, Drive unavailable verified fallback
+  and untracked local refusal, HTTP/HTML/download errors, failed atomic replace
+  preserves previous file, MCP restart, TTL guard, same-MCP new-task change
+  detection (get_status without waiting for TTL), Windows<->Linux cv_dir move
+  preserving CV IDs without duplicates, two-track selection (including
+  adjacent roles), exactly-two active CVs, archived CV refusal and application
+  history/checksum preservation, recorded CV checksum/version.
+- Full suite 179 passed on Windows and WSL Linux (same revision).
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

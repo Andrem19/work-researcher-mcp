@@ -22,16 +22,32 @@ provider_timeout_s = 30
 # "training" — course marketing dressed as jobs). Real paid apprenticeships stay.
 exclude_training_offers = true
 
-# Saved searches: used as search_jobs(profile="..."), extendable in chat.
-[search.profiles.data_analytics]
-query = "Data Analyst"
-alt_queries = ["Data Analytics"]
+# Saved searches: one per canonical CV track (two active CVs only).
+# Used as search_jobs(profile="..."), extendable in chat.
+[search.profiles.engineering_geology]
+query = "Engineering Geologist"
+alt_queries = [
+  "Geotechnical Engineer",
+  "Graduate Geotechnical Engineer",
+  "Geo-Environmental Engineer",
+  "Ground Investigation",
+  "Environmental Geoscience",
+  "Geophysicist",
+]
 location = "UK"
-max_days_old = 7
+max_days_old = 14
 
-[search.profiles.field_geologist]
-query = "Field Geologist"
-alt_queries = ["Geologist Engineer", "Engineering Geologist", "Geotechnical Engineer"]
+[search.profiles.data_engineering]
+query = "Data Engineer"
+alt_queries = [
+  "Software Engineer",
+  "Data Analyst",
+  "GIS Developer",
+  "Geospatial Data Engineer",
+  "Backend Developer",
+  "Database Engineer",
+  "Automation Engineer",
+]
 location = "UK"
 max_days_old = 14
 
@@ -119,7 +135,32 @@ display_name = "Primary candidate"
 inherit_legacy = true
 data_dir = "data"
 cv_dir = "CV_collection"
-instructions = "Use only this candidate's data, CVs and authenticated accounts."
+instructions = "Use only this candidate's data, two canonical CVs and authenticated accounts."
+
+# Optional one-way CV sync from PUBLIC Google Drive links (no OAuth, API key,
+# token store, cron or background process). The MCP checks both DOCX files at
+# the start of a new task and before a new application stage: public direct
+# download into memory, DOCX integrity check, SHA-256 compare, atomic replace
+# and SQLite reindex only when a file changed/missing/corrupt or the index is
+# stale. Fixed Drive file IDs are used (never filename search).
+#
+# [profiles.primary.cv_sync]
+# enabled = true
+# auto_check = true
+# min_interval_seconds = 300
+# task_boundary_seconds = 20
+# timeout_seconds = 20
+# download_url_template = "https://drive.google.com/uc?export=download&id={file_id}"
+#
+# [[profiles.primary.cv_sync.documents]]
+# track = "engineering_geology"
+# filename = "Candidate_CV_Engineering_Geology.docx"
+# drive_file_id = "<fixed-google-drive-file-id>"
+#
+# [[profiles.primary.cv_sync.documents]]
+# track = "data_engineering"
+# filename = "Candidate_CV_Data_Engineering.docx"
+# drive_file_id = "<fixed-google-drive-file-id>"
 
 # To add another fully isolated person, copy/uncomment and fill this pattern:
 # [profiles.partner]

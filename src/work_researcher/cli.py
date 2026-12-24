@@ -34,6 +34,7 @@ async def cmd_serve(args) -> int:
 async def cmd_doctor(args) -> int:
     from . import persistence as db
     from .config import ensure_dirs, load_settings
+    from .cv_sync import configured_documents
 
     settings = load_settings()
     ensure_dirs(settings)
@@ -48,10 +49,27 @@ async def cmd_doctor(args) -> int:
         report["jobs"] = await db.count_rows(conn, "jobs")
         report["applications"] = await db.count_rows(conn, "applications")
         report["cvs"] = await db.count_rows(conn, "cvs")
+        cur = await conn.execute(
+            "SELECT COUNT(*) AS c FROM cvs WHERE COALESCE(is_active,1)=1"
+        )
+        report["cvs_active"] = (await cur.fetchone())["c"]
+        report["cv_states"] = await db.list_cv_sync_states(conn)
     report["cv_storage"] = {
-        "mode": "local_manual",
+        "mode": "google_drive_sync" if (settings.cv_sync or {}).get("enabled") else "local_manual",
         "directory": str(settings.cv_dir),
-        "instruction": "Copy CV files here and run work-researcher index-cvs",
+        "cv_sync_documents": [
+            {
+                "track": d.get("track"),
+                "filename": d.get("filename"),
+                "drive_file_id": d.get("drive_file_id"),
+            }
+            for d in configured_documents(settings)
+        ],
+        "instruction": (
+            "CVs sync automatically from public Google Drive before each task/new application stage"
+            if (settings.cv_sync or {}).get("enabled")
+            else "Copy CV files here and run work-researcher index-cvs"
+        ),
     }
     for name in ("totaljobs", "reed", "adzuna", "jooble", "earthworks", "findajob"):
         report[f"provider.{name}"] = {
@@ -126,6 +144,18 @@ async def cmd_index_cvs(args) -> int:
     ensure_dirs(settings)
     _print(await index_cvs(settings, force=args.force))
     return 0
+
+
+async def cmd_sync_cvs(args) -> int:
+    """Manual one-shot Drive -> local sync (the MCP also runs it automatically)."""
+    from .config import ensure_dirs, load_settings
+    from .cv_sync import sync_cvs_from_drive
+
+    settings = load_settings()
+    ensure_dirs(settings)
+    result = await sync_cvs_from_drive(settings, trigger="cli_sync_cvs")
+    _print(result)
+    return 0 if result.get("submission_ready", True) and not result.get("failed") else 1
 
 
 async def cmd_selftest(args) -> int:
@@ -271,6 +301,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("index-cvs", help="Scan the active profile's CV directory")
     sp.add_argument("--force", action="store_true")
     sp.set_defaults(func=cmd_index_cvs)
+
+    sub.add_parser(
+        "sync-cvs",
+        help="One-shot public Google Drive -> local CV sync + index check",
+    ).set_defaults(func=cmd_sync_cvs)
 
     sub.add_parser("selftest", help="In-process smoke test").set_defaults(func=cmd_selftest)
     sub.add_parser("profiles", help="List candidate profiles and the active one") \

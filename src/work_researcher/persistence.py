@@ -119,8 +119,41 @@ CREATE TABLE IF NOT EXISTS cvs (
     doc_type TEXT DEFAULT 'cv',
     purpose TEXT,
     doc_type_manual INTEGER DEFAULT 0,
-    indexed_at TEXT NOT NULL
+    indexed_at TEXT NOT NULL,
+    is_active INTEGER DEFAULT 1,
+    archived_at TEXT
 );
+CREATE TABLE IF NOT EXISTS cv_sync_state (
+    doc_key TEXT PRIMARY KEY,
+    track TEXT,
+    filename TEXT NOT NULL,
+    drive_file_id TEXT,
+    sha256 TEXT,
+    size INTEGER,
+    drive_version TEXT,
+    source TEXT,
+    cloud_fresh INTEGER DEFAULT 0,
+    trusted INTEGER DEFAULT 0,
+    last_checked_at TEXT,
+    last_verified_at TEXT,
+    last_synced_at TEXT,
+    last_status TEXT,
+    last_error TEXT
+);
+CREATE TABLE IF NOT EXISTS cv_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cv_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size INTEGER,
+    drive_version TEXT,
+    doc_type TEXT,
+    purpose TEXT,
+    source TEXT,
+    first_seen_at TEXT NOT NULL,
+    retired_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cv_versions_cv ON cv_versions(cv_id, sha256);
 CREATE TABLE IF NOT EXISTS observations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     observed_at TEXT NOT NULL,
@@ -166,8 +199,12 @@ _MIGRATION_COLUMNS: list[tuple[str, str, str]] = [
     ("cvs", "doc_type", "TEXT DEFAULT 'cv'"),
     ("cvs", "purpose", "TEXT"),
     ("cvs", "doc_type_manual", "INTEGER DEFAULT 0"),
+    ("cvs", "is_active", "INTEGER DEFAULT 1"),
+    ("cvs", "archived_at", "TEXT"),
     ("applications", "actual_cv_id", "TEXT"),
     ("applications", "actual_cv_filename", "TEXT"),
+    ("applications", "actual_cv_sha256", "TEXT"),
+    ("applications", "actual_cv_version", "TEXT"),
     ("search_results", "is_new", "INTEGER DEFAULT 0"),
     ("search_results", "novelty", "TEXT"),
 ]
@@ -1132,7 +1169,9 @@ async def update_application(conn: aiosqlite.Connection, app_id: str,
                               evidence: dict | None = None,
                               cv_id: str | None = None,
                               actual_cv_id: str | None = None,
-                              actual_cv_filename: str | None = None) -> dict | None:
+                              actual_cv_filename: str | None = None,
+                              actual_cv_sha256: str | None = None,
+                              actual_cv_version: str | None = None) -> dict | None:
     cur = await conn.execute("SELECT * FROM applications WHERE id=?", (app_id,))
     row = await cur.fetchone()
     if row is None:
@@ -1156,6 +1195,12 @@ async def update_application(conn: aiosqlite.Connection, app_id: str,
     if actual_cv_filename is not None:
         sets.append("actual_cv_filename=?")
         vals.append(actual_cv_filename)
+    if actual_cv_sha256 is not None:
+        sets.append("actual_cv_sha256=?")
+        vals.append(actual_cv_sha256)
+    if actual_cv_version is not None:
+        sets.append("actual_cv_version=?")
+        vals.append(actual_cv_version)
     if notes is not None:
         sets.append("notes=?")
         vals.append(notes)
@@ -1216,11 +1261,14 @@ async def get_application(conn: aiosqlite.Connection,
 # ----------------------------------------------------------------- cvs ----
 async def upsert_cv(conn: aiosqlite.Connection, rec: dict) -> str:
     cv_id = rec.get("id") or new_id("cv")
+    is_active = int(rec.get("is_active", 1) if rec.get("is_active") is not None else 1)
+    archived_at = rec.get("archived_at") if not is_active else None
     await conn.execute(
         """INSERT INTO cvs (id, filename, path, sha256, size, mtime,
                             text_preview, full_text, tags, language,
-                            name_guess, indexed_at, doc_type, purpose, doc_type_manual)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            name_guess, indexed_at, doc_type, purpose, doc_type_manual,
+                            is_active, archived_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(path) DO UPDATE SET
                filename=excluded.filename, sha256=excluded.sha256, size=excluded.size,
                mtime=excluded.mtime,
@@ -1230,23 +1278,35 @@ async def upsert_cv(conn: aiosqlite.Connection, rec: dict) -> str:
                doc_type=CASE WHEN cvs.doc_type_manual=1 AND excluded.doc_type_manual=0
                              THEN cvs.doc_type ELSE excluded.doc_type END,
                purpose=excluded.purpose,
-               doc_type_manual=CASE WHEN excluded.doc_type_manual=1 THEN 1 ELSE cvs.doc_type_manual END""",
+               doc_type_manual=CASE WHEN excluded.doc_type_manual=1 THEN 1 ELSE cvs.doc_type_manual END,
+               is_active=excluded.is_active, archived_at=excluded.archived_at""",
         (cv_id, rec["filename"], rec["path"], rec.get("sha256"), rec.get("size"),
          rec.get("mtime"), rec.get("text_preview"), rec.get("full_text"),
          rec.get("tags"), rec.get("language"), rec.get("name_guess"), now_iso(),
-         rec.get("doc_type") or "cv", rec.get("purpose"), int(rec.get("doc_type_manual") or 0)),
+         rec.get("doc_type") or "cv", rec.get("purpose"), int(rec.get("doc_type_manual") or 0),
+         is_active, archived_at),
     )
     return cv_id
 
 
-async def list_cvs(conn: aiosqlite.Connection, include_non_cv: bool = True) -> list[dict]:
+async def list_cvs(
+    conn: aiosqlite.Connection,
+    include_non_cv: bool = True,
+    include_inactive: bool = False,
+) -> list[dict]:
     sql = (
         "SELECT id, filename, path, sha256, size, mtime, text_preview, tags, "
         "language, name_guess, indexed_at, COALESCE(doc_type, 'cv') AS doc_type, "
-        "purpose, COALESCE(doc_type_manual, 0) AS doc_type_manual FROM cvs"
+        "purpose, COALESCE(doc_type_manual, 0) AS doc_type_manual, "
+        "COALESCE(is_active, 1) AS is_active, archived_at FROM cvs"
     )
+    clauses: list[str] = []
     if not include_non_cv:
-        sql += " WHERE COALESCE(doc_type, 'cv') = 'cv'"
+        clauses.append("COALESCE(doc_type, 'cv') = 'cv'")
+    if not include_inactive:
+        clauses.append("COALESCE(is_active, 1) = 1")
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
     sql += " ORDER BY filename"
     cur = await conn.execute(sql)
     rows = []
@@ -1261,6 +1321,97 @@ async def get_cv(conn: aiosqlite.Connection, cv_id: str) -> dict | None:
     cur = await conn.execute("SELECT * FROM cvs WHERE id=? OR path=?", (cv_id, cv_id))
     row = await cur.fetchone()
     return dict(row) if row else None
+
+
+async def get_cv_sync_state(conn: aiosqlite.Connection, doc_key: str) -> dict | None:
+    cur = await conn.execute(
+        "SELECT * FROM cv_sync_state WHERE doc_key=? OR track=? OR filename=?",
+        (doc_key, doc_key, doc_key),
+    )
+    row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def get_cv_sync_state_by_filename(conn: aiosqlite.Connection,
+                                        filename: str) -> dict | None:
+    cur = await conn.execute(
+        "SELECT * FROM cv_sync_state WHERE filename=? ORDER BY last_checked_at DESC LIMIT 1",
+        (filename,),
+    )
+    row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def list_cv_sync_states(conn: aiosqlite.Connection) -> list[dict]:
+    cur = await conn.execute("SELECT * FROM cv_sync_state ORDER BY doc_key")
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def record_cv_version(conn: aiosqlite.Connection, rec: dict) -> None:
+    """Keep every CV content checksum ever indexed (history preservation).
+
+    The active cvs row keeps the current sha256; superseded checksums remain
+    here with first_seen_at/retired_at so historical application evidence and
+    previously submitted CV versions are auditable.
+    """
+    sha = rec.get("sha256")
+    cv_id = rec.get("cv_id")
+    if not sha or not cv_id:
+        return
+    cur = await conn.execute(
+        "SELECT id, sha256, retired_at FROM cv_versions WHERE cv_id=? ORDER BY id DESC",
+        (cv_id,),
+    )
+    rows = await cur.fetchall()
+    if rows and rows[0]["sha256"] == sha and rows[0]["retired_at"] is None:
+        return
+    now = now_iso()
+    if rows:
+        await conn.execute(
+            "UPDATE cv_versions SET retired_at=? WHERE cv_id=? AND retired_at IS NULL",
+            (now, cv_id),
+        )
+    await conn.execute(
+        """INSERT INTO cv_versions (cv_id, filename, sha256, size, drive_version,
+                                    doc_type, purpose, source, first_seen_at)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (cv_id, rec.get("filename"), sha, rec.get("size"), rec.get("drive_version"),
+         rec.get("doc_type"), rec.get("purpose"), rec.get("source") or "index", now),
+    )
+
+
+async def list_cv_versions(conn: aiosqlite.Connection, cv_id: str | None = None) -> list[dict]:
+    if cv_id:
+        cur = await conn.execute(
+            "SELECT * FROM cv_versions WHERE cv_id=? ORDER BY id", (cv_id,)
+        )
+    else:
+        cur = await conn.execute("SELECT * FROM cv_versions ORDER BY id")
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def upsert_cv_sync_state(conn: aiosqlite.Connection, rec: dict) -> None:
+    await conn.execute(
+        """INSERT INTO cv_sync_state (doc_key, track, filename, drive_file_id, sha256, size,
+                                      drive_version, source, cloud_fresh, trusted,
+                                      last_checked_at, last_verified_at, last_synced_at,
+                                      last_status, last_error)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(doc_key) DO UPDATE SET
+               track=excluded.track, filename=excluded.filename,
+               drive_file_id=excluded.drive_file_id, sha256=excluded.sha256,
+               size=excluded.size, drive_version=excluded.drive_version,
+               source=excluded.source, cloud_fresh=excluded.cloud_fresh,
+               trusted=excluded.trusted, last_checked_at=excluded.last_checked_at,
+               last_verified_at=excluded.last_verified_at,
+               last_synced_at=excluded.last_synced_at,
+               last_status=excluded.last_status, last_error=excluded.last_error""",
+        (rec["doc_key"], rec.get("track"), rec["filename"], rec.get("drive_file_id"),
+         rec.get("sha256"), rec.get("size"), rec.get("drive_version"), rec.get("source"),
+         int(bool(rec.get("cloud_fresh"))), int(bool(rec.get("trusted"))),
+         rec.get("last_checked_at"), rec.get("last_verified_at"),
+         rec.get("last_synced_at"), rec.get("last_status"), rec.get("last_error")),
+    )
 
 
 # --------------------------------------------------------- observations ----
