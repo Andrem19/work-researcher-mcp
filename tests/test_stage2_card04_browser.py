@@ -137,7 +137,9 @@ async def test_job_extraction_jsonld_and_cards_in_one_call(env) -> None:
             schema = t.input_schema if hasattr(t, "input_schema") else t.inputSchema
             extract_schema = schema["properties"]["extract"]
             assert "jobs" in json.dumps(extract_schema)
-        assert "JSON object" in (next(t for t in tools if t.name == "browser_eval").description or "")
+        ev_desc = next(t for t in tools if t.name == "browser_eval").description or ""
+        assert "Call this tool directly" in ev_desc
+        assert "DeferredToolCall" not in ev_desc
         out = os.environ.get("CARD04_EXTRACT_METRICS_PATH")
         if out:
             Path(out).write_text(json.dumps(metrics, indent=2), encoding="utf-8")

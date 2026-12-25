@@ -112,6 +112,14 @@ DEFAULTS: dict = {
         "download_url_template": "https://drive.google.com/uc?export=download&id={file_id}",
         "documents": [],
     },
+    # Flexible match / strategic-opportunity thresholds (percent, 0..100).
+    "evaluation": {
+        "excellent_match": 95,
+        "strong_match": 90,
+        "strategic_min_match": 80,
+        "strategic_min_opportunity": 85,
+        "low_match_threshold": 80,
+    },
 }
 
 
@@ -146,6 +154,7 @@ class Settings:
     auth: dict = field(default_factory=dict)
     providers: dict = field(default_factory=dict)
     cv_sync: dict = field(default_factory=dict)
+    evaluation: dict = field(default_factory=dict)
     search_profiles: dict = field(default_factory=dict)
     blocklist_companies: list = field(default_factory=list)
 
@@ -401,6 +410,7 @@ def load_settings(config_path: Path | None = None, profile: str | None = None) -
         auth=merged["auth"],
         providers=merged["providers"],
         cv_sync=merged.get("cv_sync", {}),
+        evaluation=merged.get("evaluation", {}),
         search_profiles=merged.get("search", {}).get("profiles", {}),
         blocklist_companies=list(merged.get("blocklist", {}).get("companies", [])),
     )

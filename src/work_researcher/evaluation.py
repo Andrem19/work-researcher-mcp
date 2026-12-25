@@ -416,7 +416,15 @@ def _cv_has_uk_experience(cv_text: str) -> bool:
     low = (cv_text or "").lower()
     if not any(k in low for k in ("ground investigation", "geotechnical", "site investigation", "geology", "borehole")):
         return False
-    return bool(re.search(r"\b(?:uk|united kingdom)\b", low))
+    # Require UK to appear near the relevant work/experience context; a bare
+    # "UK driving licence" / "UK NARIC" mention is not UK industry experience.
+    return bool(re.search(
+        r"(?:\buk\b|united kingdom)[^.]{0,90}"
+        r"(?:experience|ground investigation|geotechnical|site investigation|borehole|site lead|geologist)"
+        r"|(?:experience|ground investigation|geotechnical|site investigation|borehole|site lead|geologist)"
+        r"[^.]{0,90}(?:\buk\b|united kingdom)",
+        low,
+    ))
 
 
 def _cv_has_degree(cv_text: str, *tokens: str) -> bool:
@@ -882,6 +890,814 @@ def _evaluate_requirements(
     }), req_obj
 
 
+# ---------------------------------------------------------------------------
+# v0.5.1: requirement categories, Candidate Match, Opportunity Value
+# ---------------------------------------------------------------------------
+
+_CRITICAL_CERT_RE = re.compile(
+    r"\b(CGeol|CEng|IEng|CSci|chartered(?:\s+(?:geologist|engineer))?|"
+    r"P\.?Eng|PE\s+licen[cs]e|professional\s+(?:engineer|geologist|registration)|"
+    r"licensed\s+(?:engineer|geologist)|registered\s+(?:engineer|geologist)|"
+    r"engineering\s+licen[cs]e)\b", re.I,
+)
+_ALT_RE = re.compile(
+    r"\b(?:or|and)\s+(?:an?\s+)?(?:equivalent|related|similar|relevant|acceptable)|"
+    r"equivalent\s+(?:experience|qualification|degree)|or\s+equivalent|or\s+higher|"
+    r"or\s+above|or\s+related\s+(?:field|discipline|subject)|or\s+similar|"
+    r"related\s+(?:field|discipline|subject)\s+accepted|desirable|preferred|advantageous|"
+    r"training\s+(?:provided|given|supported)|full\s+training|funded\s+training|"
+    r"will\s+(?:put\s+you\s+through|sponsor)|would\s+sponsor",
+    re.I,
+)
+_OBTAINABLE_CERT_RE = re.compile(
+    r"\b(CSCS|DBS|first\s+aid|IPAF|SMSTS|SSSTS|forklift|white\s+card|safe\s+pass|"
+    r"counterbalance|rigger|banksman|confined\s+space)\b", re.I,
+)
+_OBTAIN_CLEARANCE_RE = re.compile(
+    r"\b(willing\s+to\s+undergo|eligible\s+to\s+(?:obtain|apply)|able\s+to\s+obtain|"
+    r"obtain(?:ed|able)?\s+(?:through|via|with)|apply\s+for|"
+    r"sponsor(?:ed|ship)?\s+(?:for\s+)?(?:the\s+|a\s+)?clearance|training\s+provided|"
+    r"we\s+will\s+put\s+you\s+through)\b", re.I,
+)
+_LANG_NAMES = (
+    "English", "German", "French", "Spanish", "Arabic", "Mandarin", "Chinese",
+    "Dutch", "Norwegian", "Portuguese", "Russian", "Polish", "Ukrainian",
+    "Italian", "Swedish", "Danish",
+)
+_LANG_REQ_RE = re.compile(
+    r"\b(fluent|native|proficien\w*|speak(?:ing)?|spoken|written|communication|language)\b"
+    r"[^.\n]{0,70}\b(" + "|".join(_LANG_NAMES) + r")\b|"
+    r"\b(" + "|".join(_LANG_NAMES) + r")\b[^.\n]{0,50}\b(required|essential|mandatory|"
+    r"fluent|native|proficien\w*)\b", re.I,
+)
+_NO_SPONSOR_RE = re.compile(
+    r"\b(?:no|not\s+(?:able\s+to\s+)?(?:offer|provide)|unable\s+to\s+(?:offer|provide)|"
+    r"without|cannot\s+(?:offer|provide))\s+(?:visa\s+)?sponsorship\b", re.I,
+)
+_RTW_RE = re.compile(
+    r"\b(?:must\s+(?:have|hold)\s+(?:the\s+)?)?right\s+to\s+work\s+in\s+"
+    r"(?:the\s+)?([A-Z][A-Za-z ]{2,24})\b|"
+    r"\bmust\s+be\s+(?:authori[sz]ed|eligible)\s+to\s+work\s+in\s+(?:the\s+)?([A-Z][A-Za-z ]{2,24})\b|"
+    r"\bvisa\s+sponsorship\b", re.I,
+)
+_AGENCY_REF_RE = re.compile(
+    r"(?<!pre)(?:ref(?:erence)?)\s*[:#]\s*([A-Z0-9][A-Z0-9-]{3,24})\b", re.I,
+)
+
+_LANG_NAME_ANY = re.compile(r"\b(" + "|".join(_LANG_NAMES) + r")\b", re.I)
+
+
+def _agency_reference(text: str | None) -> str | None:
+    for m in _AGENCY_REF_RE.finditer(text or ""):
+        val = m.group(1).upper()
+        if any(ch.isdigit() for ch in val) and not val.startswith(("HTTP",)):
+            return val
+    return None
+
+
+def cv_years_estimate(cv_text: str | None) -> int | None:
+    """Estimate experience years from explicit statements and date ranges.
+
+    Education ranges (MSc/BSc/university) are excluded so an in-progress
+    Master's never inflates commercial experience.
+    """
+    if not cv_text:
+        return None
+    nums: list[int] = []
+    explicit = req_mod.cv_experience_years(cv_text)
+    if explicit:
+        nums.append(explicit)
+    text = re.sub(r"\s+", " ", cv_text)
+    month = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+             r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
+    range_re = re.compile(
+        rf"(?:(?:{month})\s+)?((?:19|20)\d{{2}})\s*[–—-]\s*"
+        rf"(?:(?:{month})\s+)?((?:19|20)\d{{2}}|present|now|current)", re.I,
+    )
+    now_year = datetime.now(tz=UTC).year
+    intervals: list[tuple[int, int]] = []
+    for m in range_re.finditer(text):
+        after = text[m.end():m.end() + 140].lower()
+        before = text[max(0, m.start() - 70):m.start()].lower()
+        edu_after = bool(re.search(
+            r"\b(education|university|college|bachelor|master|msc|bsc|degree|school)\b", after
+        ))
+        role_after = bool(re.search(
+            r"\b(experience|engineer|geologist|geotechnical|developer|software|analyst|"
+            r"manager|lead|consultant|operator|specialist|technician|scientist|worked)\b",
+            after[:100],
+        ))
+        if edu_after and not role_after:
+            continue
+        if "education" in before[-35:] and not role_after:
+            continue
+        start_year = int(m.group(1))
+        end_raw = m.group(2).lower()
+        end_year = now_year if end_raw in ("present", "now", "current") else int(end_raw)
+        if end_year < start_year:
+            continue
+        # Current-year "present" range still represents at least part of a year.
+        span = (end_year - start_year) + (1 if end_raw in ("present", "now", "current") else 0)
+        if span > 0:
+            intervals.append((start_year, start_year + span))
+    if intervals:
+        intervals.sort()
+        merged: list[list[int]] = []
+        for s, e in intervals:
+            if merged and s < merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            elif merged and s == merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        nums.append(sum(e - s for s, e in merged))
+    return max(nums) if nums else None
+
+
+def _user_words(text: str | None) -> set[str]:
+    stop = {
+        "the", "and", "for", "with", "you", "your", "our", "will", "are", "this",
+        "that", "from", "have", "has", "been", "into", "their", "they", "them",
+        "role", "job", "work", "working", "experience", "requirements", "required",
+        "essential", "desirable", "preferred", "must", "have", "years", "year",
+        "ability", "strong", "good", "knowledge", "understanding", "skills",
+    }
+    return {
+        w for w in re.findall(r"[a-z0-9+#]{3,}", (text or "").lower())
+        if w not in stop
+    }
+
+
+def _requirement_tokens(value: str) -> list[str]:
+    return [w for w in re.findall(r"[a-z0-9+#]{3,}", (value or "").lower())
+            if w not in ("the", "and", "for", "with", "years", "year", "experience", "degree", "in")]
+
+
+def _requirement_category(req: dict[str, Any], desc: str) -> tuple[str, str]:
+    rtype = str(req.get("type") or "")
+    value = str(req.get("value") or "")
+    snippet = str(req.get("evidence_snippet") or "")
+    ctx = snippet + " " + value
+    if rtype in ("experience", "experience_years"):
+        return "substantial", "experience is typically compensable through transferable skills/education"
+    if rtype == "licence":
+        return "critical", "licence/legal requirement must be valid at the start"
+    if rtype == "clearance":
+        if "dbs" in value.lower() or _OBTAIN_CLEARANCE_RE.search(ctx):
+            return "substantial", "clearance/DBS can be obtained through employer-sponsored process"
+        return "critical", "existing security clearance is required"
+    if rtype == "qualification":
+        if _OBTAINABLE_CERT_RE.search(value):
+            return "substantial", "practical certificate/card is obtainable"
+        if _CRITICAL_CERT_RE.search(value):
+            return "critical", "mandatory professional registration/licence"
+        if _ALT_RE.search(ctx):
+            return "substantial", "degree requirement has an alternative/equivalent route"
+        return "critical", "strictly mandatory academic qualification without alternatives"
+    if rtype == "eligibility":
+        return "unknown", "recent-graduate/grade eligibility needs review"
+    return "substantial", "potential requirement that may be compensable"
+
+
+def _desirable_present(value: str, cv_text: str) -> bool:
+    toks = _requirement_tokens(value)
+    if not toks:
+        return False
+    cv = (cv_text or "").lower()
+    return any(t in cv for t in toks)
+
+
+def _cv_experience_for_requirement(value: str, cv_text: str) -> tuple[int | None, int | None]:
+    m = re.search(r"\b(\d{1,2})\b", value or "")
+    req_years = int(m.group(1)) if m else None
+    return req_years, cv_years_estimate(cv_text)
+
+
+def _extract_extra_desirable_items(desc: str) -> list[str]:
+    out: list[str] = []
+    for m in re.finditer(
+        r"\b(?:desirable|desired|preferred|nice\s+to\s+have|advantageous|beneficial)\b"
+        r"\s*:?\s*([^.\n]{4,320})", desc or "", re.I,
+    ):
+        chunk = m.group(1)
+        chunk = re.split(r"\b(?:essential|required|requirements?|salary|benefits?)\b", chunk, 1, flags=re.I)[0]
+        for part in re.split(r"[,;]|\band\b", chunk):
+            item = re.sub(r"\s+", " ", part).strip(" .:-")
+            if 2 <= len(item) <= 90 and item.lower() not in ("etc", "and so on"):
+                out.append(item)
+    return out
+
+
+def _extract_extra_substantial_items(
+    desc: str, cv_text: str, existing_values: set[str],
+) -> list[dict[str, Any]]:
+    """Catch mandatory skill/experience phrases not covered by generic regexes."""
+    cv_low = (cv_text or "").lower()
+    out: list[dict[str, Any]] = []
+    seen = {v.lower() for v in existing_values}
+    pat = re.compile(
+        r"(?:proven\s+|hands[- ]on\s+|demonstrable\s+|practical\s+)?"
+        r"(?:experience\s+(?:with|in|of)|proficiency\s+(?:with|in)|"
+        r"knowledge\s+of|familiarity\s+with|working\s+with)\s+"
+        r"([A-Za-z0-9+#.,/() -]{3,55}?)"
+        r"(?=\s*(?:[.;,\n]|\bis\s+(?:required|essential|desirable|preferred)\b|"
+        r"\b(?:is\s+)?required\b|\bessential\b|$))", re.I,
+    )
+    for m in pat.finditer(desc or ""):
+        phrase = re.sub(r"\s+", " ", m.group(1)).strip(" .,;:-")
+        if not (3 <= len(phrase) <= 60):
+            continue
+        low = phrase.lower()
+        if low in seen:
+            continue
+        # Skip generic filler phrases and pure years statements.
+        if re.fullmatch(r"(?:\d+\+?\s+years?.*|the\s+role|this\s+role|a\s+team)", low):
+            continue
+        if re.search(r"\b(desirable|preferred|advantageous|beneficial|nice to have)\b", low):
+            continue
+        if req_mod.classify_clause(desc, m.start(), m.end()) == "desirable":
+            continue
+        toks = _requirement_tokens(phrase)
+        present = bool(toks and any(t in cv_low for t in toks))
+        if present:
+            out.append({"value": phrase[:160], "type": "skill", "category": "substantial",
+                        "state": "met", "why": "skill/experience mentioned in CV"})
+        else:
+            out.append({"value": phrase[:160], "type": "skill", "category": "substantial",
+                        "state": "unmet",
+                        "why": "skill/equipment experience gap — may be compensable via transferable skills/training"})
+        seen.add(low)
+        existing_values.add(phrase)
+    return out
+
+
+def _extra_critical_checks(desc: str, cv_text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Language and work-authorization checks not always caught by regex extractors."""
+    items: list[dict[str, Any]] = []
+    unknowns: list[dict[str, Any]] = []
+    cv_low = (cv_text or "").lower()
+    # Language requirements
+    for m in _LANG_REQ_RE.finditer(desc):
+        lang = (m.group(2) or m.group(3) or "").strip()
+        if not lang:
+            continue
+        if lang.lower() == "english":
+            # CV states English working proficiency; a "fluent/native" demand is
+            # flagged as unknown level rather than a language-absence hard block.
+            if re.search(r"\b(fluent|native|c1|c2)\b", m.group(0), re.I) and re.search(
+                r"\b(working proficiency|b2)\b", cv_low
+            ):
+                unknowns.append({
+                    "value": f"{lang} at fluent/native level", "category": "critical",
+                    "state": "unknown", "reason": "CV states working proficiency (B2); confirm level",
+                })
+            continue
+        if lang.lower() in cv_low:
+            continue
+        items.append({
+            "value": f"{lang} language requirement", "category": "critical",
+            "state": "unmet", "reason": f"mandatory {lang} language not evidenced in CV",
+        })
+    # Work authorization
+    for m in _RTW_RE.finditer(desc):
+        country = (m.group(1) or m.group(2) or "").strip()
+        matched_text = m.group(0).lower()
+        local = desc[max(0, m.start() - 90):m.end() + 90]
+        if country.lower().startswith(("the uk", "uk", "united kingdom")):
+            if re.search(r"right to work|authori[sz]ed to work|eligible to work|work authori[sz]ation", cv_low):
+                continue
+            items.append({
+                "value": "right to work in the UK", "category": "critical",
+                "state": "unmet", "reason": "advert requires UK right to work; CV does not evidence it",
+            })
+        elif _NO_SPONSOR_RE.search(local):
+            # Only a hard block when the advert explicitly excludes sponsorship.
+            if country and country.lower() in cv_low:
+                continue
+            items.append({
+                "value": "work authorization without visa sponsorship",
+                "category": "critical", "state": "unmet",
+                "reason": "advert requires local work authorization with no visa sponsorship",
+            })
+        elif "visa sponsorship" in matched_text or country:
+            if country and country.lower() in cv_low and re.search(r"right to work|authori[sz]ed to work|eligible to work", cv_low):
+                continue
+            if re.search(r"sponsor(?:ship)?\s+(?:is\s+)?(?:available|provided|offered)|relocation support|visa support", desc, re.I):
+                unknowns.append({
+                    "value": f"right to work in {country}" if country else "visa sponsorship",
+                    "category": "unknown", "state": "unknown",
+                    "reason": "sponsorship/relocation referenced — confirm terms",
+                })
+            elif country:
+                unknowns.append({
+                    "value": f"right to work in {country}", "category": "critical",
+                    "state": "unknown",
+                    "reason": f"advert requests work authorization in {country}; CV evidences UK only",
+                })
+    return items, unknowns
+
+
+def _assess_requirements_v2(
+    desc: str,
+    cv_text: str,
+    is_full: bool,
+    source_url: str | None,
+    checked_at: str,
+    entry_facts: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Classify requirements A/B/C/D and compute Candidate Match (0..100)."""
+    if not is_full:
+        req_obj = {
+            "status": UNKNOWN,
+            "hard": [], "desirable": [], "met": [], "unmet": [], "uncertain": [],
+            "categories": {"critical": [], "substantial": [], "desirable": [], "unknown": []},
+            "reason": "Full job description not loaded (short excerpt/stub) — call fetch_job_description first",
+        }
+        score = 55
+        match = {
+            "candidate_match": score,
+            "confidence": "low",
+            "confidence_reason": "Full job description not loaded",
+            "categories": req_obj["categories"],
+            "matches": [], "missing": [], "compensable": [], "unknown_conditions": [
+                "Full job description not loaded — requirements cannot be verified",
+            ],
+            "hard_block": False, "hard_block_reasons": [],
+            "reason": "Incomplete job description: low-confidence estimate only",
+        }
+        gate = _gate(
+            "requirements", UNKNOWN,
+            "Full JD not loaded (short excerpt/stub) — cannot verify mandatory requirements; call fetch_job_description",
+            source=source_url, checked_at=checked_at,
+            facts={"description_length": len(desc), "candidate_match": score, "confidence": "low"},
+        )
+        return gate, req_obj, match
+
+    reqs = req_mod.extract_requirements(desc)
+    matched = req_mod.match_requirements(reqs, cv_text)
+    etc = req_mod.cv_experience_years(cv_text)
+    cv_years = cv_years_estimate(cv_text)
+    met_keys = {str(r.get("value") or "").strip().lower() for r in matched.get("met") or []}
+    unmet_keys = {str(r.get("value") or "").strip().lower() for r in matched.get("unmet") or []}
+    uncertain_keys = {str(r.get("value") or "").strip().lower() for r in matched.get("uncertain") or []}
+
+    items: list[dict[str, Any]] = []
+    critical_unmet: list[dict[str, Any]] = []
+    missing_substantial: list[dict[str, Any]] = []
+    unknown_cond: list[dict[str, Any]] = []
+    met_items: list[dict[str, Any]] = []
+    missing_desirable: list[dict[str, Any]] = []
+    matched_desirable: list[dict[str, Any]] = []
+
+    for req in reqs.get("hard") or []:
+        value = str(req.get("value") or "").strip()
+        low = value.lower()
+        rtype = str(req.get("type") or "")
+        if low in unmet_keys:
+            state = "unmet"
+        elif low in uncertain_keys:
+            state = "unknown"
+        elif low in met_keys:
+            state = "met"
+        else:
+            state = "unknown"
+        # Experience years are checked against the richer date-range estimate
+        # (education ranges excluded).
+        if rtype in ("experience", "experience_years"):
+            req_years, cv_yrs = _cv_experience_for_requirement(value, cv_text)
+            if req_years is not None:
+                if cv_yrs is not None and cv_yrs >= req_years:
+                    state = "met"
+                elif cv_yrs is not None and cv_yrs < req_years:
+                    state = "unmet"
+                elif state == "met":
+                    state = "unknown"
+        cat, why = _requirement_category(req, desc)
+        if rtype == "clearance":
+            ctx = str(req.get("evidence_snippet") or "") + " " + str(req.get("value") or "")
+            obtainable = bool(_OBTAIN_CLEARANCE_RE.search(ctx)) or "dbs" in low
+            if not obtainable:
+                cv_low = (cv_text or "").lower()
+                has_clearance = bool(re.search(r"\b(sc|dv|ctc)\s+clearance\b", cv_low)) and any(
+                    tok in cv_low
+                    for tok in _requirement_tokens(value)
+                    if tok in ("sc", "dv", "ctc")
+                )
+                state = "met" if has_clearance else "unmet"
+        if rtype == "qualification" and state == "met":
+            cat, why = ("critical", "mandatory qualification matched") if _CRITICAL_CERT_RE.search(value) else ("substantial", "qualification matched")
+        item = {
+            "value": value[:160], "type": rtype, "category": cat, "state": state,
+            "why": why,
+        }
+        items.append(item)
+        if state == "met":
+            met_items.append(item)
+        elif state == "unmet":
+            if cat == "critical":
+                critical_unmet.append(item)
+            else:
+                missing_substantial.append(item)
+        else:
+            unknown_cond.append(item)
+
+    existing_values = {str(i.get("value") or "") for i in items}
+    for extra in _extract_extra_substantial_items(desc, cv_text, existing_values):
+        items.append(extra)
+        if extra["state"] == "met":
+            met_items.append(extra)
+        elif extra["state"] == "unmet":
+            missing_substantial.append(extra)
+        else:
+            unknown_cond.append(extra)
+
+    # Mandatory UK experience phrase (substantial, transferable — not hard block)
+    uk_m = _UK_EXP_RE.search(desc)
+    if uk_m:
+        clause = req_mod.classify_clause(desc, uk_m.start(), uk_m.end())
+        if clause != "desirable":
+            sent = _sentence_around(desc, uk_m.start(), uk_m.end(), 110).lower()
+            mandatory_ctx = bool(re.search(
+                r"\b(essential|required|must have|mandatory|requirements?|minimum)\b", sent
+            ))
+            if not _cv_has_uk_experience(cv_text) and (clause == "mandatory" or mandatory_ctx):
+                uk_item = {
+                    "value": "previous UK ground investigation/site experience",
+                    "type": "experience", "category": "substantial", "state": "unmet",
+                    "why": "UK/industry experience gap — transferable ground investigation experience may compensate",
+                }
+                items.append(uk_item)
+                missing_substantial.append(uk_item)
+            elif _cv_has_uk_experience(cv_text):
+                items.append({
+                    "value": "previous UK ground investigation/site experience",
+                    "type": "experience", "category": "substantial", "state": "met",
+                    "why": "UK/ground investigation experience evidenced",
+                })
+                met_items.append(items[-1])
+
+    # Extra language / work-authorization checks
+    extra_items, extra_unknowns = _extra_critical_checks(desc, cv_text)
+    for item in extra_items:
+        items.append(item)
+        if item["state"] == "met":
+            met_items.append(item)
+        elif item["category"] == "critical":
+            critical_unmet.append(item)
+        else:
+            missing_substantial.append(item)
+    for item in extra_unknowns:
+        unknown_cond.append(item)
+        items.append(item)
+
+    # Desirable requirements
+    desirable_values: list[str] = []
+    seen_des: set[str] = set()
+    for req in reqs.get("desirable") or []:
+        value = str(req.get("value") or "").strip()
+        if value and value.lower() not in seen_des:
+            desirable_values.append(value)
+            seen_des.add(value.lower())
+    for value in _extract_extra_desirable_items(desc):
+        if value.lower() not in seen_des:
+            desirable_values.append(value)
+            seen_des.add(value.lower())
+    for value in desirable_values:
+        item = {"value": value[:160], "type": "desirable", "category": "desirable"}
+        if _desirable_present(value, cv_text):
+            matched_desirable.append(item)
+        else:
+            missing_desirable.append(item)
+
+    # Deductions -> Candidate Match
+    score = 100.0
+    reasons: list[str] = []
+    for item in critical_unmet:
+        score -= 20
+    for item in missing_substantial:
+        rtype = item.get("type")
+        if rtype in ("experience", "experience_years"):
+            req_years, cv_yrs = _cv_experience_for_requirement(item["value"], cv_text)
+            if req_years and cv_yrs is not None:
+                shortage = max(0, req_years - cv_yrs)
+                deduct = min(12.0, 12.0 * shortage / max(1, req_years))
+            elif req_years and cv_yrs is None:
+                deduct = 4.0
+            else:
+                deduct = 6.0
+            item["deduction"] = round(deduct, 1)
+            reasons.append(f"experience shortfall ({item['value']}) — partly compensable via transferable experience")
+        elif rtype == "experience":
+            d = 7.0 if not _desirable_present(item["value"], cv_text) else 3.0
+            item["deduction"] = d
+            reasons.append(f"domain/equipment experience gap ({item['value']}) — transferable skills may compensate")
+        elif rtype == "qualification":
+            d = 6.0
+            item["deduction"] = d
+            reasons.append(f"qualification gap ({item['value']}) — alternative/transferable route may compensate")
+        elif rtype == "skill":
+            d = 6.0
+            item["deduction"] = d
+            reasons.append(f"skill/equipment gap ({item['value']}) — transferable skills/training may compensate")
+        elif rtype == "clearance":
+            d = 2.0
+            item["deduction"] = d
+            reasons.append("obtainable clearance/training requirement")
+        else:
+            d = 4.0
+            item["deduction"] = d
+            reasons.append(f"requirement gap ({item['value']}) — potentially compensable")
+        score -= item.get("deduction", 4.0)
+    unknown_deduction = min(12.0, 2.5 * len(unknown_cond))
+    score -= unknown_deduction
+    desirable_deduction = min(8.0, 1.5 * len(missing_desirable))
+    score -= desirable_deduction
+
+    hard_count = len(reqs.get("hard") or [])
+    if hard_count == 0 and not items:
+        # No explicit criteria parsed: do not claim excellent match without evidence.
+        score = min(score, 85.0)
+    score = max(0.0, min(100.0, score))
+
+    hard_block = bool(critical_unmet)
+    if hard_block:
+        score = min(score, 35.0)
+
+    # Confidence: incomplete description / few parsed requirements lower trust.
+    if not is_full:
+        confidence, conf_reason = "low", "job description incomplete"
+    elif hard_count == 0 and not items:
+        confidence, conf_reason = "low", "no explicit mandatory requirements parsed"
+    elif len(unknown_cond) >= 3:
+        confidence, conf_reason = "low", f"{len(unknown_cond)} unknown condition(s)"
+    elif hard_count >= 2 and len(unknown_cond) <= 1:
+        confidence, conf_reason = "high", "full description with clear mandatory requirements"
+    else:
+        confidence, conf_reason = "medium", "full description but some requirements need confirmation"
+
+    categories_payload = {
+        "critical": [f"{i['value']}: {i['state']}" for i in items if i.get("category") == "critical"][:6],
+        "substantial": [f"{i['value']}: {i['state']}" for i in items if i.get("category") == "substantial"][:6],
+        "desirable": [f"{i['value']}: {'met' if i in matched_desirable else 'missing'}"
+                      for i in [*matched_desirable, *missing_desirable]][:6],
+        "unknown": [f"{i['value']}: unknown" for i in unknown_cond][:6],
+    }
+    req_values_all = [i["value"] for i in items]
+    req_obj = {
+        "status": "gap" if hard_block else ("unknown" if (missing_substantial or unknown_cond or not items) else "match"),
+        "hard": [str(r.get("value"))[:100] for r in (reqs.get("hard") or [])[:8]],
+        "desirable": [str(r.get("value"))[:100] for r in (reqs.get("desirable") or [])[:6]],
+        "met": [i["value"] for i in met_items][:8],
+        "unmet": [i["value"] for i in [*critical_unmet, *missing_substantial]][:8],
+        "uncertain": [i["value"] for i in unknown_cond][:8],
+        "categories": categories_payload,
+        "cv_experience_years": cv_years,
+        "reason": (
+            "Hard block: " + "; ".join(i["value"] for i in critical_unmet[:3])
+            if hard_block else (
+                "Substantial requirements missing but potentially compensable: "
+                + "; ".join(i["value"] for i in missing_substantial[:3])
+                if missing_substantial else (
+                    "Mandatory requirements not fully verified: "
+                    + "; ".join(i["value"] for i in unknown_cond[:3])
+                    if unknown_cond else (
+                        "Mandatory requirements verified in CV: "
+                        + "; ".join(i["value"] for i in met_items[:4])
+                        if met_items else "No explicit hard requirements parsed — review essential criteria manually"
+                    )
+                )
+            )
+        ),
+    }
+    if met_items:
+        req_obj["reason"] = (
+            ("Hard block: " + "; ".join(i["value"] for i in critical_unmet[:3]) + ". ")
+            if hard_block else ""
+        ) + (
+            "Compensable gaps: " + "; ".join(i["value"] for i in missing_substantial[:3])
+            if missing_substantial else req_obj["reason"]
+        )
+
+    if hard_block:
+        gate_status = FAIL
+        gate_reason = "Hard block (critical requirement not met): " + "; ".join(
+            i["value"] for i in critical_unmet[:3]
+        )
+    elif missing_substantial:
+        gate_status = UNKNOWN
+        gate_reason = "Compensable requirement gap(s) — assess transferable skills/education: " + "; ".join(
+            i["value"] for i in missing_substantial[:3]
+        )
+    elif unknown_cond:
+        gate_status = UNKNOWN
+        gate_reason = "Mandatory requirements not fully verified: " + "; ".join(
+            i["value"] for i in unknown_cond[:3]
+        )
+    elif met_items:
+        gate_status = MATCH
+        gate_reason = "Mandatory requirements verified in CV: " + "; ".join(
+            i["value"] for i in met_items[:4]
+        )
+    else:
+        gate_status = UNKNOWN
+        gate_reason = "No explicit hard requirements parsed from full JD — review essential criteria manually"
+
+    gate = _gate(
+        "requirements", gate_status, gate_reason, source=source_url, checked_at=checked_at,
+        facts={
+            "hard_count": hard_count,
+            "unmet": req_obj["unmet"],
+            "uncertain": req_obj["uncertain"],
+            "desirable_count": len(reqs.get("desirable") or []),
+            "cv_experience_years": cv_years,
+            "hard_block": hard_block,
+            "candidate_match": round(score, 1),
+            "confidence": confidence,
+        },
+    )
+    match = {
+        "candidate_match": int(round(score)),
+        "confidence": confidence,
+        "confidence_reason": conf_reason,
+        "categories": categories_payload,
+        "matches": [i["value"] for i in met_items][:6],
+        "missing": [i["value"] for i in [*critical_unmet, *missing_substantial]][:6],
+        "missing_desirable": [i["value"] for i in missing_desirable][:5],
+        "compensable": [
+            {"requirement": i["value"], "reason": i.get("why") or "transferable skills/education may compensate",
+             "deduction": i.get("deduction")}
+            for i in missing_substantial[:5]
+        ],
+        "unknown_conditions": [i["value"] for i in unknown_cond][:6],
+        "hard_block": hard_block,
+        "hard_block_reasons": [i["value"] for i in critical_unmet][:5],
+        "reason": reasons[:4],
+        "requirement_count": len(items),
+        "cv_experience_years": cv_years,
+    }
+    return gate, req_obj, match
+
+
+def _salary_opportunity_points(annual: float | None) -> float:
+    table = [
+        (18000, 32), (25000, 42), (30000, 49), (35000, 56), (40000, 63),
+        (45000, 70), (50000, 77), (55000, 82), (60000, 87), (70000, 92),
+        (85000, 97), (100000, 100),
+    ]
+    if not annual:
+        return 38.0
+    if annual <= table[0][0]:
+        return float(table[0][1])
+    if annual >= table[-1][0]:
+        return float(table[-1][1])
+    for (x1, y1), (x2, y2) in zip(table, table[1:]):
+        if x1 <= annual <= x2:
+            ratio = (annual - x1) / (x2 - x1)
+            return round(y1 + ratio * (y2 - y1), 1)
+    return 45.0
+
+
+def _opportunity_value(
+    describe: str,
+    salary: dict[str, Any],
+    work_mode: str | None,
+    location_status: str | None,
+    is_full: bool,
+    constraints: dict[str, Any] | None = None,
+) -> tuple[int, list[str], str]:
+    """Opportunity Value 0..100 using only explicit/verified job facts."""
+    desc = describe or ""
+    low = desc.lower()
+    factors: list[str] = []
+    score = 0.0
+
+    src = salary.get("source")
+    amin = salary.get("annual_min")
+    amax = salary.get("annual_max")
+    if src == "advertised" and amin:
+        mid = (float(amin) + float(amax or amin)) / 2.0
+        pts = _salary_opportunity_points(mid)
+        score += pts
+        factors.append(
+            f"advertised salary £{int(amin):,}"
+            + (f"–£{int(amax):,}" if amax and amax != amin else "")
+            + f" ({int(round(pts))}/100)"
+        )
+    elif src == "aggregator_estimate" and amin:
+        pts = min(55.0, _salary_opportunity_points(float(amin)) * 0.65)
+        score += pts
+        factors.append("only aggregator salary estimate — not treated as confirmed")
+    else:
+        score += 38.0
+        factors.append("salary not stated — opportunity not inflated")
+
+    benefit_groups = [
+        (r"offshore uplift|offshore allowance|offshore premium", "offshore uplift", 5.0),
+        (r"door-to-door|travel allowance|paid travel|expenses paid|paid subsistence|paid accommodation", "paid travel/expenses", 4.0),
+        (r"relocation (?:assistance|package|support)|visa sponsorship|sponsorship (?:available|provided)|relocation support", "relocation/visa support", 4.0),
+        (r"\bbonus\b|discretionary bonus|performance bonus|equity|share scheme|stock options", "bonus/equity", 3.0),
+        (r"pension|healthcare|health insurance|private medical|bupa|life assurance", "pension/health benefits", 2.0),
+        (r"training (?:provided|programme|program|opportunities|and development)|structured training|"
+         r"chartership support|professional development|mentoring|progression|career development|"
+         r"development opportunities|funded training|certifications?", "training/progression", 7.0),
+        (r"\boffshore\b|\brotation\b|\brotational\b|\binternational\b|\bworldwide\b|\boverseas\b|\bexpat\b", "offshore/international/rotation exposure", 5.0),
+        (r"\bgraduate scheme\b|graduate programme|graduate program|early careers", "graduate/structured programme", 3.0),
+    ]
+    for pattern, label, pts in benefit_groups:
+        if re.search(pattern, low):
+            score += pts
+            factors.append(f"{label} (+{int(pts)})")
+    if work_mode == "remote":
+        score += 6.0
+        factors.append("remote (+6)")
+    elif work_mode == "hybrid":
+        score += 3.0
+        factors.append("hybrid (+3)")
+    if location_status == "ok":
+        score += 3.0
+        factors.append("location/commute verified (+3)")
+    elif location_status == "caution":
+        score += 1.0
+        factors.append("field/travel role with caution (+1)")
+    if constraints and (constraints.get("preferences") or {}).get("prefer_remote") and work_mode == "remote":
+        score += 2.0
+        factors.append("matches remote preference (+2)")
+    if not is_full:
+        score = min(score, 55.0)
+        factors.append("incomplete description — opportunity capped")
+    score = round(max(0.0, min(100.0, score)), 1)
+    if not is_full:
+        conf = "low"
+    elif src == "advertised" and amin and len(factors) >= 2:
+        conf = "high"
+    elif src == "advertised":
+        conf = "medium"
+    else:
+        conf = "medium" if is_full else "low"
+    return int(round(score)), factors[:8], conf
+
+
+def _match_category(
+    candidate_match: int,
+    opportunity_value: int,
+    hard_block: bool,
+    thresholds: dict[str, Any],
+) -> tuple[str, str, bool, str]:
+    excellent = int(thresholds.get("excellent_match", 95))
+    strong = int(thresholds.get("strong_match", 90))
+    strat_min = int(thresholds.get("strategic_min_match", 80))
+    strat_opp = int(thresholds.get("strategic_min_opportunity", 85))
+    low = int(thresholds.get("low_match_threshold", 80))
+    if hard_block:
+        return "hard_block", "hard_block", False, "Hard Block: критическое обязательное требование не выполнено"
+    if candidate_match >= excellent:
+        return "excellent", "excellent_match", True, f"Excellent Match {candidate_match}% — рекомендуемая вакансия"
+    if candidate_match >= strong:
+        return "strong", "strong_match", True, f"Strong Match {candidate_match}% — рекомендуется к подаче"
+    if candidate_match >= strat_min and opportunity_value >= strat_opp:
+        return (
+            "strategic", "strategic_opportunity", True,
+            f"Strategic Opportunity: соответствие {candidate_match}% компенсируется привлекательностью {opportunity_value}%",
+        )
+    if candidate_match < low:
+        return "low", "low_match", False, f"Low Match {candidate_match}% (<{low}%) — ниже основного порога"
+    return (
+        "low", "below_strategic_threshold", False,
+        f"Соответствие {candidate_match}%, но Opportunity Value {opportunity_value}% ниже порога {strat_opp}%",
+    )
+
+
+def build_recommendations(groups: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Rank admissible non-Hard-Block vacancies across match/opportunity."""
+    cards: list[dict[str, Any]] = []
+    for gname in ("suitable_now", "needs_clarification", "excluded"):
+        for card in groups.get(gname) or []:
+            m = card.get("match") or {}
+            if gname == "excluded":
+                continue
+            if m.get("recommended") is True:
+                cards.append(card)
+
+    def _key(card: dict[str, Any]) -> tuple:
+        m = card.get("match") or {}
+        rb = card.get("rank_basis") or {}
+        conf_rank = {"high": 0, "medium": 1, "low": 2}.get(str(m.get("confidence")), 3)
+        return (
+            -float(m.get("ranking_score") if m.get("ranking_score") is not None else card.get("ranking_score") or 0),
+            -int(m.get("candidate_match") or 0),
+            -int(m.get("opportunity_value") or 0),
+            conf_rank,
+            int(rb.get("travel_rank") if rb.get("travel_rank") is not None else 9),
+            card.get("title") or "",
+            card.get("job_id") or "",
+        )
+
+    cards.sort(key=_key)
+    for i, card in enumerate(cards, 1):
+        card["recommendation_rank"] = i
+    return cards
+
+
 async def evaluate_job(
     conn,
     settings,
@@ -1019,8 +1835,8 @@ async def evaluate_job(
             facts={"prior_attempts": len(prior_other)},
         ))
 
-    # --- 3. requirements -----------------------------------------------------
-    req_gate, req_obj = _evaluate_requirements(
+    # --- 3. requirements (categories A/B/C/D + Candidate Match) -------------
+    req_gate, req_obj, match = _assess_requirements_v2(
         desc, cv_text, is_full, source_url, checked_at, entry_facts,
     )
     gates.append(req_gate)
@@ -1213,6 +2029,61 @@ async def evaluate_job(
             facts={"conflicts": data_conflicts},
         ))
 
+    # --- Candidate Match + Opportunity Value + ranking category -------------
+    thresholds = dict((getattr(settings, "evaluation", None) or {}) if settings else {})
+    for th_key in (
+        "excellent_match", "strong_match", "strategic_min_match",
+        "strategic_min_opportunity", "low_match_threshold",
+    ):
+        if constraints.get(th_key) is not None:
+            thresholds[th_key] = constraints[th_key]
+    loc_gate = next((g for g in gates if g.get("gate") == "location_commute"), None)
+    opp_value, opp_factors, opp_conf = _opportunity_value(
+        desc, salary, work_mode,
+        loc_gate.get("status") if loc_gate else None,
+        is_full, cmeta,
+    )
+    category, tier, recommended, rec_reason = _match_category(
+        int(match.get("candidate_match") or 0), opp_value,
+        bool(match.get("hard_block")), thresholds,
+    )
+    ranking_score = round(0.5 * float(match.get("candidate_match") or 0) + 0.5 * opp_value, 1)
+    match.update({
+        "opportunity_value": opp_value,
+        "opportunity_confidence": opp_conf,
+        "opportunity_factors": opp_factors,
+        "match_category": category,
+        "recommendation_tier": tier,
+        "recommended": recommended,
+        "ranking_score": ranking_score,
+        "recommendation_reason": rec_reason,
+    })
+    related_opportunities = None
+    agency_ref = _agency_reference(desc)
+    if agency_ref and job.get("company"):
+        cur = await conn.execute(
+            "SELECT id, title, company, url, location_text FROM jobs "
+            "WHERE id<>? AND lower(company)=lower(?) AND description LIKE ? LIMIT 4",
+            (jid, job.get("company"), f"%{agency_ref}%"),
+        )
+        rel = [dict(r) for r in await cur.fetchall()]
+        if rel:
+            related_opportunities = {
+                "agency_reference": agency_ref,
+                "relation": "same_agency_reference_only",
+                "merged": False,
+                "note": (
+                    "Same agency reference appears on another posting, but titles/responsibilities "
+                    "differ — records are NOT merged without stronger proof; both histories stay intact."
+                ),
+                "items": [
+                    {"job_id": r.get("id"), "title": r.get("title"),
+                     "company": r.get("company"), "url": r.get("url"),
+                     "location_text": r.get("location_text")}
+                    for r in rel[:4]
+                ],
+            }
+
     # --- grouping ------------------------------------------------------------
     failed = [g for g in gates if g["status"] == FAIL]
     unknowns = [g for g in gates if g["status"] == UNKNOWN]
@@ -1316,6 +2187,12 @@ async def evaluate_job(
         "travel_rank": travel_rank,
         "unknown_count": len(unknowns),
         "ranking_preferences": prefs,
+        "candidate_match": match.get("candidate_match"),
+        "opportunity_value": opp_value,
+        "ranking_score": ranking_score,
+        "match_category": category,
+        "match_confidence": match.get("confidence"),
+        "recommended": recommended,
     }
 
     card: dict[str, Any] = {
@@ -1344,6 +2221,17 @@ async def evaluate_job(
         "salary_conflict": salary.get("conflict"),
         "requirements_status": req_obj["status"],
         "requirements": req_obj,
+        "candidate_match": match.get("candidate_match"),
+        "opportunity_value": opp_value,
+        "match_confidence": match.get("confidence"),
+        "match_category": category,
+        "recommendation_tier": tier,
+        "recommended": recommended,
+        "hard_block": bool(match.get("hard_block")),
+        "ranking_score": ranking_score,
+        "recommendation_reason": rec_reason,
+        "match": match,
+        "related_opportunities": related_opportunities,
         "posted_at": job.get("posted_at"),
         "start_date": dates["start_date"],
         "start_raw": dates["start_raw"],

@@ -103,13 +103,17 @@ async def test_tool_schemas_are_strict_valid_json_schema(tmp_path: Path) -> None
         json.dumps(schema)  # strict serialization must not fail
         assert (t.description or "").strip(), f"{t.name} missing description"
 
-    # Deferred contract explicitly documented in compact server instructions and browser_eval description
-    assert "DeferredToolCall" in server_mod.INSTRUCTIONS
-    assert "JSON OBJECT" in server_mod.INSTRUCTIONS
-    assert "never invent DeferredCall/DeferredTurn" in server_mod.INSTRUCTIONS
+    # v0.5.1: do NOT prime the model with DeferredToolCall in our own
+    # instructions/tool descriptions; call work-researcher tools directly and
+    # pass structured arguments as real JSON objects/arrays.
+    assert "DeferredToolCall" not in server_mod.INSTRUCTIONS
+    assert "DeferredCall" not in server_mod.INSTRUCTIONS
+    assert "JSON objects/arrays" in server_mod.INSTRUCTIONS
     ev = next(t for t in tools if t.name == "browser_eval")
-    assert "JSON object" in (ev.description or "")
-    # Deferred failure fixture + baseline counts are internally consistent
+    assert "Call this tool directly" in (ev.description or "")
+    assert "DeferredToolCall" not in (ev.description or "")
+    # Historical DeferredToolCall failure fixture stays consistent (client-side
+    # string input is still reproduced in tests/test_task1_tool_args.py).
     fx = json.loads((Path(__file__).parent / "fixtures" / "deferred_tool_call_payloads.json").read_text(encoding="utf-8"))
     assert fx["examples"] and all(isinstance(ex["input"], str) for ex in fx["examples"])
     assert isinstance(fx["schema_expectation"]["input"], dict)

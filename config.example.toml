@@ -162,6 +162,15 @@ instructions = "Use only this candidate's data, two canonical CVs and authentica
 # filename = "Candidate_CV_Data_Engineering.docx"
 # drive_file_id = "<fixed-google-drive-file-id>"
 
+# Flexible match / strategic-opportunity thresholds (percent, 0..100).
+# Candidate Match / Opportunity Value are expert estimates, not probabilities.
+[evaluation]
+excellent_match = 95
+strong_match = 90
+strategic_min_match = 80
+strategic_min_opportunity = 85
+low_match_threshold = 80
+
 # To add another fully isolated person, copy/uncomment and fill this pattern:
 # [profiles.partner]
 # display_name = "Partner"

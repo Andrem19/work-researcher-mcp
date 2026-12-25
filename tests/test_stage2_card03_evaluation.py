@@ -610,9 +610,13 @@ async def test_dates_requirements_positive_negative_geology_and_it(tmp_path: Pat
     assert _gate(cards[good_geo], "requirements")["status"] == "verified_match"
 
     bad_deg = cards[bad_geo_degree]
-    assert bad_deg["group"] == "excluded"
-    assert _gate(bad_deg, "requirements")["status"] == "verified_fail"
+    # "or equivalent technical computing degree" is an alternative route, so
+    # this is a compensable substantial gap (v0.5.1), not an automatic Hard Block.
+    assert bad_deg["group"] == "needs_clarification"
+    assert bad_deg["hard_block"] is False
+    assert _gate(bad_deg, "requirements")["status"] == "unknown"
     assert "computer science" in _gate(bad_deg, "requirements")["reason"].lower()
+    assert bad_deg["candidate_match"] < 100
 
     des = cards[desirable_geo]
     assert des["group"] == "suitable_now", des["gates"]
@@ -651,38 +655,48 @@ async def test_dates_requirements_positive_negative_geology_and_it(tmp_path: Pat
         }, "cv_id": "cv_geo", "limit": 5,
     }))
     bad_it_card = _cards(bad_it)[bad_it_degree]
-    assert bad_it_card["group"] == "excluded"
-    assert _gate(bad_it_card, "requirements")["status"] == "verified_fail"
+    # Wrong-track CV: not suitable and lower match, but a degree with an
+    # "equivalent" alternative is a compensable gap, not a hard block.
+    assert bad_it_card["group"] != "suitable_now"
+    assert bad_it_card["hard_block"] is False
+    assert _gate(bad_it_card, "requirements")["status"] != "verified_match"
 
-    # Geology CV without UK experience vs essential UK experience -> explicit mismatch fail.
+    # Geology CV without UK experience vs essential UK experience -> substantial
+    # compensable gap (industry/regional experience is not a legal Hard Block).
     nouk = _payload(await mcp.call_tool("evaluate_jobs", {
         "job_ids": [geo_uki], "constraints": geo_constraints,
         "cv_id": "cv_geo_nouk", "limit": 5,
     }))
     nouk_card = _cards(nouk)[geo_uki]
-    assert nouk_card["group"] == "excluded"
-    assert _gate(nouk_card, "requirements")["status"] == "verified_fail"
+    assert nouk_card["group"] == "needs_clarification"
+    assert nouk_card["hard_block"] is False
+    assert _gate(nouk_card, "requirements")["status"] == "unknown"
     assert "uk" in _gate(nouk_card, "requirements")["reason"].lower()
 
-    # Geology junior CV with 1 year < required 2 years -> excluded mismatch.
+    # Geology junior CV with 1 year < required 2 years -> compensable experience
+    # shortfall (lower Candidate Match), NOT automatic exclusion.
     one = _payload(await mcp.call_tool("evaluate_jobs", {
         "job_ids": [geo_2y], "constraints": geo_constraints,
         "cv_id": "cv_geo_1y", "limit": 5,
     }))
     one_card = _cards(one)[geo_2y]
-    assert one_card["group"] == "excluded"
-    assert _gate(one_card, "requirements")["status"] == "verified_fail"
+    assert one_card["group"] == "needs_clarification"
+    assert one_card["hard_block"] is False
+    assert _gate(one_card, "requirements")["status"] == "unknown"
     assert "2+ years" in _gate(one_card, "requirements")["reason"]
+    assert one_card["candidate_match"] < 100
 
-    # IT experience: 5+ years vs 2-year CV -> excluded; 2 years vs 5-year CV -> suitable.
+    # IT experience: 5+ years vs 2-year CV -> compensable gap, not excluded;
+    # 2 years vs 5-year CV -> suitable.
     it2_cv = _payload(await mcp.call_tool("evaluate_jobs", {
         "job_ids": [it_2y, it_5y], "constraints": {
             "mandatory": {"direct_employer_only": True, "home_location": "Blackpool"},
         }, "cv_id": "cv_sw2", "limit": 5,
     }))
     cards2 = _cards(it2_cv)
-    assert cards2[it_5y]["group"] == "excluded"
-    assert _gate(cards2[it_5y], "requirements")["status"] == "verified_fail"
+    assert cards2[it_5y]["group"] == "needs_clarification"
+    assert cards2[it_5y]["hard_block"] is False
+    assert _gate(cards2[it_5y], "requirements")["status"] == "unknown"
     assert cards2[it_2y]["group"] == "suitable_now", cards2[it_2y]["gates"]
     it5_cv = _payload(await mcp.call_tool("evaluate_jobs", {
         "job_ids": [it_5y], "constraints": {

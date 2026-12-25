@@ -1,4 +1,4 @@
-# Workflow and lessons learned (v0.5.0)
+# Workflow and lessons learned (v0.5.1)
 
 One compact path from a request to a verified, honest answer:
 
@@ -21,6 +21,27 @@ get_status / manage_profiles list
 
 ## Invariants moved into the MCP (not model memory)
 
+- **Argument compatibility (v0.5.1):** MCP normalizes JSON-string objects/arrays
+  before validation only when the declared schema expects that type and the
+  parsed shape matches; scalar strings are never guessed and invalid values
+  fail closed. Instructions tool descriptions avoid `DeferredToolCall` priming
+  and direct the model to call tools by name with JSON objects/arrays.
+- **Browser efficiency (v0.5.1):** `extract="job"` returns one-call structured job
+  details + requirements; `browser_form(autofill=true)` batch-fills verified
+  profile answers in one call and leaves only ask_user/unknown/cv_upload/dynamic
+  fields; responses carry `compacted` metadata under the client limit; repeated
+  identical no-op actions are stopped with `loop_guard`/`repeated_noop_action`;
+  short portal playbooks are returned only on the matching host.
+- **Flexible match (v0.5.1):** `evaluate_jobs` classifies critical/substantial/
+  desirable/unknown requirements, estimates Candidate Match and Opportunity
+  Value separately (confidence shown; no false precision), excludes Hard Blocks,
+  admits 90%+ and Strategic Opportunities (80–89% + opportunity threshold,
+  default 85), drops low matches from `recommendations`, and keeps related
+  same-reference/different-role postings separate.
+- **Consistent status metadata (v0.5.1):** status updates rewrite current
+  `evidence.status`/`record_status`, move stale blocker/status values into dated
+  `evidence.history`, preserve submission proofs/CV checksum and never
+  auto-fix unproven records.
 - **Two canonical CVs + automatic sync (v0.5.0):** `list_cvs()` exposes exactly two
   active CVs — Engineering Geology and Data Engineering. The MCP checks both public
   Google Drive file IDs at task start (`get_status`, `list_cvs`, new `search_jobs`,

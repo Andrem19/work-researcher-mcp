@@ -64,8 +64,8 @@ INSTRUCTIONS = (
     "SAFETY: never read credentials/Login Data/cookies, never serve CVs via HTTP or Base64 through model/DOM; "
     "browser_upload takes ONE concrete file inside cv_dir/data_dir and must be confirmed (upload.confirmed "
     "filename/size); prefer browser_wait(text/selector/url_contains) state waits; stale ref -> fresh snapshot; "
-    "CAPTCHA/2FA/manual chooser -> ask the user. DeferredToolCall `input` MUST be a JSON OBJECT (never a JSON "
-    "string); never invent DeferredCall/DeferredTurn. State persists after compaction: reuse search_id / "
+    "CAPTCHA/2FA/manual chooser -> ask the user. Call work-researcher tools directly by their normal names and "
+    "pass structured arguments as JSON objects/arrays (never JSON strings). State persists after compaction: reuse search_id / "
     "cv_pinning / coverage / list_stored_jobs; retry a failed operation at most once with a different approach, "
     "then report an honest blocker.\n"
     "APPLY only on a later explicit user request naming the vacancy: check_applied(job_ids=[...]) -> "
@@ -630,6 +630,9 @@ def create_server(settings: Settings | None = None) -> tuple[MCPServer, Settings
     configure_logging(settings)
     mcp = MCPServer("work-researcher", instructions=INSTRUCTIONS, version=__version__)
     _register_tools(mcp, settings)
+    from .tool_args import install_argument_normalization
+
+    install_argument_normalization(mcp)
     return mcp, settings
 
 
@@ -3513,14 +3516,22 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         cursor: str | None = None,
         include_details: bool = False,
     ) -> dict:
-        """Strict hard-gate screening with evidence and three final groups.
+        """Strict hard-gate screening + flexible match/opportunity ranking.
 
         Every applicable gate returns verified_match / verified_fail / unknown with
         reason, source URL and check date. Only jobs with ALL applicable gates
         verified_match may appear in `suitable_now`; any verified_fail goes to
         `excluded`; remaining jobs go to `needs_clarification` with concrete
-        questions. Responses are compact JSON bounded by `resultBudget`; page with
-        `next_cursor` (continues from the stored snapshot without re-evaluating).
+        questions. Each card also carries `candidate_match` (weighted estimate
+        0-100), `opportunity_value` (0-100), `match_confidence`,
+        `match_category` (excellent/strong/strategic/low/hard_block), requirement
+        categories (critical/substantial/desirable/unknown), matches, missing
+        compensable gaps and short recommendation reason. `recommendations` is
+        the ranked admissible list: Hard Blocks excluded; >=90% Strong/Excellent;
+        80-89% admitted only when Opportunity Value meets the configurable
+        threshold (default 85); <80% not in the main ranking. This is an expert
+        estimate, not a statistical probability. Responses are compact JSON
+        bounded by `resultBudget`; page with `next_cursor`.
 
         `constraints` may separate `mandatory`, `preferences` and technical
         `defaults`; only user-given conditions become hard gates (no automatic
@@ -3674,6 +3685,41 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     cv_id=chosen_cv_id, cv_filename=cv_filename, search_context=ctx,
                 ))
             groups = evaluation.rank_and_group(evaluated)
+            recommended_cards = evaluation.build_recommendations(groups)
+            match_thresholds = dict(getattr(settings, "evaluation", None) or {})
+            for th_key in (
+                "excellent_match", "strong_match", "strategic_min_match",
+                "strategic_min_opportunity", "low_match_threshold",
+            ):
+                if constraints.get(th_key) is not None:
+                    match_thresholds[th_key] = constraints[th_key]
+            recommendations_summary = []
+            for c in recommended_cards[:20]:
+                m = c.get("match") or {}
+                recommendations_summary.append({
+                    "rank": c.get("recommendation_rank"),
+                    "job_id": c.get("job_id"),
+                    "title": c.get("title"),
+                    "company": c.get("company"),
+                    "location_text": c.get("location_text"),
+                    "candidate_match": c.get("candidate_match"),
+                    "opportunity_value": c.get("opportunity_value"),
+                    "match_confidence": c.get("match_confidence"),
+                    "match_category": c.get("match_category"),
+                    "recommendation_tier": c.get("recommendation_tier"),
+                    "ranking_score": c.get("ranking_score"),
+                    "recommended": c.get("recommended"),
+                    "reason": c.get("recommendation_reason"),
+                    "matches": (m.get("matches") or [])[:3],
+                    "missing": (m.get("missing") or [])[:3],
+                    "compensable": (m.get("compensable") or [])[:2],
+                    "unknown_conditions": (m.get("unknown_conditions") or [])[:3],
+                    "group": c.get("group"),
+                })
+            recommendation_counts: dict[str, int] = {}
+            for card in [c for g in groups.values() for c in g]:
+                tier = str(card.get("recommendation_tier") or card.get("match_category") or "unknown")
+                recommendation_counts[tier] = recommendation_counts.get(tier, 0) + 1
             # Count each unique job_id once; groups are disjoint by construction.
             evaluated_job_ids = [item["card"]["job_id"] for item in evaluated]
             unique_evaluated_ids = list(dict.fromkeys(evaluated_job_ids))
@@ -3683,6 +3729,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "needs_clarification": "no verified_fail, at least one unknown gate + concrete question",
                 "excluded": "at least one verified_fail with reason",
                 "unknown_stays_unknown": True,
+                "match_scoring": (
+                    "Candidate Match (0-100) is a weighted estimate, not a probability; "
+                    "Hard Block excludes critical incompatibilities; 80-89% + Opportunity Value "
+                    ">= threshold is a Strategic Opportunity; low match is not recommended."
+                ),
             }
             cv_info = {
                 "cv_id": chosen_cv_id, "filename": cv_filename,
@@ -3719,6 +3770,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "errors": errors,
                 "counts": counts,
                 "groups": groups,
+                "recommendations": recommendations_summary,
+                "recommendation_counts": recommendation_counts,
+                "match_thresholds": match_thresholds,
                 "rules": rules,
                 "verdicts": verdicts,
             }
@@ -3789,6 +3843,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "page_limited_by_budget": False,
                 "evaluationRun": {"id": snapshot_id_val, "reused": bool(reused)},
                 "groups": {"suitable_now": [], "needs_clarification": [], "excluded": []},
+                "recommendations": snapshot.get("recommendations") or [],
+                "recommendation_counts": snapshot.get("recommendation_counts") or {},
+                "match_thresholds": snapshot.get("match_thresholds") or {},
                 "verdicts": snapshot.get("verdicts") or [],
                 "rules": snapshot.get("rules") or {},
                 "details_available": True,
@@ -4001,11 +4058,13 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
     @mcp.tool()
     async def browser_open(url: str, headless: bool | None = None,
-                           extract: Literal["jobs"] | None = None) -> dict:
+                           extract: Literal["jobs", "job"] | None = None) -> dict:
         """Open a URL in the persistent browser; returns first snapshot.
-        extract="jobs" also extracts structured job cards in the same pass
-        (no browser_eval needed): url, source/IDs, title, company, location,
-        salary, work_mode, text. Universal DOM/JSON-LD fallback; elements/text stay."""
+        extract="jobs" extracts structured job cards (url, source/IDs, title,
+        company, location, salary, work_mode, text); extract="job" returns one
+        job detail (title, employer, location, salary, description, mandatory
+        and desirable requirements, apply_url, source_job_id) — no browser_eval
+        needed. Universal DOM/JSON-LD fallback; elements/text stay."""
         try:
             return await get_session(settings).open(url, headless, extract=extract)
         except Exception as exc:  # noqa: BLE001
@@ -4017,15 +4076,16 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         filter_text: str | None = None,
         text_chars: int = 800,
         modal_only: bool = False,
-        extract: Literal["jobs"] | None = None,
+        extract: Literal["jobs", "job"] | None = None,
     ) -> dict:
         """Look at the page: numbered elements + text; extract="jobs" adds
-        structured job cards (URL, IDs, title, company, location, salary,
-        mode, text) in the same pass; elements/text remain as fallback."""
+        structured job cards; extract="job" returns one job detail (title,
+        employer, location, salary, description, requirements, apply_url,
+        source_job_id) in the same pass; elements/text remain as fallback."""
         try:
-            if extract == "jobs":
+            if extract in ("jobs", "job"):
                 return await get_session(settings).snapshot(
-                    focus, filter_text, text_chars, modal_only, extract="jobs",
+                    focus, filter_text, text_chars, modal_only, extract=extract,
                 )
             return await get_session(settings).snapshot(focus, filter_text, text_chars, modal_only)
         except Exception as exc:  # noqa: BLE001
@@ -4033,7 +4093,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
     @mcp.tool()
     async def browser_form(employer: str | None = None,
-                           job_source: str | None = None) -> dict:
+                           job_source: str | None = None,
+                           autofill: bool = False,
+                           fill_values: dict | None = None) -> dict:
         """The dominant form with human labels per field + submit buttons.
 
         When the active candidate has a local permanent profile, also returns
@@ -4041,11 +4103,21 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         ``ask_user``/``unknown``) and ``profile_questions`` for truly unknown
         required fields. Pass the vacancy employer/job_source so employer-specific
         answers and the job-board source are matched; never copy a consent from
-        one employer to another."""
+        one employer to another.
+
+        autofill=true fills ALL mapped independent fields in ONE browser call
+        (verified values returned in ``autofill.results``/``fields_after``) and
+        leaves only ask_user/unknown/cv_upload/dynamic fields in
+        ``profile_suggestions_remaining``. fill_values={n_or_label: value}
+        overrides/adds specific fields. Does not submit the form."""
         try:
-            data = await get_session(settings).form()
+            session = get_session(settings)
+            data = await session.form()
             profile = profile_mod.load_profile(settings)
-            if profile.get("exists") and not profile_mod._is_profile_empty(profile):
+            profile_loaded = bool(profile.get("exists") and not profile_mod._is_profile_empty(profile))
+            suggestions: list[dict[str, Any]] = []
+            questions: list[str] = []
+            if profile_loaded:
                 suggestions, questions = profile_mod.resolve_form_fields(
                     data.get("fields") or [], profile, settings=settings,
                     employer=employer, job_source=job_source,
@@ -4055,7 +4127,65 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 data["profile_questions"] = questions
             else:
                 data["profile_loaded"] = False
-            return data
+            if not autofill and not fill_values:
+                return data
+
+            fields_by_n = {f.get("n"): f for f in (data.get("fields") or [])}
+            assignments: dict[Any, dict[str, Any]] = {}
+            for sg in suggestions:
+                if sg.get("status") == "resolved" and sg.get("value") is not None:
+                    assignments[sg.get("n")] = {
+                        "n": sg.get("n"), "value": sg.get("value"),
+                        "field": sg.get("field"), "label": sg.get("label"),
+                    }
+            for key, value in (fill_values or {}).items():
+                target = None
+                if isinstance(key, int):
+                    target = key if key in fields_by_n else None
+                elif str(key).isdigit() and int(key) in fields_by_n:
+                    target = int(key)
+                else:
+                    key_low = str(key).strip().lower()
+                    for f in data.get("fields") or []:
+                        if key_low and (
+                            key_low == str(f.get("label") or "").strip().lower()
+                            or key_low == str(f.get("name") or "").strip().lower()
+                            or key_low in str(f.get("label") or "").lower()
+                        ):
+                            target = f.get("n")
+                            break
+                if target is not None:
+                    assignments[target] = {
+                        "n": target, "value": value,
+                        "field": (fields_by_n.get(target) or {}).get("name"),
+                        "label": (fields_by_n.get(target) or {}).get("label"),
+                    }
+            result = await session.fill_many(list(assignments.values()))
+            remaining = [
+                sg for sg in suggestions
+                if sg.get("status") not in ("resolved",) or sg.get("n") not in assignments
+            ]
+            return {
+                "url": data.get("url"),
+                "profile_loaded": profile_loaded,
+                "autofill": {
+                    "requested": len(assignments),
+                    "filled": result.get("filled"),
+                    "verified": result.get("verified"),
+                    "skipped": result.get("skipped"),
+                    "failed": result.get("failed"),
+                    "results": result.get("results") or [],
+                },
+                "fields_after": result.get("fields_after") or [],
+                "submit_buttons": result.get("submit_buttons") or data.get("submit_buttons") or [],
+                "profile_questions": questions,
+                "profile_suggestions_remaining": remaining,
+                "next_action": (
+                    "Verify filled values in autofill.results/fields_after; handle remaining "
+                    "ask_user/unknown/cv_upload fields separately (browser_upload for CV; ask "
+                    "the user for ask_user answers), then submit/next with browser_click."
+                ),
+            }
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
@@ -4161,7 +4291,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
     @mcp.tool()
     async def browser_eval(js: str) -> dict:
-        """Evaluate JS on the page. When calling via DeferredToolCall, pass input as a JSON object {\"js\": \"...\"} (never a string)."""
+        """Evaluate JS on the page. Call this tool directly with {"js": "..."} and return compact JSON-serializable values; prefer browser_snapshot(extract="job"|"jobs") and browser_form for structured extraction/filling."""
         try:
             return await get_session(settings).evaluate(js)
         except Exception as exc:  # noqa: BLE001

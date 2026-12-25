@@ -1,4 +1,4 @@
-# Work Researcher MCP v0.5.0
+# Work Researcher MCP v0.5.1
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -72,6 +72,15 @@ record_application ──► SQLite memory: never apply to the same job twice
   `context_window` (or an explicit `response_profile`), so a small local
   model gets compact resumable pages while a large model can take wider
   pages. Full result sets always live in SQLite.
+- **v0.5.1 reliability & quality**: safe MCP argument normalization for
+  stringified JSON objects/arrays (no guessing, no DeferredToolCall priming);
+  structured one-call job extraction (`browser_open(..., extract="job")`),
+  batch profile autofill (`browser_form(autofill=true)`), compact browser
+  payloads, loop/no-op guards and short portal playbooks; flexible Candidate
+  Match + Opportunity Value with Hard Block, Strategic Opportunity (80–89%
+  match with configurable opportunity threshold), ranked `recommendations`
+  and confidence/reason fields; consistent application status metadata with
+  dated history of superseded blockers.
 - **Isolated candidate profiles** — switch between people without mixing CVs,
   application history or persistent browser logins. The
   original single-account folders remain the default and require no migration.
@@ -160,6 +169,51 @@ drive_file_id = "1pLauXGAd-Z9SGsacZisp0BXj6qhpaYnJ"
   warning; never delete working files or corrupt the index. A local file that
   is missing/corrupt while Drive is unreachable is marked unavailable and the
   MCP refuses to start/record an application with an unverified CV.
+
+## v0.5.1: evaluation, browser and status-metadata improvements
+
+- **Argument compatibility:** `MCPServer.call_tool` normalizes ONLY strings
+  that are valid JSON matching a declared object/array schema before strict
+  validation (scalar/string fields such as `js`/`query` are untouched;
+  malformed or wrong-shaped values still fail closed). Tool descriptions and
+  instructions no longer mention/prime `DeferredToolCall` and tell the model to
+  call tools directly with JSON objects/arrays.
+- **Browser efficiency:** `browser_open`/`browser_snapshot` accept
+  `extract="job"` returning title, employer, location, salary, description,
+  mandatory/desirable requirements, apply_url and source_job_id in one call;
+  `browser_form(autofill=true, employer=..., job_source=..., fill_values=...)`
+  fills all mapped independent fields in one call and returns per-field
+  verification + remaining questions. Responses are compacted under the client
+  transfer limit (`compacted`, `elements_total`, `details_hint`); repeated
+  identical no-op evals/clicks/sets return `loop_guard`/`repeated_noop_action`
+  with `state_changed`/`no_change_streak`; short portal playbooks are returned
+  only for matching hosts (SuccessFactors, Workday, Indeed, Reed,
+  SmartRecruiters, Eploy, Ashby).
+- **Flexible matching:** `evaluate_jobs` adds requirement categories
+  (critical/substantial/desirable/unknown), `candidate_match` (0–100 weighted
+  expert estimate, not a probability), `opportunity_value` (0–100 from
+  explicit salary/benefits/conditions only), `match_confidence`,
+  `match_category` (`excellent`/`strong`/`strategic`/`low`/`hard_block`),
+  `matches`, `missing`, `compensable`, `unknown_conditions`, short
+  `recommendation_reason`, and a ranked top-level `recommendations` list.
+  Hard Blocks (critical legal/licence/clearance/language/degree
+  incompatibilities) are excluded regardless of salary; compensable gaps lower
+  the match but do not auto-exclude; Strategic Opportunities (80–89%) enter
+  only when `opportunity_value >= strategic_min_opportunity` (default 85,
+  configurable in `[evaluation]` or per-call constraints). An incomplete
+  description yields low confidence/capped estimate; unpublished salary is
+  never inflated. Same-agency-reference postings with different
+  titles/responsibilities remain separate with `related_opportunities`
+  (Ernest Gordon `BBBH28462` case); identical vacancies across boards still
+  merge through dedup.
+- **Status metadata:** `update_application` keeps `evidence.status` /
+  `record_status` consistent with the top-level status and moves stale
+  `blocker`/status fields into `evidence.history` events (idempotent, proofs
+  and CV checksum preserved). Audited migration
+  `scripts/fix_application_status_metadata.py` fixes only records with
+  sufficient proof, backs up SQLite first and runs `PRAGMA integrity_check`.
+  Halliburton `app_0cc224379fa7` is consistent; SLB stays withdrawn/not
+  submitted; historical attempts remain in `history`.
 - **Two tracks:** `engineering_geology` CV for Engineering Geology,
   Geotechnical Engineering, Geo-Environmental Engineering, Ground Investigation,
   Environmental Geoscience, Geophysics and adjacent geological/engineering

@@ -252,6 +252,20 @@ JOBS_EMPTY_PAGE = """
 <a href="/">Back home</a>
 """
 
+JOB_DETAIL_PAGE = """
+<h1>Graduate Engineering Geologist</h1>
+<div class="company">North West Geoscience Ltd</div>
+<div class="location">Blackpool, Lancashire</div>
+<div class="salary">£36,000 - £40,000 per year</div>
+<div class="job-description">
+<p>Entry-level graduate engineering geologist role supporting ground investigation,
+borehole logging, trial pits and factual reporting. Full UK driving licence required.
+BSc in Geology or Geoscience essential. Experience with logging software desirable.</p>
+<p>You will work with a supportive team and receive structured training and career progression.</p>
+</div>
+<a class="apply" href="/ats/simple">Apply now</a>
+"""
+
 SMART_APPLY_PAGE = """
 <h1>Employer Smart Apply</h1>
 <label>Upload CV <input type="file" id="smart_cv" name="cv_file" accept=".docx,.pdf" aria-label="Upload CV"></label>
@@ -597,6 +611,21 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, _page("Job cards", JOBS_CARDS_PAGE))
         elif path == "/jobs-empty":
             self._send(200, _page("No jobs", JOBS_EMPTY_PAGE))
+        elif path == "/job-detail":
+            self._send(200, _page("Graduate Engineering Geologist", JOB_DETAIL_PAGE))
+        elif path == "/large":
+            inputs = "".join(
+                f"<label>Field {i} for large form</label><input name='f{i}' value='v{i}'>"
+                for i in range(80)
+            )
+            selects = "".join(
+                f"<label>Select {i}</label><select name='s{i}'>"
+                + "".join(f"<option value='o{j}'>Option number {j}</option>" for j in range(25))
+                + "</select>"
+                for i in range(20)
+            )
+            body = "<h1>Large form</h1><p>" + ("Long page text for compaction. " * 250) + "</p>" + inputs + selects
+            self._send(200, _page("Large form", body))
         elif path == "/smart-apply":
             self._send(200, _page("Smart Apply", SMART_APPLY_PAGE))
         elif path == "/ats/indeed-smart-apply":

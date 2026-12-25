@@ -1163,6 +1163,66 @@ async def create_application(conn: aiosqlite.Connection, job_id: str,
     return app_id
 
 
+def normalize_status_metadata(
+    evidence: dict | None,
+    new_status: str,
+    previous_status: str | None = None,
+    *,
+    at: str | None = None,
+) -> dict:
+    """Keep current evidence status metadata consistent with the top-level status.
+
+    Older records could retain stale current fields (e.g. ``status: BLOCKED``,
+    ``record_status: applying``, ``blocker``) after a later successful
+    submission. Such values are moved into evidence ``history`` as an event
+    (with timestamps), never discarded; current fields are set to the real
+    top-level status. Idempotent: repeating the same transition adds no event.
+    """
+    ev = dict(evidence or {})
+    at = at or now_iso()
+    history = list(ev.get("history") or []) if isinstance(ev.get("history"), list) else []
+    stale: dict[str, Any] = {}
+    for key in ("status", "record_status", "blocker"):
+        if key not in ev:
+            continue
+        val = ev[key]
+        if key == "blocker":
+            if val and new_status not in ("blocked", "applying", "planned"):
+                stale[key] = val
+        elif str(val or "").strip().lower() != new_status.lower():
+            stale[key] = val
+    if stale:
+        dedup = (
+            previous_status,
+            new_status,
+            tuple(sorted((k, str(v)) for k, v in stale.items())),
+        )
+        already = any(
+            isinstance(h, dict)
+            and h.get("event") == "status_metadata_normalized"
+            and (
+                h.get("from_status"), h.get("to_status"),
+                tuple(sorted((k, str(v)) for k, v in (h.get("previous") or {}).items())),
+            ) == dedup
+            for h in history
+        )
+        if not already:
+            history.append({
+                "event": "status_metadata_normalized",
+                "from_status": previous_status,
+                "to_status": new_status,
+                "at": at,
+                "previous": stale,
+            })
+        for key in stale:
+            ev.pop(key, None)
+    ev["status"] = new_status
+    ev["record_status"] = new_status
+    if history:
+        ev["history"] = history
+    return ev
+
+
 async def update_application(conn: aiosqlite.Connection, app_id: str,
                               status: str | None = None, notes: str | None = None,
                               cover_letter: str | None = None,
@@ -1207,9 +1267,12 @@ async def update_application(conn: aiosqlite.Connection, app_id: str,
     if cover_letter is not None:
         sets.append("cover_letter=?")
         vals.append(cover_letter)
-    if evidence is not None:
+    if evidence is not None or status:
         merged = json.loads(d.get("evidence") or "{}")
-        merged.update(evidence)
+        if evidence is not None:
+            merged.update(evidence)
+        if status:
+            merged = normalize_status_metadata(merged, status, d.get("status"))
         sets.append("evidence=?")
         vals.append(json.dumps(merged, ensure_ascii=False))
     vals.append(app_id)

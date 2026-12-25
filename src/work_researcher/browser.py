@@ -18,10 +18,14 @@ Design rules (why this is fast for an agent):
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
+import re
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from .config import Settings
 
@@ -248,6 +252,255 @@ _JOBS_JS = r"""
 """
 
 
+_JOB_DETAIL_JS = r"""
+() => {
+  const clean = (v, n) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const textOf = (el) => clean((el && (el.innerText || el.textContent)) || '', 16000);
+  const pickText = (sels) => {
+    for (const s of sels) {
+      const el = document.querySelector(s);
+      if (el) { const t = clean(textOf(el), 120); if (t) return t; }
+    }
+    return null;
+  };
+  let ld = null;
+  document.querySelectorAll('script[type="application/ld+json"]').forEach((s) => {
+    try {
+      const data = JSON.parse(s.textContent || '');
+      const visit = (o) => {
+        if (!o || typeof o !== 'object' || ld) return;
+        if (Array.isArray(o)) { o.forEach(visit); return; }
+        const ts = Array.isArray(o['@type']) ? o['@type'] : [o['@type']];
+        if (ts.includes('JobPosting')) ld = o;
+        if (o['@graph']) visit(o['@graph']);
+      };
+      visit(data);
+    } catch (e) {}
+  });
+  const locText = (jl) => {
+    if (!jl) return null;
+    if (typeof jl === 'string') return clean(jl, 160);
+    const a = jl.address || jl;
+    if (Array.isArray(a)) return a.map(locText).filter(Boolean).slice(0, 2).join('; ') || null;
+    if (typeof a === 'string') return clean(a, 160);
+    const parts = [a.addressLocality, a.addressRegion, a.postalCode, a.addressCountry].filter(Boolean);
+    return parts.length ? clean(parts.join(', '), 160) : null;
+  };
+  const salaryText = (b) => {
+    if (!b) return null;
+    if (typeof b === 'string') return clean(b, 120);
+    const v = b.value || b;
+    const cur = b.currency || '';
+    const unit = v.unitText || '';
+    if (typeof v === 'number' || typeof v === 'string') return clean(cur + ' ' + v + ' ' + unit, 120);
+    const mn = v.minValue != null ? v.minValue : v.value;
+    const mx = v.maxValue != null ? v.maxValue : v.value;
+    if (mn != null && mx != null && mn !== mx) return clean(cur + ' ' + mn + ' - ' + mx + ' ' + unit, 120);
+    if (mn != null) return clean(cur + ' ' + mn + ' ' + unit, 120);
+    return null;
+  };
+  const bodyText = clean((document.body && document.body.innerText) || '', 16000);
+  const descEl = document.querySelector(
+    '[class*="job-description" i],[class*="jobDescription" i],#jobDescription,[data-testid*="description" i],'
+    + 'article,main');
+  let description = descEl ? textOf(descEl) : bodyText;
+  if (ld && ld.description) {
+    const div = document.createElement('div');
+    div.innerHTML = String(ld.description);
+    const ldText = clean(div.textContent || '', 16000);
+    if (ldText.length > description.length || description.length < 250) description = ldText;
+  }
+  if (!description || description.length < 250) description = bodyText;
+  const heading = document.querySelector('h1');
+  const jsonTitle = ld && (ld.title || ld.name);
+  const title = clean(jsonTitle || (heading && heading.innerText) || document.title, 220);
+  const org = ld && ld.hiringOrganization;
+  const company = clean((org && typeof org === 'object' ? org.name : org) || pickText([
+    '[class*="company" i],[class*="employer" i],[data-company],[data-testid*="company" i]',
+    '[itemprop="hiringOrganization"]', 'a[href*="/company/"]'
+  ]), 180);
+  const location_text = locText(ld && ld.jobLocation) || locText(ld && ld.applicantLocationRequirements) || pickText([
+    '[class*="location" i],[data-testid*="location" i],[itemprop="jobLocation"]'
+  ]);
+  const salMatch = bodyText.match(/(?:£|\$|€)\s?[0-9][0-9,]*(?:\.\d+)?(?:\s*(?:-|–|to)\s*(?:£|\$|€)?\s?[0-9][0-9,]*)?(?:\s*(?:per\s+year|a\s+year|p\/a|annum|per\s+hour|per\s+day))?/i);
+  const salary_raw = salaryText(ld && ld.baseSalary) || pickText([
+    '[class*="salary" i],[class*="pay" i],[data-salary],[data-testid*="salary" i]'
+  ]) || (salMatch ? clean(salMatch[0], 120) : null);
+  let apply_url = null;
+  for (const el of Array.from(document.querySelectorAll('a,button'))) {
+    const t = clean(el.innerText || el.value || el.getAttribute('aria-label') || '', 80);
+    if (/apply|start application|submit application/i.test(t)) {
+      const href = el.getAttribute('href');
+      if (href && !/^(#|javascript:)/i.test(href)) {
+        try { apply_url = new URL(href, location.href).href; } catch (e) {}
+        if (apply_url) break;
+      }
+    }
+  }
+  const idSource = (ld && ld.identifier && (typeof ld.identifier === 'string' ? ld.identifier : ld.identifier.value)) || null;
+  const m = location.href.match(/[?&](?:jk|jobId|job_id|id|requisitionId|reqId|vacancyId)=([A-Za-z0-9_-]{3,48})/)
+    || location.href.match(/\/(?:jobs?|vacancies|careers?)\/([A-Za-z0-9_-]{4,48})(?:[/?#]|$)/);
+  return {
+    url: location.href,
+    title: title || null,
+    company: company || null,
+    location_text: location_text || null,
+    salary_raw: salary_raw || null,
+    description: description,
+    apply_url: apply_url,
+    source_job_id: (m && m[1]) || (idSource != null ? String(idSource) : null),
+    work_mode: ld && String(ld.jobLocationType || '').toUpperCase().includes('TELECOMMUTE') ? 'remote' : null,
+    posted_at: (ld && ld.datePosted) || null,
+    application_deadline: (ld && ld.validThrough) || null,
+    extraction: ld ? 'jsonld+dom' : 'dom',
+  };
+}
+"""
+
+_STATE_JS = r"""
+() => {
+  const vals = Array.from(document.querySelectorAll('input,select,textarea'))
+    .slice(0, 120).map(e => (e.name || e.id || '') + ':' + (e.type === 'checkbox' || e.type === 'radio' ? (e.checked ? '1' : '0') : String(e.value || '').slice(0, 60)));
+  const t = document.body ? String(document.body.innerText || '') : '';
+  return location.href + '|' + document.title + '|' + t.length + '|' + vals.join(';') + '|' + t.slice(0, 300);
+}
+"""
+
+COMPACT_RESPONSE_BYTES = 24_000
+
+# Short, verified portal hints returned only while on that portal host.
+PORTAL_PLAYBOOKS: dict[str, dict[str, Any]] = {
+    "successfactors": {
+        "portal": "SAP SuccessFactors",
+        "tips": [
+            "SAP UI5 pages may render fields/buttons inside shadow DOM or iframes; call browser_form first for the full field list and profile suggestions.",
+            "Use browser_form(autofill=true, employer=..., job_source=...) to fill independent fields in one call; handle dependent selects separately with browser_wait/browser_set.",
+            "After Save/Next wait for concrete text/state with browser_wait(text=...) instead of repeated browser_eval polling; verify confirmation page before record_application.",
+        ],
+    },
+    "workday": {
+        "portal": "Workday",
+        "tips": [
+            "Workday flows are multi-page: use browser_snapshot(extract='job') on the advert and browser_form(autofill=true) on each page.",
+            "Wait for the next page heading/button text with browser_wait before filling; upload CV with browser_upload and verify upload.confirmed.",
+        ],
+    },
+    "indeed": {
+        "portal": "Indeed",
+        "tips": [
+            "Indeed Smart Apply is an in-page modal: use browser_snapshot(modal_only=true) for wizard questions and browser_form(autofill=true) for mapped fields.",
+            "Avoid repeated DOM queries; wait for known confirmation text with browser_wait(text=...).",
+        ],
+    },
+    "reed": {
+        "portal": "Reed",
+        "tips": [
+            "Reed apply wizard is a modal: never close it; use browser_snapshot(modal_only=true) for each question page.",
+            "Use browser_form(autofill=true) for profile-mapped answers; verify the attached CV filename before Submit.",
+        ],
+    },
+    "smartrecruiters": {
+        "portal": "SmartRecruiters",
+        "tips": [
+            "One long application form: call browser_form(autofill=true) once to fill all mapped fields, then review only ask_user/dynamic fields.",
+            "Upload CV with browser_upload on the file input ref and verify upload.confirmed.",
+        ],
+    },
+    "eploy": {
+        "portal": "Eploy",
+        "tips": [
+            "Long equal-opportunities and availability form: browser_form(autofill=true) fills mapped selects in one call; review unmapped questions manually.",
+        ],
+    },
+    "ashby": {
+        "portal": "Ashby",
+        "tips": [
+            "Ashby forms are React-controlled: use browser_form(autofill=true) (dispatches input/change events) and verify fields_after values; wait for confirmation text.",
+        ],
+    },
+}
+
+
+def portal_playbook(url: str | None) -> dict[str, Any] | None:
+    low = (url or "").lower()
+    for key, pb in PORTAL_PLAYBOOKS.items():
+        if key in low:
+            return pb
+    return None
+
+
+def _json_size(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8"))
+
+
+def compact_payload(data: dict[str, Any], max_bytes: int = COMPACT_RESPONSE_BYTES) -> dict[str, Any]:
+    """Keep browser responses under the client truncation boundary.
+
+    The response stays self-contained; when it had to be shortened it reports
+    `compacted`, `elements_total` and a hint for fetching focused details
+    (browser_snapshot/focus/filter_text or extract="job").
+    """
+    if _json_size(data) <= max_bytes:
+        return data
+    out = dict(data)
+    orig_elements = len(out.get("elements") or [])
+    steps: list[str] = []
+
+    def slim(el: dict[str, Any], opt_n: int = 8, name_n: int = 70) -> dict[str, Any]:
+        e = dict(el)
+        if isinstance(e.get("name"), str):
+            e["name"] = e["name"][:name_n]
+        if isinstance(e.get("options"), list) and len(e["options"]) > opt_n:
+            e["options"] = e["options"][:opt_n]
+            e["options_truncated"] = True
+        return e
+
+    if isinstance(out.get("text"), str) and len(out["text"]) > 600:
+        out["text"] = out["text"][:600] + "…"
+        steps.append("text:600")
+    if isinstance(out.get("jobs"), list):
+        jobs = []
+        for j in out["jobs"][:10]:
+            jj = dict(j) if isinstance(j, dict) else j
+            if isinstance(jj, dict):
+                for k in ("text", "description"):
+                    if isinstance(jj.get(k), str) and len(jj[k]) > 600:
+                        jj[k] = jj[k][:600] + "…"
+            jobs.append(jj)
+        out["jobs"] = jobs
+        steps.append("jobs:10x600")
+    if isinstance(out.get("elements"), list):
+        out["elements"] = [slim(e) for e in out["elements"][:90]]
+        steps.append("elements:90")
+    if _json_size(out) > max_bytes and isinstance(out.get("elements"), list):
+        out["elements"] = [slim(e, 4, 45) for e in out["elements"][:50]]
+        steps.append("elements:50")
+    if _json_size(out) > max_bytes and isinstance(out.get("elements"), list):
+        out["elements"] = [
+            {k: e.get(k) for k in ("n", "tag", "type", "name", "value") if k in e}
+            for e in out["elements"][:30]
+        ]
+        steps.append("elements:30-min")
+    if _json_size(out) > max_bytes:
+        out["text"] = ""
+        steps.append("text:omitted")
+    if _json_size(out) > max_bytes and isinstance(out.get("jobs"), list):
+        out["jobs"] = out["jobs"][:5]
+        steps.append("jobs:5")
+    if _json_size(out) > max_bytes:
+        out["elements"] = []
+        steps.append("elements:omitted")
+    out["compacted"] = True
+    out["compaction"] = steps
+    out["elements_total"] = orig_elements
+    out["details_hint"] = (
+        "Response compacted to stay under the client transfer limit; use "
+        "browser_snapshot(focus='inputs'|'buttons'|'links', filter_text=..., text_chars=..., "
+        "extract='job'|'jobs') or browser_form(autofill=true) for focused details."
+    )
+    return out
+
+
 UPLOAD_SETTLE_TIMEOUT_S = 4.0
 UPLOAD_POLL_MS = 100
 
@@ -375,6 +628,12 @@ class BrowserSession:
         self._ref_frames: dict[int, Any] = {}
         self._next_ref: int = 0
         self._confirmed_uploads: dict[tuple[str, str], dict[str, Any]] = {}
+        # Loop/state guards: compare lightweight page state before/after each
+        # action and stop identical no-op repeats instead of burning calls.
+        self._state_sig: str | None = None
+        self._last_action_sig: str | None = None
+        self._no_change_streak: int = 0
+        self._recent_evals: list[dict[str, Any]] = []
 
     @property
     def running(self) -> bool:
@@ -498,12 +757,57 @@ class BrowserSession:
             raise BrowserError("browser not open — call browser_open first")
         return self._page
 
-    async def _settle(self) -> None:
+    async def _settle(self, timeout_ms: int = 3500) -> None:
         page = self._active()
         try:
-            await page.wait_for_load_state("networkidle", timeout=8000)
+            await page.wait_for_load_state("networkidle", timeout=timeout_ms)
         except Exception:  # noqa: BLE001 - networkidle often times out; that's fine
             pass
+
+    async def _quick_state(self) -> str:
+        """Cheap page state signature for change/loop detection."""
+        if not self.running:
+            return ""
+        try:
+            sig = await self._active().evaluate(_STATE_JS)
+            return str(sig or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _annotate_state(self, snap: dict[str, Any], before: str | None,
+                        after: str | None, action_sig: str | None) -> dict[str, Any]:
+        if before is None or after is None:
+            snap["state_changed"] = True
+            return snap
+        changed = after != before
+        if action_sig and action_sig == self._last_action_sig and not changed:
+            self._no_change_streak += 1
+        elif changed or (action_sig and action_sig != self._last_action_sig):
+            self._no_change_streak = 0
+        if action_sig:
+            self._last_action_sig = action_sig
+        self._state_sig = after
+        snap["state_changed"] = bool(changed)
+        snap["no_change_streak"] = int(self._no_change_streak)
+        return snap
+
+    def _loop_guard(self, action_sig: str) -> dict[str, Any] | None:
+        if action_sig == self._last_action_sig and self._no_change_streak >= 2:
+            return {
+                "ok": False,
+                "code": "repeated_noop_action",
+                "error": (
+                    "The same action was repeated without any page state change; "
+                    "do not repeat it again."
+                ),
+                "no_change_streak": self._no_change_streak,
+                "next_action": (
+                    "Take a fresh browser_snapshot (or browser_form / browser_wait for a concrete "
+                    "text/selector/url state) to see why nothing changed; if CAPTCHA/MFA/manual "
+                    "confirmation is present, stop and ask the user."
+                ),
+            }
+        return None
 
     def _enrich_extracted_jobs(self, jobs: list[dict]) -> list[dict]:
         from . import dedup
@@ -675,7 +979,80 @@ class BrowserSession:
             data["job_count"] = extracted["job_count"]
             data["total_found"] = extracted["total_found"]
             data["extraction_method"] = extracted["extraction_method"]
-        return data
+        elif extract == "job":
+            detail = await self._extract_job_detail(page)
+            data["job"] = detail["job"]
+            data["job_count"] = 1 if detail["job"] else 0
+            data["extraction_method"] = detail["extraction_method"]
+        pb = portal_playbook(data.get("url"))
+        if pb:
+            data["portal_playbook"] = pb
+        return compact_payload(data)
+
+    async def _extract_job_detail(self, page) -> dict[str, Any]:
+        """One-call structured job detail extraction (JSON-LD + DOM + requirements)."""
+        from . import requirements as req_mod
+
+        best: dict[str, Any] = {}
+        methods: set[str] = set()
+        for frame in self._page_frames(page):
+            try:
+                data = await frame.evaluate(_JOB_DETAIL_JS)
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(data, dict):
+                continue
+            if data.get("extraction"):
+                methods.add(str(data["extraction"]))
+            score = len(str(data.get("description") or "")) + len(str(data.get("title") or "")) * 5
+            best_score = len(str(best.get("description") or "")) + len(str(best.get("title") or "")) * 5
+            if not best or score > best_score:
+                best = data
+        if not best:
+            return {"job": None, "extraction_method": "none"}
+        description = str(best.get("description") or "").strip()
+        reqs = req_mod.extract_requirements(description) if description else {
+            "hard": [], "desirable": [], "experience_years": None,
+        }
+        desirable_values = [str(r.get("value"))[:160] for r in (reqs.get("desirable") or [])[:8]]
+        if description:
+            try:
+                from .evaluation import _extract_extra_desirable_items
+
+                for item in _extract_extra_desirable_items(description):
+                    if item not in desirable_values:
+                        desirable_values.append(item[:160])
+            except Exception:  # noqa: BLE001
+                pass
+            # Inline "... experience with X desirable." phrasing.
+            for m in re.finditer(
+                r"(?:experience\s+(?:with|in|of)|knowledge\s+of|proficiency\s+(?:with|in))\s+"
+                r"([A-Za-z0-9+#.,/() -]{3,55}?)\s+desirable\b",
+                description, re.I,
+            ):
+                val = re.sub(r"\s+", " ", m.group(1)).strip(" .,;:-")
+                if val and val not in desirable_values:
+                    desirable_values.append(val[:160])
+        job = {
+            "url": best.get("url") or page.url,
+            "title": best.get("title"),
+            "company": best.get("company"),
+            "location_text": best.get("location_text"),
+            "salary_raw": best.get("salary_raw"),
+            "description": description[:12000],
+            "requirements": {
+                "mandatory": [str(r.get("value"))[:160] for r in (reqs.get("hard") or [])[:12]],
+                "desirable": desirable_values[:8],
+                "experience_years": reqs.get("experience_years"),
+            },
+            "apply_url": best.get("apply_url") or best.get("url") or page.url,
+            "source_job_id": best.get("source_job_id"),
+            "work_mode": best.get("work_mode"),
+            "posted_at": best.get("posted_at"),
+            "application_deadline": best.get("application_deadline"),
+            "extraction": best.get("extraction"),
+        }
+        return {"job": job, "extraction_method": "+".join(sorted(methods)) or "none"}
 
     def _page_frames(self, page) -> list:
         frames = []
@@ -691,8 +1068,8 @@ class BrowserSession:
     # ------------------------------------------------------------- actions ----
     async def open(self, url: str, headless: bool | None = None,
                    extract: str | None = None) -> dict:
-        if extract not in (None, "jobs"):
-            raise BrowserError("extract must be 'jobs' or omitted")
+        if extract not in (None, "jobs", "job"):
+            raise BrowserError("extract must be 'jobs', 'job' or omitted")
         page = await self.ensure(headless)
         try:
             resp = await page.goto(url, wait_until="domcontentloaded")
@@ -701,18 +1078,25 @@ class BrowserSession:
             resp = await page.goto(url, wait_until="domcontentloaded")
         await self._settle()
         self._confirmed_uploads.clear()
+        self._recent_evals.clear()
+        self._last_action_sig = None
+        self._no_change_streak = 0
         out = await self._snap(text_chars=600, extract=extract)
         out["http_status"] = resp.status if resp else None
+        self._state_sig = await self._quick_state()
+        out["state_changed"] = True
         return out
 
     async def snapshot(self, focus: str | None = None, filter_text: str | None = None,
                        text_chars: int = 800, modal_only: bool = False,
                        extract: str | None = None) -> dict:
         """Surgical page view. extract="jobs" adds structured job cards
-        (url, source/ID, title, company, location, salary, work_mode, text)
-        in the same pass; modal_only=true shows only the active dialog."""
-        if extract not in (None, "jobs"):
-            raise BrowserError("extract must be 'jobs' or omitted")
+        (url, source/ID, title, company, location, salary, work_mode, text);
+        extract="job" returns one job detail (title, employer, location,
+        salary, description, mandatory/desirable requirements, apply_url,
+        source_job_id) in the same pass; modal_only=true shows only the active dialog."""
+        if extract not in (None, "jobs", "job"):
+            raise BrowserError("extract must be 'jobs', 'job' or omitted")
         if modal_only:
             return await self._snap_modal(filter_text)
         return await self._snap(text_chars=text_chars, focus=focus,
@@ -757,12 +1141,20 @@ class BrowserSession:
         if not elements:
             data["note"] = ("no visible modal — if a wizard was expected, "
                             "click Apply / reopen it first")
-        return data
+        pb = portal_playbook(data.get("url"))
+        if pb:
+            data["portal_playbook"] = pb
+        return compact_payload(data)
 
     async def set(self, ref: int | str, value: str | list[str] | bool) -> dict:
-        """One mental model: set element #n to a value, whatever it is.
+        """One mental model: set element #n to one value, whatever it is.
         input/textarea → fill; select → select_option (list or 'value');
         checkbox/radio → check('true'/true) or uncheck."""
+        action_sig = f"set:{ref}:{json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)}"
+        guard = self._loop_guard(action_sig)
+        if guard:
+            return guard
+        before = await self._quick_state()
         page = self._active()
         tag = ""
         if isinstance(ref, int):
@@ -780,7 +1172,8 @@ class BrowserSession:
             await (el.check() if truthy else el.uncheck())
         else:
             await el.fill(str(value))
-        return await self._snap()
+        snap = await self._snap()
+        return self._annotate_state(snap, before, await self._quick_state(), action_sig)
 
     async def form(self) -> dict:
         page = self._active()
@@ -835,6 +1228,11 @@ class BrowserSession:
     async def click(self, ref: int | str, timeout_ms: int | None = None) -> dict:
         import time as _time
 
+        action_sig = f"click:{ref}"
+        guard = self._loop_guard(action_sig)
+        if guard:
+            return guard
+        before = await self._quick_state()
         el = await self._locate(ref)
         self._last_click = _time.monotonic()
         old_page = self._page
@@ -845,33 +1243,153 @@ class BrowserSession:
             except Exception:  # noqa: BLE001
                 pass
         await self._settle()
-        return await self._snap(text_chars=400)
+        snap = await self._snap(text_chars=400)
+        return self._annotate_state(snap, before, await self._quick_state(), action_sig)
 
     async def fill(self, ref: int | str, value: str, snapshot_after: bool = True) -> dict:
+        action_sig = f"fill:{ref}:{value}" if snapshot_after else None
+        guard = self._loop_guard(action_sig) if action_sig else None
+        if guard:
+            return guard
+        before = await self._quick_state() if snapshot_after else None
         el = await self._locate(ref)
         await el.fill(value)
         if not snapshot_after:
             return {"ok": True, "filled": ref}
-        return await self._snap()
+        snap = await self._snap()
+        return self._annotate_state(snap, before, await self._quick_state(), action_sig)
 
     async def type_text(self, ref: int | str, text: str, submit: bool = False) -> dict:
+        action_sig = f"type:{ref}:{text}:{submit}"
+        guard = self._loop_guard(action_sig)
+        if guard:
+            return guard
+        before = await self._quick_state()
         el = await self._locate(ref)
         await el.click()
         await el.type(text, delay=25)
         if submit:
             await el.press("Enter")
         await self._settle()
-        return await self._snap()
+        snap = await self._snap()
+        return self._annotate_state(snap, before, await self._quick_state(), action_sig)
 
     async def select(self, ref: int | str, values: list[str]) -> dict:
+        action_sig = f"select:{ref}:{values}"
+        guard = self._loop_guard(action_sig)
+        if guard:
+            return guard
+        before = await self._quick_state()
         el = await self._locate(ref)
         await el.select_option(values)
-        return await self._snap()
+        snap = await self._snap()
+        return self._annotate_state(snap, before, await self._quick_state(), action_sig)
 
     async def check(self, ref: int | str, state: bool = True) -> dict:
+        action_sig = f"check:{ref}:{state}"
+        guard = self._loop_guard(action_sig)
+        if guard:
+            return guard
+        before = await self._quick_state()
         el = await self._locate(ref)
         await (el.check() if state else el.uncheck())
-        return await self._snap()
+        snap = await self._snap()
+        return self._annotate_state(snap, before, await self._quick_state(), action_sig)
+
+    async def fill_many(self, assignments: list[dict[str, Any]]) -> dict[str, Any]:
+        """Fill several independent fields in one call and verify their values.
+
+        Each item: {n, value, field?, label?}. Skips file inputs and ask_user
+        entries; exceptions are reported per field without aborting others.
+        Dynamic/dependent controls are left to the agent after the returned
+        verification snapshot. Does not submit the form.
+        """
+        results: list[dict[str, Any]] = []
+        filled = skipped = failed = 0
+        for item in assignments:
+            ref = item.get("n")
+            value = item.get("value")
+            meta = {"n": ref, "field": item.get("field"), "label": item.get("label")}
+            if ref is None or value is None:
+                skipped += 1
+                results.append({**meta, "status": "skipped", "reason": "no value/ref"})
+                continue
+            try:
+                el = await self._locate(ref)
+                tag = (await el.evaluate("e => e.tagName.toLowerCase()")) or ""
+                typ = (await el.get_attribute("type") or "").lower()
+                if tag == "input" and typ == "file":
+                    skipped += 1
+                    results.append({**meta, "status": "skipped", "reason": "file input (use browser_upload)"})
+                    continue
+                if await el.is_disabled():
+                    skipped += 1
+                    results.append({**meta, "status": "skipped", "reason": "disabled"})
+                    continue
+                if tag == "select":
+                    vals = value if isinstance(value, list) else [str(value)]
+                    selected = await el.select_option(vals)
+                    actual = await el.evaluate("e => Array.from(e.selectedOptions || []).map(o => o.value)")
+                    ok = bool(selected is not None and (actual or selected))
+                    results.append({**meta, "status": "filled" if ok else "unverified", "value": actual[:3]})
+                elif tag == "input" and typ in ("checkbox", "radio"):
+                    truthy = value in (True, "true", "True", "1", "yes", "Yes")
+                    if typ == "radio":
+                        if truthy:
+                            await el.check()
+                        else:
+                            await el.uncheck()
+                    else:
+                        await (el.check() if truthy else el.uncheck())
+                    checked = await el.is_checked()
+                    ok = bool(checked) if truthy else not bool(checked)
+                    results.append({**meta, "status": "filled" if ok else "unverified", "value": checked})
+                else:
+                    text_val = str(value)
+                    await el.fill(text_val)
+                    actual = await el.input_value()
+                    ok = actual == text_val
+                    results.append({**meta, "status": "filled" if ok else "unverified", "value": actual[:80]})
+                if ok:
+                    filled += 1
+                else:
+                    failed += 1
+            except Exception as exc:  # noqa: BLE001 - per-field diagnostics
+                failed += 1
+                results.append({**meta, "status": "failed", "error": str(exc)[:180]})
+        form_after = await self.form()
+        current = {f.get("n"): f for f in (form_after.get("fields") or [])}
+        verified = 0
+        for r in results:
+            if r.get("status") != "filled":
+                continue
+            f = current.get(r.get("n"))
+            if not f:
+                r["status"] = "unverified"
+                continue
+            want = str(next((a.get("value") for a in assignments if a.get("n") == r.get("n")), ""))
+            got = str(f.get("value") or "")
+            if got == want or (got and want.lower() in got.lower()):
+                verified += 1
+                r["verified"] = True
+            else:
+                r["verified"] = False
+                r["after"] = got[:80]
+        self._state_sig = await self._quick_state()
+        return {
+            "filled": filled,
+            "verified": verified,
+            "skipped": skipped,
+            "failed": failed,
+            "results": results,
+            "url": form_after.get("url"),
+            "submit_buttons": form_after.get("submit_buttons") or [],
+            "fields_after": [
+                {"n": f.get("n"), "label": f.get("label"), "type": f.get("type"),
+                 "required": bool(f.get("required")), "value": f.get("value")}
+                for f in (form_after.get("fields") or [])
+            ],
+        }
 
     def _validate_upload_file(self, file_path: str) -> tuple[Path, dict]:
         """Validate ONE concrete allowed local file (never a directory)."""
@@ -1282,7 +1800,10 @@ class BrowserSession:
             await self._wait_text(text_gone, gone=True, timeout_ms=timeout_ms)
         if seconds:
             await page.wait_for_timeout(int(seconds * 1000))
-        return await self._snap(text_chars=400)
+        snap = await self._snap(text_chars=400)
+        after = await self._quick_state()
+        self._state_sig = after
+        return snap
 
     async def screenshot(self, name: str | None = None, full_page: bool = False) -> dict:
         page = self._active()
@@ -1294,8 +1815,59 @@ class BrowserSession:
 
     async def evaluate(self, js: str) -> dict:
         page = self._active()
+        before = await self._quick_state()
+        # Block the 3rd identical eval that returns the same result on an
+        # unchanged page (polling loops belong to browser_wait).
+        same = [e for e in self._recent_evals[-8:] if e.get("js") == js]
+        if (
+            len(same) >= 2
+            and same[-1].get("state") == before
+            and same[-2].get("state") == before
+            and same[-1].get("digest") == same[-2].get("digest")
+        ):
+            cached = dict(same[-1].get("response") or {"result": same[-1].get("result")})
+            cached.update({
+                "duplicate_prevented": True,
+                "state_changed": False,
+                "loop_guard": {
+                    "code": "repeated_identical_eval",
+                    "no_change_streak": len(same),
+                    "next_action": (
+                        "Use browser_wait(text=/selector=/url_contains=...) or browser_snapshot "
+                        "to observe the concrete page state instead of repeating this eval; "
+                        "if CAPTCHA/MFA/manual action is present, stop and ask the user."
+                    ),
+                },
+            })
+            return cached
         result = await page.evaluate(js)
-        return {"result": result}
+        after = await self._quick_state()
+        state_changed = after != before
+        response: dict[str, Any] = {
+            "result": result,
+            "state_changed": bool(state_changed),
+            "page_url": getattr(page, "url", None),
+        }
+        result_text = json.dumps(result, ensure_ascii=False, default=str)
+        if len(result_text) > 12000:
+            response["result"] = result_text[:12000] + "…"
+            response["truncated"] = True
+            response["full_chars"] = len(result_text)
+            response["note"] = (
+                "browser_eval result was capped; prefer browser_snapshot(extract='job'|'jobs') "
+                "or focused selectors and return compact JSON"
+            )
+        digest = hashlib.sha256(
+            json.dumps(result, ensure_ascii=False, default=str)[:8000].encode("utf-8")
+        ).hexdigest()
+        self._recent_evals.append({
+            "js": js, "state": after, "digest": digest, "result": result, "response": dict(response),
+        })
+        self._recent_evals = self._recent_evals[-12:]
+        if state_changed:
+            self._no_change_streak = 0
+        self._state_sig = after
+        return response
 
     async def tabs(self, action: str = "list", index: int | None = None) -> dict:
         if self._context is None:

@@ -2,6 +2,69 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.5.1] - 2026-12-25
+
+### Fixed
+- **DeferredToolCall / argument compatibility:** analyzed recorded sessions
+  `sess_fa29e59a-3356-4fe5-8916-5f0243c407dd` (650 tool calls, 37/37
+  DeferredToolCall failures = client-side `input` passed as JSON string for
+  `browser_eval`) and `session_cf6d98f891c642089a9dfd0006586ec8` (3 failures).
+  Removed `DeferredToolCall` priming from server instructions, tool
+  descriptions and Skill; added safe pre-validation normalization in
+  `tool_args.py`/`create_server` that parses only valid JSON strings matching
+  an object/array schema (scalar strings and ambiguous/invalid values remain
+  strict). Added regression tests with recorded payloads and idempotency check
+  (no duplicate applications on retry).
+- **Application status metadata:** `update_application` now sets current
+  `evidence.status`/`record_status` to the top-level status, preserves stale
+  `blocker`/status fields as dated `evidence.history` events (idempotent) and
+  keeps submission proofs/CV checksum. Added audited migration
+  `scripts/fix_application_status_metadata.py` (backup, proof-only fixes,
+  idempotent, `PRAGMA integrity_check`). Fixed Halliburton
+  `app_0cc224379fa7` (submitted consistent, BLOCKED/applying moved to history)
+  and SLB `app_00a0c75841d0` (remains withdrawn/not submitted); audit found no
+  other top-level contradictions among 77 applications.
+
+### Added
+- **Browser efficiency:** `browser_open`/`browser_snapshot` `extract="job"`
+  one-call structured job detail (title, employer, location, salary,
+  description, mandatory/desirable requirements, apply_url, source_job_id);
+  `browser_form(autofill=true, fill_values=...)` batch-fills mapped independent
+  fields in one call with per-field verification and remaining questions;
+  compact responses (`compacted`, `elements_total`, `details_hint`) under the
+  client transfer limit; `state_changed`/`no_change_streak` and loop guards
+  (`duplicate_prevented`, `repeated_noop_action`) with concrete next actions;
+  short host-specific portal playbooks (SuccessFactors, Workday, Indeed, Reed,
+  SmartRecruiters, Eploy, Ashby) loaded only when on that host; shorter
+  settle wait.
+- **Flexible matching and ranking:** `evaluate_jobs` now classifies
+  requirements into critical/substantial/desirable/unknown, computes separate
+  Candidate Match (0–100 weighted expert estimate) and Opportunity Value
+  (0–100 from explicit verified salary/benefits/conditions only), reports
+  match confidence/reason, matches/missing/compensable/unknown conditions,
+  supports Hard Block, Excellent 95+, Strong 90–94, Strategic Opportunity
+  80–89% admitted when Opportunity Value >= configurable threshold (default 85
+  in `[evaluation]` or per-call constraints), Low <80 excluded from
+  `recommendations`. Compensable gaps (years/industry/equipment/software/
+  obtainable certificates) lower the score instead of auto-excluding.
+  Unpublished salary is not inflated; incomplete descriptions get low
+  confidence/capped score. `recommendations` is ranked; Strategic can outrank
+  a boring higher-match role. Same agency reference with materially different
+  titles/responsibilities (Ernest Gordon `BBBH28462`) stays separate with
+  `related_opportunities` and both application histories; identical vacancies
+  across boards still merge.
+- Tests: `test_task1_tool_args.py` (5), `test_task2_browser_optimization.py`
+  (3, includes same-page call/time benchmark), `test_task3_match_ranking.py`
+  (6, scenario table + ranking + thresholds + dedup), `test_task4_status_metadata.py`
+  (4), session fixture `tests/fixtures/session_fa29_deferred_errors.json`.
+  Full suite: 197 passed on Windows and WSL Linux (same revision).
+
+### Changed
+- `evaluate_jobs` docstring and `get_status`/`list_cvs` trust metadata;
+  config `[evaluation]` thresholds; Skill v0.5.1 updated for direct tool calls,
+  structured browser extraction/batch autofill/loop guards, flexible match
+  reporting and status metadata rules.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added
