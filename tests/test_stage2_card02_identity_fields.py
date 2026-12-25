@@ -798,7 +798,7 @@ async def test_migration_on_polluted_copy_backup_restore_and_unified_history(tmp
     assert gj["history"]["prior_application"] is True
 
     ev = _payload(await mcp.call_tool("evaluate_jobs", {
-        "job_ids": [gs_id], "constraints": {"ignore_location": True},
+        "job_ids": [gs_id], "constraints": {"ignore_location": True}, "compact": False,
     }))
     verdict = next(v for v in ev["verdicts"] if v["job_id"] == gs_id)
     assert verdict["gates"]["already_applied"] == "verified_fail"

@@ -239,7 +239,7 @@ async def test_real_stdio_accumulated_replay_is_budgeted_and_recoverable(tmp_pat
         pages = 0
         max_line = 0
         while True:
-            args = {"search_id": sid}
+            args = {"search_id": sid, "compact": False}
             if cursor:
                 args = {"cursor": cursor}
             out, line_bytes, _content_bytes = client.call_tool("search_jobs", args)
@@ -276,7 +276,7 @@ async def test_real_stdio_accumulated_replay_is_budgeted_and_recoverable(tmp_pat
             first = True
             while True:
                 args = {"job_ids": batch, "constraints": {"ignore_location": True},
-                        "cv_id": "cv_geo", "limit": 20}
+                        "cv_id": "cv_geo", "limit": 20, "compact": False}
                 if not first:
                     args = {"cursor": page_cursor}
                 out, line_bytes, _ = client.call_tool("evaluate_jobs", args)

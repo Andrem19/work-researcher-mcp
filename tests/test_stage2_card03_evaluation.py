@@ -140,6 +140,7 @@ async def _add_job(
 
 
 async def _evaluate_all(mcp, args: dict) -> dict:
+    args = {"compact": False, **args}
     page = _payload(await mcp.call_tool("evaluate_jobs", args))
     merged = dict(page)
     merged["groups"] = {k: list(v) for k, v in (page.get("groups") or {}).items()}
@@ -650,6 +651,7 @@ async def test_dates_requirements_positive_negative_geology_and_it(tmp_path: Pat
 
     # IT wrong CV (geology CV for mandatory BSc Computer Science) -> requirements fail.
     bad_it = _payload(await mcp.call_tool("evaluate_jobs", {
+        "compact": False,
         "job_ids": [bad_it_degree], "constraints": {
             "mandatory": {"entry_level": True, "direct_employer_only": True},
         }, "cv_id": "cv_geo", "limit": 5,
@@ -664,6 +666,7 @@ async def test_dates_requirements_positive_negative_geology_and_it(tmp_path: Pat
     # Geology CV without UK experience vs essential UK experience -> substantial
     # compensable gap (industry/regional experience is not a legal Hard Block).
     nouk = _payload(await mcp.call_tool("evaluate_jobs", {
+        "compact": False,
         "job_ids": [geo_uki], "constraints": geo_constraints,
         "cv_id": "cv_geo_nouk", "limit": 5,
     }))
@@ -676,6 +679,7 @@ async def test_dates_requirements_positive_negative_geology_and_it(tmp_path: Pat
     # Geology junior CV with 1 year < required 2 years -> compensable experience
     # shortfall (lower Candidate Match), NOT automatic exclusion.
     one = _payload(await mcp.call_tool("evaluate_jobs", {
+        "compact": False,
         "job_ids": [geo_2y], "constraints": geo_constraints,
         "cv_id": "cv_geo_1y", "limit": 5,
     }))
@@ -689,6 +693,7 @@ async def test_dates_requirements_positive_negative_geology_and_it(tmp_path: Pat
     # IT experience: 5+ years vs 2-year CV -> compensable gap, not excluded;
     # 2 years vs 5-year CV -> suitable.
     it2_cv = _payload(await mcp.call_tool("evaluate_jobs", {
+        "compact": False,
         "job_ids": [it_2y, it_5y], "constraints": {
             "mandatory": {"direct_employer_only": True, "home_location": "Blackpool"},
         }, "cv_id": "cv_sw2", "limit": 5,
@@ -699,6 +704,7 @@ async def test_dates_requirements_positive_negative_geology_and_it(tmp_path: Pat
     assert _gate(cards2[it_5y], "requirements")["status"] == "unknown"
     assert cards2[it_2y]["group"] == "suitable_now", cards2[it_2y]["gates"]
     it5_cv = _payload(await mcp.call_tool("evaluate_jobs", {
+        "compact": False,
         "job_ids": [it_5y], "constraints": {
             "mandatory": {"direct_employer_only": True, "home_location": "Blackpool"},
         }, "cv_id": "cv_sw5", "limit": 5,
@@ -707,6 +713,7 @@ async def test_dates_requirements_positive_negative_geology_and_it(tmp_path: Pat
 
     # Availability date gate applies ONLY when explicitly mandatory.
     start_bad = _payload(await mcp.call_tool("evaluate_jobs", {
+        "compact": False,
         "job_ids": [geo_start_bad, geo_start_ok],
         "constraints": {
             "mandatory": {

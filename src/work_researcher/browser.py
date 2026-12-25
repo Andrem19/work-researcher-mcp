@@ -367,6 +367,8 @@ _STATE_JS = r"""
 """
 
 COMPACT_RESPONSE_BYTES = 24_000
+COMPACT_ACTION_MAX_BYTES = 2_800
+_EVIDENCE_REF_RE = re.compile(r"^ev_[a-z][a-z0-9_]{0,31}_[0-9a-f]{12}$")
 
 # Short, verified portal hints returned only while on that portal host.
 PORTAL_PLAYBOOKS: dict[str, dict[str, Any]] = {
@@ -498,6 +500,1128 @@ def compact_payload(data: dict[str, Any], max_bytes: int = COMPACT_RESPONSE_BYTE
         "browser_snapshot(focus='inputs'|'buttons'|'links', filter_text=..., text_chars=..., "
         "extract='job'|'jobs') or browser_form(autofill=true) for focused details."
     )
+    return out
+
+
+_PAGE_SUMMARY_JS = r"""
+() => {
+  const clean = (v, n = 200) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const visible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const s = getComputedStyle(el);
+    if (s.display === 'none' || s.visibility === 'hidden'
+        || parseFloat(s.opacity || '1') === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const roots = [];
+  const seenRoots = new Set();
+  const walk = (root) => {
+    if (!root || seenRoots.has(root)) return;
+    seenRoots.add(root);
+    roots.push(root);
+    let nodes = [];
+    try { nodes = Array.from(root.querySelectorAll('*')); } catch (e) { nodes = []; }
+    for (const el of nodes) {
+      if (el.shadowRoot) walk(el.shadowRoot);
+    }
+  };
+  walk(document);
+  let inputs = 0, buttons = 0, links = 0, fileInputs = 0;
+  const errors = [];
+  const errRe = /error|invalid|required|please (?:enter|select|upload|attach|provide|complete)|must |failed|unsupported|not accepted|cannot|fix the following|enter your|select a|choose a/i;
+  const addError = (txt) => {
+    const t = clean(txt, 200);
+    if (!t) return;
+    if (errors.some(x => x.toLowerCase() === t.toLowerCase())) return;
+    if (errors.length < 8) errors.push(t);
+  };
+  for (const root of roots) {
+    let nodes = [];
+    try {
+      nodes = Array.from(root.querySelectorAll(
+        'input, select, textarea, [contenteditable="true"], button, [role="button"], '
+        + 'a[href], [role="alert"], [role="alertdialog"], [aria-live], '
+        + '[aria-invalid="true"], [class*="error" i], [id*="error" i], '
+        + '[class*="invalid" i], [class*="validation" i], [data-error]'));
+    } catch (e) { nodes = []; }
+    for (const el of nodes) {
+      const tag = el.tagName.toLowerCase();
+      const typ = (el.getAttribute('type') || '').toLowerCase();
+      if (tag === 'input') {
+        if (typ === 'hidden') continue;
+        if (typ === 'file') fileInputs += 1;
+        if (!visible(el)) continue;
+        if (typ === 'submit' || typ === 'button' || typ === 'reset') buttons += 1;
+        else inputs += 1;
+        continue;
+      }
+      if (tag === 'select' || tag === 'textarea'
+          || el.getAttribute('contenteditable') === 'true') {
+        if (visible(el)) inputs += 1;
+        continue;
+      }
+      if (tag === 'button' || el.getAttribute('role') === 'button') {
+        if (visible(el)) buttons += 1;
+        continue;
+      }
+      if (tag === 'a' && el.hasAttribute('href')) {
+        if (visible(el)) links += 1;
+        continue;
+      }
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      const live = (el.getAttribute('aria-live') || '').toLowerCase();
+      const attr = (el.getAttribute('class') || '') + ' ' + (el.id || '')
+        + ' ' + (el.getAttribute('data-error') || '');
+      if (!visible(el)) continue;
+      const txt = clean(el.innerText || el.textContent
+                       || el.getAttribute('aria-label') || '', 220);
+      if (!txt) continue;
+      const explicitlyInvalid = el.getAttribute('aria-invalid') === 'true';
+      if (role === 'alert' || role === 'alertdialog' || live === 'assertive'
+          || explicitlyInvalid || errRe.test(txt)
+          || (/error|invalid|validation/i.test(attr) && errRe.test(txt))) {
+        addError(txt);
+      }
+    }
+    try {
+      root.querySelectorAll('input, select, textarea').forEach(el => {
+        if (el.getAttribute('aria-invalid') !== 'true') return;
+        let t = clean(el.validationMessage || el.getAttribute('data-error-message') || '', 200);
+        if (!t) {
+          const ids = (el.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
+          const parts = ids.map(id => {
+            const d = root.getElementById ? root.getElementById(id) : document.getElementById(id);
+            return d ? clean(d.innerText || d.textContent || '', 120) : '';
+          }).filter(Boolean);
+          t = parts.join(' ').slice(0, 200);
+        }
+        if (t) addError(t);
+      });
+    } catch (e) {}
+  }
+  let textChars = 0;
+  try {
+    textChars = ((document.body && document.body.innerText) || '')
+      .replace(/\s+/g, ' ').trim().length;
+  } catch (e) {}
+  return {
+    inputs, buttons, links, file_inputs: fileInputs,
+    validation_errors: errors.slice(0, 5),
+    validation_error_count: errors.length,
+    text_chars: textChars,
+  };
+}
+"""
+
+
+_CONFIRMATION_JS = r"""
+() => {
+  const clean = (v, n = 12000) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const text = clean((document.body && document.body.innerText) || '');
+  const patterns = [
+    /application\s+(?:is\s+)?(?:complete|completed|submitted|received)/i,
+    /(?:your\s+)?application\s+has\s+been\s+(?:submitted|received|sent)/i,
+    /thank\s+you\s+for\s+(?:applying|your\s+application|your\s+interest)/i,
+    /(?:submitted|applied)\s+successfully/i,
+    /successfully\s+(?:submitted|applied)/i,
+    /we(?:'ve|\s+have)\s+received\s+your\s+application/i,
+    /confirmation\s+(?:number|id|reference)/i,
+  ];
+  const matches = [];
+  const lower = text.toLowerCase();
+  for (const re of patterns) {
+    const m = text.match(re);
+    if (!m) continue;
+    const idx = lower.indexOf(m[0].toLowerCase());
+    if (idx >= 0) matches.push({idx, len: m[0].length});
+  }
+  if (!matches.length) return {confirmed: false};
+  matches.sort((a, b) => a.idx - b.idx);
+  const first = matches[0];
+  const last = matches[matches.length - 1];
+  let start = Math.max(0, first.idx - 40);
+  let end = Math.min(text.length, last.idx + last.len + 180);
+  if (last.idx - first.idx > 400) {
+    start = Math.max(0, last.idx - 60);
+    end = Math.min(text.length, last.idx + last.len + 200);
+  }
+  let snippet = text.slice(start, end).trim();
+  if (snippet.length > 600) snippet = snippet.slice(0, 600);
+  const refMatch = text.match(
+    /\b(?:reference|ref|confirmation)\s*(?:number|no\.?|id|code|#)?\s*[:\-]?\s*([A-Z0-9][A-Z0-9\-\/]{2,31})\b/i)
+    || text.match(/\bapplication\s+(?:number|no\.?|id|code|#)\s*[:\-]?\s*([A-Z0-9][A-Z0-9\-\/]{2,31})\b/i);
+  return {
+    confirmed: true,
+    text: snippet,
+    reference: refMatch ? refMatch[1] : null,
+    url: location.href,
+    title: document.title || '',
+  };
+}
+"""
+
+
+_INSPECT_FORM_JS = r"""
+(arg) => {
+  arg = arg || {};
+  const offset = Number.isFinite(arg.offset) ? arg.offset : 0;
+  const includeOptions = arg.include_options !== false;
+  const maxOptions = Number.isFinite(arg.max_options) ? arg.max_options : 40;
+  const maxControls = 400;
+  const clean = (v, n = 160) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, n);
+  const visible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const s = getComputedStyle(el);
+    if (s.display === 'none' || s.visibility === 'hidden'
+        || parseFloat(s.opacity || '1') === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const cssEscape = (s) => {
+    if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(String(s));
+    return String(s).replace(/[^a-zA-Z0-9_-]/g, (c) => '\\' + c);
+  };
+  const selectorFor = (el, root) => {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) {
+      const q = '#' + cssEscape(el.id);
+      try { if (root.querySelectorAll && root.querySelectorAll(q).length === 1) return q; } catch (e) {}
+    }
+    for (const attr of ['data-testid', 'data-test', 'data-automation-id', 'data-qa', 'data-wr-ref']) {
+      const v = el.getAttribute(attr);
+      if (!v) continue;
+      const q = '[' + attr + '="' + String(v).replace(/"/g, '\\"') + '"]';
+      try { if (root.querySelectorAll && root.querySelectorAll(q).length === 1) return q; } catch (e) {}
+    }
+    const name = el.getAttribute('name');
+    const typ = el.getAttribute('type');
+    if (name) {
+      let q = el.tagName.toLowerCase() + '[name="' + String(name).replace(/"/g, '\\"') + '"]';
+      if (typ) q += '[type="' + String(typ).replace(/"/g, '\\"') + '"]';
+      try { if (root.querySelectorAll && root.querySelectorAll(q).length === 1) return q; } catch (e) {}
+    }
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== root && cur !== document.documentElement) {
+      let idx = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) {
+        if (sib.tagName === cur.tagName) idx += 1;
+        sib = sib.previousElementSibling;
+      }
+      parts.unshift(cur.tagName.toLowerCase() + ':nth-of-type(' + idx + ')');
+      cur = cur.parentElement;
+    }
+    return parts.join(' > ') || el.tagName.toLowerCase();
+  };
+  const labelFor = (el, root) => {
+    let t = el.getAttribute('aria-label') || '';
+    if (!t) {
+      const lb = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+      const parts = lb.map(id => {
+        const d = root.getElementById ? root.getElementById(id) : document.getElementById(id);
+        return d ? (d.innerText || d.textContent || '') : '';
+      }).filter(Boolean);
+      if (parts.length) t = parts.join(' ');
+    }
+    if (!t && el.id) {
+      try {
+        const l = root.querySelector('label[for="' + cssEscape(el.id) + '"]');
+        if (l) t = l.innerText || l.textContent || '';
+      } catch (e) {}
+    }
+    if (!t && el.closest) {
+      const wrap = el.closest('label');
+      if (wrap) {
+        const clone = wrap.cloneNode(true);
+        clone.querySelectorAll('input, select, textarea, button').forEach(x => x.remove());
+        t = clone.innerText || clone.textContent || '';
+      }
+    }
+    if (!t) t = el.getAttribute('placeholder') || el.getAttribute('title') || '';
+    if (!t && el.parentElement) {
+      const prev = el.parentElement.querySelector(':scope > label');
+      if (prev) t = prev.innerText || prev.textContent || '';
+    }
+    return clean(t, 120);
+  };
+  const cssSel = 'input, select, textarea, [contenteditable="true"], [role="combobox"], '
+    + 'button, [role="button"], [data-dropzone], [class*="dropzone" i], '
+    + '[class*="drop-area" i], [data-testid*="drop" i]';
+  const roots = [];
+  const seenRoots = new Set();
+  const closedHosts = [];
+  const addRoot = (root, shadowPath) => {
+    if (!root || seenRoots.has(root)) return;
+    seenRoots.add(root);
+    roots.push({root, shadowPath});
+    let nodes = [];
+    try { nodes = Array.from(root.querySelectorAll('*')); } catch (e) { nodes = []; }
+    for (const el of nodes) {
+      if (el.shadowRoot) {
+        addRoot(el.shadowRoot, shadowPath.concat([selectorFor(el, root)]));
+      } else if ((el.tagName.includes('-') && el.childElementCount === 0)
+                 || el.hasAttribute('data-closed-shadow')) {
+        closedHosts.push({tag: el.tagName.toLowerCase(),
+                          selector: selectorFor(el, root), shadow_path: shadowPath.slice()});
+      }
+    }
+  };
+  addRoot(document, []);
+  let nextRef = offset;
+  const controls = [];
+  const validation = [];
+  const seenEls = new Map();
+  const errorElements = [];
+  const errorById = new Map();
+  const errRe = /error|invalid|required|please (?:enter|select|upload|attach|provide|complete)|must |failed|unsupported|not accepted|cannot|fix the following|enter your|select a|choose a/i;
+  const ensureRef = (el) => {
+    let n = parseInt(el.getAttribute('data-wr-n') || '', 10);
+    if (!Number.isFinite(n)) {
+      n = nextRef++;
+      el.setAttribute('data-wr-n', String(n));
+    } else if (n >= nextRef) {
+      nextRef = n + 1;
+    }
+    return n;
+  };
+  const dataTest = (el) => el.getAttribute('data-testid') || el.getAttribute('data-test')
+    || el.getAttribute('data-test-id') || el.getAttribute('data-automation-id')
+    || el.getAttribute('data-qa') || null;
+  const optionsFor = (el, root) => {
+    let raw = [];
+    let selectedValues = [];
+    if (el.tagName === 'SELECT') {
+      raw = Array.from(el.options || []);
+      selectedValues = Array.from(el.selectedOptions || []).map(o => clean(o.value || '', 90));
+    } else if (el.getAttribute('role') === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') {
+      const ids = (el.getAttribute('aria-controls') || el.getAttribute('aria-owns') || '')
+        .split(/\s+/).filter(Boolean);
+      let list = null;
+      for (const id of ids) {
+        list = (root.getElementById ? root.getElementById(id) : document.getElementById(id)) || list;
+        if (list) break;
+      }
+      if (!list) {
+        let n = el.nextElementSibling;
+        while (n && !list) {
+          if (n.getAttribute('role') === 'listbox'
+              || (n.querySelector && n.querySelector('[role="option"]'))) list = n;
+          n = n.nextElementSibling;
+        }
+      }
+      if (list) raw = Array.from(list.querySelectorAll('[role="option"], option'));
+      selectedValues = raw.filter(o => o.getAttribute
+        && o.getAttribute('aria-selected') === 'true')
+        .map(o => clean(o.getAttribute('data-value') || o.value || o.textContent || '', 90));
+    }
+    const total = raw.length;
+    const out = [];
+    if (includeOptions) {
+      for (const o of raw.slice(0, maxOptions)) {
+        const rawVal = o.tagName === 'OPTION'
+          ? (o.value != null ? o.value : (o.getAttribute('value') || o.textContent || ''))
+          : (o.getAttribute('data-value') || o.getAttribute('value')
+             || o.getAttribute('aria-valuetext') || o.textContent || '');
+        const opt = {
+          label: clean(o.label || o.textContent || o.innerText || '', 90),
+          value: clean(rawVal, 90),
+        };
+        if (o.disabled || o.getAttribute('aria-disabled') === 'true') opt.disabled = true;
+        if ((o.tagName === 'OPTION' ? !!o.selected
+          : (o.getAttribute('aria-selected') === 'true'))) opt.selected = true;
+        out.push(opt);
+      }
+    }
+    return {options: out, options_total: total,
+            options_truncated: includeOptions ? Math.max(0, total - out.length) : 0,
+            selected_values: selectedValues};
+  };
+  // Index visible validation-error elements first so controls can link to them.
+  for (const {root, shadowPath} of roots) {
+    let nodes = [];
+    try {
+      nodes = Array.from(root.querySelectorAll(
+        '[role="alert"], [role="alertdialog"], [aria-live="assertive"], [aria-live="polite"], '
+        + '[class*="error" i], [id*="error" i], [class*="invalid" i], '
+        + '[class*="validation" i], [data-error]'));
+    } catch (e) { nodes = []; }
+    for (const el of nodes) {
+      if (!visible(el)) continue;
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button') continue;
+      const txt = clean(el.innerText || el.textContent || el.getAttribute('aria-label') || '', 220);
+      if (!txt || !errRe.test(txt)) continue;
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      const live = (el.getAttribute('aria-live') || '').toLowerCase();
+      const attr = (el.getAttribute('class') || '') + ' ' + (el.id || '') + ' '
+        + (el.getAttribute('data-error') || '');
+      if (role === 'alert' || role === 'alertdialog' || live === 'assertive'
+          || errRe.test(txt) || /error|invalid|validation/i.test(attr)) {
+        const rec = {text: txt.slice(0, 180), id: el.id || null,
+                     selector: selectorFor(el, root), shadow_path: shadowPath.slice(),
+                     field_ref: null};
+        errorElements.push(rec);
+        if (rec.id) errorById.set(rec.id, rec.text);
+      }
+    }
+  }
+  for (const {root, shadowPath} of roots) {
+    let nodes = [];
+    try { nodes = Array.from(root.querySelectorAll(cssSel)); } catch (e) { nodes = []; }
+    // Visible drag/drop/upload panels that are not covered by class/test attribute selectors.
+    try {
+      for (const el of Array.from(root.querySelectorAll('div, section, label, p, span'))) {
+        if (nodes.includes(el) || !visible(el)) continue;
+        const txt = clean(el.innerText || el.textContent || '', 120).toLowerCase();
+        if (txt && txt.length <= 100
+            && /(drag|drop|upload|attach).*(cv|file|resume)|dropzone|drop area/.test(txt)
+            && !el.querySelector('input, select, textarea, button')) {
+          nodes.push(el);
+        }
+      }
+    } catch (e) {}
+    for (const el of nodes) {
+      if (controls.length >= maxControls) break;
+      const tag = el.tagName.toLowerCase();
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      const typ = (el.getAttribute('type') || '').toLowerCase();
+      const classLow = (el.getAttribute('class') || '').toLowerCase();
+      const dtLow = (el.getAttribute('data-testid') || '').toLowerCase();
+      const isDrop = el.hasAttribute('data-dropzone') || classLow.includes('dropzone')
+        || classLow.includes('drop-area') || dtLow.includes('drop')
+        || ((tag === 'div' || tag === 'section' || tag === 'label' || tag === 'p' || tag === 'span')
+            && !el.querySelector('input, select, textarea, button')
+            && /(drag|drop|upload|attach)/i.test(el.innerText || el.textContent || ''));
+      if (tag === 'input') {
+        if (typ === 'hidden') continue;
+        if (!visible(el) && typ !== 'file') continue;
+      } else if (tag === 'select' || tag === 'textarea'
+                 || el.getAttribute('contenteditable') === 'true' || role === 'combobox') {
+        if (!visible(el)) continue;
+      } else if (tag === 'button' || role === 'button') {
+        if (!visible(el)) continue;
+      } else if (isDrop) {
+        if (!visible(el)) continue;
+      } else {
+        continue;
+      }
+      if (seenEls.has(el)) continue;
+      let kind = 'input';
+      if (tag === 'select') kind = 'select';
+      else if (tag === 'textarea') kind = 'textarea';
+      else if (tag === 'input' && typ === 'file') kind = 'file';
+      else if (tag === 'input' && typ === 'checkbox') kind = 'checkbox';
+      else if (tag === 'input' && typ === 'radio') kind = 'radio';
+      else if (tag === 'input' && ['submit', 'button', 'reset', 'image'].includes(typ)) kind = 'button';
+      else if (tag === 'button' || role === 'button') kind = 'button';
+      else if (role === 'combobox') kind = 'combobox';
+      else if (el.getAttribute('contenteditable') === 'true') kind = 'contenteditable';
+      else if (isDrop) kind = 'dropzone';
+      const n = ensureRef(el);
+      const label = kind === 'button'
+        ? clean(el.innerText || el.getAttribute('aria-label') || el.value || '', 120)
+        : labelFor(el, root);
+      const name = el.getAttribute('name') || null;
+      const id = el.id || null;
+      const dt = dataTest(el);
+      const auto = (el.getAttribute('autocomplete') || '').toLowerCase();
+      const sens = typ === 'password'
+        || /password|passcode|token|secret|otp|cvv|cvc|security.?answer/i.test(
+          [name, id, auto, label, dt].filter(Boolean).join(' '))
+        || auto.includes('one-time-code');
+      let value = null;
+      let checked = null;
+      if (kind === 'checkbox' || kind === 'radio') {
+        checked = !!el.checked;
+        value = sens ? null : clean(el.value || '', 80);
+      }
+      else if (kind === 'select') value = sens ? null : clean(el.value || '', 160);
+      else if (kind === 'combobox') value = sens ? null : clean(
+        el.getAttribute('data-value') || el.getAttribute('aria-valuetext')
+        || el.value || el.textContent || '', 160);
+      else if (tag === 'input' || tag === 'textarea'
+               || el.getAttribute('contenteditable') === 'true') {
+        value = sens ? null : clean(el.value != null ? el.value : el.textContent || '', 160);
+      }
+      let error = null;
+      const describedIds = (el.getAttribute('aria-describedby') || el.getAttribute('aria-errormessage') || '')
+        .split(/\s+/).filter(Boolean);
+      for (const eid of describedIds) {
+        if (errorById.has(eid)) { error = errorById.get(eid); break; }
+        const d = root.getElementById ? root.getElementById(eid) : document.getElementById(eid);
+        if (d) {
+          const t = clean(d.innerText || d.textContent || '', 180);
+          if (t && errRe.test(t)) { error = t; break; }
+        }
+      }
+      if (!error && el.getAttribute('aria-invalid') === 'true') {
+        const vm = clean(el.validationMessage || el.getAttribute('data-error-message') || '', 180);
+        if (vm) error = vm;
+      }
+      let entryType = typ;
+      if (!entryType) {
+        if (kind === 'select') entryType = 'select';
+        else if (kind === 'combobox') entryType = 'combobox';
+        else if (kind === 'textarea') entryType = 'textarea';
+        else if (kind === 'button') {
+          entryType = (tag === 'button' && el.closest('form')) ? 'submit' : 'button';
+        } else if (kind === 'input' || kind === 'contenteditable') entryType = 'text';
+      }
+      const entry = {
+        ref: n, kind, type: entryType || kind,
+        label: label || null,
+        required: !!(el.required || el.getAttribute('aria-required') === 'true'),
+        disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+        selector: selectorFor(el, root),
+      };
+      if (name) entry.name = name;
+      if (id) entry.id = id;
+      if (dt) entry.data_test = dt;
+      if (value !== null) entry.value = value;
+      if (checked !== null) entry.checked = checked;
+      if (shadowPath.length) entry.shadow_path = shadowPath.slice();
+      if (error) entry.error = error;
+      if (sens) entry.sensitive = true;
+      if (kind === 'button') {
+        const txt = (label || '').toLowerCase();
+        let purpose = 'other';
+        if (/submit|apply|send|confirm|finish|complete/.test(txt)
+            || entryType === 'submit'
+            || (tag === 'button' && !el.getAttribute('type') && el.closest('form'))) {
+          purpose = 'submit';
+        } else if (/next|continue/.test(txt)) purpose = 'next';
+        else if (/back|previous/.test(txt)) purpose = 'back';
+        else if (/save/.test(txt)) purpose = 'save';
+        else if (/upload|choose/.test(txt)) purpose = 'upload';
+        else if (/primary/.test(classLow)) purpose = 'primary';
+        entry.purpose = purpose;
+      }
+      if (kind === 'file' || kind === 'dropzone') {
+        const accept = el.getAttribute('accept');
+        if (accept) entry.accept = accept;
+        if (el.multiple || el.hasAttribute('multiple')) entry.multiple = true;
+        if (tag === 'input' && !visible(el)) entry.hidden = true;
+      }
+      if (kind === 'select' || kind === 'combobox') {
+        const oi = optionsFor(el, root);
+        entry.options_total = oi.options_total;
+        if (oi.options_truncated) entry.options_truncated = oi.options_truncated;
+        if (oi.selected_values && oi.selected_values.length) {
+          entry.selected_values = oi.selected_values;
+        }
+        if (includeOptions) entry.options = oi.options;
+      }
+      controls.push(entry);
+      seenEls.set(el, entry);
+    }
+  }
+  // Link error rows to controls where possible, then include control-embedded errors.
+  for (const err of errorElements) {
+    for (const {root} of roots) {
+      let linked = [];
+      try {
+        linked = Array.from(root.querySelectorAll('[aria-describedby], [aria-errormessage]'));
+      } catch (e) { linked = []; }
+      for (const el of linked) {
+        const ids = (el.getAttribute('aria-describedby') || el.getAttribute('aria-errormessage') || '')
+          .split(/\s+/).filter(Boolean);
+        if (err.id && ids.includes(err.id) && seenEls.has(el)) {
+          err.field_ref = seenEls.get(el).ref;
+          break;
+        }
+      }
+      if (err.field_ref != null) break;
+    }
+    if (validation.length < 60 && !validation.some(v => v.text === err.text && v.selector === err.selector)) {
+      validation.push(err);
+    }
+  }
+  for (const c of controls) {
+    if (!c.error) continue;
+    if (validation.length < 60 && !validation.some(v => v.text === c.error)) {
+      validation.push({text: c.error, id: null, selector: c.selector,
+                       shadow_path: c.shadow_path.slice(), field_ref: c.ref});
+    }
+  }
+  return {
+    url: location.href, title: document.title || '',
+    controls, validation_errors: validation, closed_shadow_hosts: closedHosts,
+    next_ref: nextRef, truncated_controls: controls.length >= maxControls,
+  };
+}
+"""
+
+FORM_INSPECT_MAX_BYTES = 7_800
+EXTRACT_CARDS_MAX_BYTES = 5_800
+
+
+_EXTRACT_CARDS_JS = r"""
+(arg) => {
+  arg = arg || {};
+  const offset = Number.isFinite(arg.offset) ? arg.offset : 0;
+  let nextRef = offset;
+  const frameId = Number.isFinite(arg.frame_id) ? arg.frame_id : 0;
+  const clean = (v, n = 200) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, n);
+  const visible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const s = getComputedStyle(el);
+    if (s.display === 'none' || s.visibility === 'hidden'
+        || parseFloat(s.opacity || '1') === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const cssEscape = (s) => {
+    if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(String(s));
+    return String(s).replace(/[^a-zA-Z0-9_-]/g, (c) => '\\' + c);
+  };
+  const selectorFor = (el, root) => {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) {
+      const q = '#' + cssEscape(el.id);
+      try { if (root.querySelectorAll && root.querySelectorAll(q).length === 1) return q; } catch (e) {}
+    }
+    for (const attr of ['data-testid', 'data-test', 'data-automation-id', 'data-qa']) {
+      const v = el.getAttribute(attr);
+      if (!v) continue;
+      const q = '[' + attr + '="' + String(v).replace(/"/g, '\\"') + '"]';
+      try { if (root.querySelectorAll && root.querySelectorAll(q).length === 1) return q; } catch (e) {}
+    }
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== root && cur !== document.documentElement) {
+      let idx = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) {
+        if (sib.tagName === cur.tagName) idx += 1;
+        sib = sib.previousElementSibling;
+      }
+      parts.unshift(cur.tagName.toLowerCase() + ':nth-of-type(' + idx + ')');
+      cur = cur.parentElement;
+    }
+    return parts.join(' > ') || el.tagName.toLowerCase();
+  };
+  const roots = [];
+  const seenRoots = new Set();
+  const addRoot = (root, shadowPath) => {
+    if (!root || seenRoots.has(root)) return;
+    seenRoots.add(root);
+    roots.push({root, shadowPath});
+    let nodes = [];
+    try { nodes = Array.from(root.querySelectorAll('*')); } catch (e) { nodes = []; }
+    for (const el of nodes) {
+      if (el.shadowRoot) addRoot(el.shadowRoot, shadowPath.concat([selectorFor(el, root)]));
+    }
+  };
+  addRoot(document, []);
+  const canonical = (raw) => {
+    try {
+      const u = new URL(raw, location.href);
+      u.hash = '';
+      for (const k of ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term',
+                       'utm_content', 'trk', 'from', 'src', 'ref']) {
+        u.searchParams.delete(k);
+      }
+      return u.href;
+    } catch (e) {
+      return String(raw || '');
+    }
+  };
+  const textOf = (el, n = 180) => clean(el && (el.innerText || el.textContent
+    || el.getAttribute('content') || ''), n);
+  const pick = (card, selector) => {
+    if (!card) return null;
+    try { return card.querySelector(selector); } catch (e) { return null; }
+  };
+  const fieldText = (card, selectors) => {
+    for (const sel of selectors) {
+      const el = pick(card, sel);
+      const t = textOf(el, 180);
+      if (t) return t;
+    }
+    return '';
+  };
+  const attrOf = (card, a, attrs) => {
+    for (const el of [card, a]) {
+      for (const attr of attrs) {
+        const v = el && el.getAttribute(attr);
+        if (v) return clean(v, 80);
+      }
+    }
+    return null;
+  };
+  const parseIds = (card, a, href) => {
+    let sourceId = attrOf(card, a, [
+      'data-job-id', 'data-jobkey', 'data-jk', 'data-source-job-id', 'data-jobid', 'data-id',
+    ]);
+    let reqId = attrOf(card, a, [
+      'data-requisition-id', 'data-req-id', 'data-requisition', 'data-requisitionid',
+    ]);
+    const idTexts = [];
+    for (const sel of [
+      '[class*="job-id" i]', '[data-testid*="job-id" i]',
+      '[class*="requisition" i]', '[data-testid*="requisition" i]',
+    ]) {
+      const t = textOf(pick(card, sel), 100);
+      if (t) idTexts.push(t);
+    }
+    for (const t of idTexts) {
+      let m = t.match(/(?:job\s*id|job\s*ref(?:erence)?|reference|ref)\s*[:#\-]?\s*([A-Za-z0-9][A-Za-z0-9_\/\-]{1,40})/i);
+      if (m && !sourceId) sourceId = m[1];
+      m = t.match(/(?:requisition|req)\s*(?:id|number|no\.?)?\s*[:#\-]?\s*([A-Za-z0-9][A-Za-z0-9_\/\-]{1,40})/i);
+      if (m && !reqId) reqId = m[1];
+    }
+    try {
+      const u = new URL(href);
+      const sourceKeys = ['jk', 'jobId', 'job_id', 'jobid', 'id', 'vacancyId'];
+      for (const k of sourceKeys) {
+        const v = u.searchParams.get(k);
+        if (v && !sourceId) sourceId = clean(v, 60);
+      }
+      for (const k of ['requisitionId', 'reqId']) {
+        const v = u.searchParams.get(k);
+        if (v && !reqId) reqId = clean(v, 60);
+      }
+    } catch (e) {}
+    return {source_job_id: sourceId || null, requisition_id: reqId || null};
+  };
+  const detectWorkMode = (card, a) => {
+    const explicit = attrOf(card, a, ['data-work-mode', 'data-workmode', 'data-remote']);
+    const raw = String(explicit || textOf(card, 1200) || '').toLowerCase();
+    if (/offshore/.test(raw)) return 'offshore';
+    if (/hybrid/.test(raw)) return 'hybrid';
+    if (/\bremote\b|work\s+from\s+home|\bwfh\b/.test(raw)) return 'remote';
+    if (/\bon[- ]?site\b|\bsite[- ]based\b|\boffice[- ]based\b|\bin[- ]office\b/.test(raw)) return 'onsite';
+    return null;
+  };
+  const detectContract = (card, a) => {
+    const explicit = attrOf(card, a, ['data-contract-type', 'data-contract', 'data-employment-type']);
+    const raw = String(explicit || textOf(card, 1200) || '').toLowerCase();
+    const patterns = [
+      ['permanent', /\bpermanent\b/],
+      ['fixed_term', /\bfixed[- ]term\b/],
+      ['contract', /\bcontract(?:or)?\b/],
+      ['temporary', /\btemporary\b|\btemp\b/],
+      ['part_time', /\bpart[- ]time\b/],
+      ['full_time', /\bfull[- ]time\b/],
+      ['internship', /\binternship\b/],
+      ['apprenticeship', /\bapprenticeship\b/],
+      ['locum', /\blocum\b/],
+      ['freelance', /\bfreelance\b/],
+    ];
+    for (const pair of patterns) if (pair[1].test(raw)) return pair[0];
+    return null;
+  };
+  const cardContainers = '[data-job-id],[data-jobkey],[data-jk],article,li,'
+    + '[class*="job-card" i],[class*="job-result" i],[class*="job-listing" i],'
+    + '[class*="job-item" i],[class*="vacancy" i],[class*="search-result" i],'
+    + '[class*="result-card" i],[role="listitem"]';
+  const jobHrefRe = /\/jobs?\/|viewjob|jobId=|job_id=|jk=|requisition|vacanc|careers?\//i;
+  const cards = [];
+  const seenAnchors = new Set();
+  const jobHrefs = new Set();
+  for (const {root, shadowPath} of roots) {
+    let anchors = [];
+    try { anchors = Array.from(root.querySelectorAll('a[href]')); } catch (e) { anchors = []; }
+    for (const a of anchors) {
+      if (seenAnchors.has(a)) continue;
+      seenAnchors.add(a);
+      if (!visible(a)) continue;
+      const rawHref = a.getAttribute('href') || '';
+      if (!rawHref || /^(#|javascript:|mailto:|tel:)/i.test(rawHref)) continue;
+      const href = canonical(rawHref);
+      if (!/^https?:/i.test(href)) continue;
+      let card = null;
+      try { card = a.closest(cardContainers); } catch (e) { card = null; }
+      const hrefJobLike = jobHrefRe.test(href);
+      const cardJobLike = !!card && (card.hasAttribute('data-job-id')
+        || card.hasAttribute('data-jobkey') || card.hasAttribute('data-jk')
+        || /job-card|job-result|job-listing|job-item|vacancy|search-result|result-card/i
+          .test(card.getAttribute('class') || ''));
+      if (!hrefJobLike && !cardJobLike) continue;
+      const title = clean(a.innerText || a.textContent || a.getAttribute('aria-label') || '', 160)
+        || textOf(pick(card, 'h1,h2,h3,h4'), 160);
+      if (!title || title.length < 2) continue;
+      const container = card || a.parentElement || a;
+      const company = fieldText(container, [
+        '[data-company]', '[itemprop="hiringOrganization"]', '[class*="company" i]',
+        '[class*="employer" i]', '[data-testid*="company" i]',
+      ]) || null;
+      const locationText = fieldText(container, [
+        '[data-location]', '[itemprop="jobLocation"]', '[class*="location" i]',
+        '[class*="place" i]', '[data-testid*="location" i]',
+      ]) || null;
+      const salaryRaw = fieldText(container, [
+        '[data-salary]', '[itemprop*="salary" i]', '[class*="salary" i]',
+        '[class*="pay" i]', '[data-testid*="salary" i]',
+      ]) || null;
+      let posted = null;
+      for (const sel of [
+        'time[datetime]', '[data-posted]', '[data-posted-at]',
+        '[class*="posted" i]', '[class*="date" i]', '[data-testid*="date" i]',
+      ]) {
+        const el = pick(container, sel);
+        if (!el) continue;
+        const v = clean(el.getAttribute('datetime') || el.getAttribute('data-posted')
+          || el.getAttribute('data-posted-at') || el.innerText || el.textContent || '', 80);
+        if (v) { posted = v; break; }
+      }
+      if (!posted) {
+        const m = textOf(container, 1200).match(
+          /(?:posted|date posted|published)\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9 ,\/\-]{2,40})/i);
+        if (m) posted = clean(m[1], 60);
+      }
+      const ids = parseIds(container, a, href);
+      const workMode = detectWorkMode(container, a);
+      const contractType = detectContract(container, a);
+      let snippet = textOf(container, 900);
+      for (const p of [title, company, locationText, salaryRaw, posted]) {
+        if (p) snippet = snippet.split(p).join(' ');
+      }
+      snippet = clean(snippet, 220);
+      const cardObj = {
+        title, company, location: locationText, href,
+        snippet: snippet || clean(textOf(a, 200), 220),
+        posted_at: posted, salary_raw: salaryRaw,
+        source_job_id: ids.source_job_id, requisition_id: ids.requisition_id,
+        work_mode: workMode, contract_type: contractType, frame: frameId,
+      };
+      if (shadowPath.length) cardObj.shadow_path = shadowPath.slice();
+      cards.push(cardObj);
+      jobHrefs.add(href);
+    }
+  }
+  let next = null;
+  for (const {root, shadowPath} of roots) {
+    let nodes = [];
+    try {
+      nodes = Array.from(root.querySelectorAll(
+        'a[href], button, [role="button"], [role="link"]'));
+    } catch (e) { nodes = []; }
+    for (const el of nodes) {
+      if (!visible(el)) continue;
+      const tag = el.tagName.toLowerCase();
+      const label = clean(el.innerText || el.getAttribute('aria-label')
+        || el.getAttribute('value') || '', 80);
+      const aria = clean(el.getAttribute('aria-label') || '', 80);
+      const rel = (el.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+      const cls = (el.getAttribute('class') || '').toLowerCase();
+      const dt = (el.getAttribute('data-testid') || '').toLowerCase();
+      const textNext = /^(next|next\s+page|next\s*[›»>]|›|»|>)$/i.test(label)
+        || /next\s+page/i.test(aria);
+      const isNext = rel.includes('next') || textNext || /next/.test(dt)
+        || (/(^|\s)(next|pagination-next)(\s|$)/.test(cls)
+            && /next/i.test(label + ' ' + aria));
+      if (!isNext) continue;
+      let href = null;
+      if (tag === 'a' && el.getAttribute('href')) {
+        href = canonical(el.getAttribute('href'));
+        if (!/^https?:/i.test(href)) href = null;
+      }
+      if (href && jobHrefs.has(href)) continue;
+      const disabled = !!(el.disabled || el.getAttribute('aria-disabled') === 'true'
+        || /\bdisabled\b/.test(cls));
+      let score = 0;
+      if (rel.includes('next')) score += 10;
+      if (textNext) score += 7;
+      if (/next\s+page/i.test(aria)) score += 8;
+      if (/next/.test(dt)) score += 8;
+      if (/pagination-next|(^|\s)next(\s|$)/.test(cls)) score += 5;
+      if (href) score += 3;
+      if (!disabled) score += 5;
+      if (!next || score > next.score) {
+        let n = parseInt(el.getAttribute('data-wr-n') || '', 10);
+        if (!Number.isFinite(n)) { n = nextRef++; el.setAttribute('data-wr-n', String(n)); }
+        else if (n >= nextRef) nextRef = n + 1;
+        next = {
+          score, type: href ? 'link' : 'button', next_url: href,
+          next_text: label || aria || null, disabled, ref: n,
+          selector: selectorFor(el, root), shadow_path: shadowPath.slice(),
+          frame: frameId,
+        };
+      }
+    }
+  }
+  if (next) delete next.score;
+  return {
+    url: location.href, title: document.title || '',
+    cards, pagination: next,
+    shadow_roots_visited: roots.length - 1, next_ref: nextRef,
+  };
+}
+"""
+
+
+def _compact_json_bytes(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, default=str, separators=(",", ":")).encode("utf-8"))
+
+
+def _persist_browser_evidence(settings: Settings, action: str, payload: dict[str, Any]) -> tuple[str, Path]:
+    canonical = json.dumps(
+        payload, ensure_ascii=False, default=str, sort_keys=True, separators=(",", ":"),
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+    safe_action = re.sub(r"[^a-z0-9_]", "_", action.lower())[:24] or "action"
+    ref = f"ev_{safe_action}_{digest}"
+    directory = (Path(settings.data_dir) / "browser_evidence").resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    path = (directory / f"{ref}.json").resolve()
+    if path.parent != directory:
+        raise BrowserError("could not persist browser evidence outside data_dir")
+    if not path.exists():
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    return ref, path
+
+
+def _shorten(value: Any, limit: int) -> Any:
+    if isinstance(value, str) and len(value) > limit:
+        return value[:limit] + "…"
+    return value
+
+
+def _looks_like_submission(target: dict[str, Any] | None) -> bool:
+    if not isinstance(target, dict):
+        return False
+    tag = str(target.get("tag") or "").lower()
+    typ = str(target.get("type") or "").lower()
+    if tag == "input" and typ in ("submit", "image"):
+        return True
+    if typ == "submit":
+        return True
+    text = " ".join(
+        str(target.get(k) or "") for k in ("text", "aria", "value", "label")
+    )
+    return bool(re.search(
+        r"\b(?:submit|send application|confirm application|finish application|"
+        r"complete application|send submission)\b",
+        text, re.I,
+    ))
+
+
+def _canonical_card_href(raw: str | None) -> str | None:
+    raw = str(raw or "").strip()
+    if not raw:
+        return None
+    try:
+        from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+        parts = urlsplit(raw)
+        drop = {
+            "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+            "trk", "from", "src", "ref",
+        }
+        query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in drop]
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+    except Exception:  # noqa: BLE001
+        return raw.split("#", 1)[0]
+
+
+def _source_from_href(href: str | None) -> str:
+    try:
+        from urllib.parse import urlsplit
+
+        host = (urlsplit(href or "").netloc or "").lower().removeprefix("www.")
+    except Exception:  # noqa: BLE001
+        host = ""
+    host = host.split(":")[0]
+    if "indeed" in host:
+        return "indeed"
+    if "reed.co.uk" in host:
+        return "reed"
+    if "adzuna" in host:
+        return "adzuna"
+    if "linkedin" in host:
+        return "linkedin"
+    if "glassdoor" in host:
+        return "glassdoor"
+    if "cv-library" in host:
+        return "cv-library"
+    if "totaljobs" in host:
+        return "totaljobs"
+    if "jobs.service.gov.uk" in host or "findajob" in host:
+        return "govuk-workhub"
+    return host or "unknown"
+
+
+def _parse_salary_display(raw: str | None) -> dict[str, Any] | None:
+    if not raw or not str(raw).strip():
+        return None
+    text = re.sub(r"\s+", " ", str(raw)).strip()
+    low = text.lower()
+    currency = None
+    if re.search(r"\bgbp\b|£", low):
+        currency = "GBP"
+    elif re.search(r"\beur\b|€", low):
+        currency = "EUR"
+    elif re.search(r"\bcad\b|c\$", low):
+        currency = "CAD"
+    elif re.search(r"\baud\b|a\$", low):
+        currency = "AUD"
+    elif re.search(r"\busd\b|\$", low):
+        currency = "USD"
+    period = None
+    for pat, value in (
+        (r"\b(?:per\s+year|a\s+year|per\s+annum|annum|yearly|annual)\b", "year"),
+        (r"\b(?:per\s+month|a\s+month|monthly)\b", "month"),
+        (r"\b(?:per\s+week|a\s+week|weekly)\b", "week"),
+        (r"\b(?:per\s+day|a\s+day|daily|day\s+rate)\b", "day"),
+        (r"\b(?:per\s+hour|an\s+hour|hourly|hour\s+rate)\b", "hour"),
+        (r"\bper\s+contract\b", "contract"),
+    ):
+        if re.search(pat, low):
+            period = value
+            break
+    return {"raw": _shorten(text, 160), "currency": currency, "period": period}
+
+
+def _fit_compact_payload(
+    payload: dict[str, Any],
+    *,
+    settings: Settings,
+    action: str,
+    full_evidence: dict[str, Any],
+    max_bytes: int = COMPACT_ACTION_MAX_BYTES,
+) -> dict[str, Any]:
+    """Deterministically keep a compact action response within the byte cap.
+
+    When detail cannot fit, the full evidence is persisted under data_dir and an
+    explicit ref is returned; retrieval is browser_snapshot(evidence_ref=...).
+    Critical outcome fields (upload confirmation, submission status/reference,
+    validation errors) are never dropped.
+    """
+    if _compact_json_bytes(payload) <= max_bytes:
+        return payload
+    ref, _path = _persist_browser_evidence(settings, action, full_evidence)
+    out = json.loads(json.dumps(payload, ensure_ascii=False, default=str))
+    out["evidence_ref"] = {"ref": ref, "retrieve_with": f"browser_snapshot(evidence_ref='{ref}')"}
+    out["trimmed"] = True
+
+    if isinstance(out.get("summary"), dict):
+        s = out["summary"]
+        errs = s.get("validation_errors")
+        if isinstance(errs, list):
+            s["validation_errors"] = [str(x)[:140] for x in errs[:3]]
+    if isinstance(out.get("jobs"), list):
+        slim_jobs: list[dict[str, Any]] = []
+        for j in out["jobs"][:5]:
+            if not isinstance(j, dict):
+                continue
+            keep = (
+                "job_id", "title", "company", "location_text", "salary_raw", "url",
+                "source", "source_job_id", "work_mode", "posted_at", "apply_url",
+            )
+            slim = {k: j.get(k) for k in keep if k in j}
+            if j.get("text"):
+                slim["text"] = str(j["text"])[:160]
+            if j.get("description"):
+                slim["description"] = str(j["description"])[:200]
+            slim_jobs.append(slim)
+        out["jobs"] = slim_jobs
+        if isinstance(out.get("job_count"), int) and out["job_count"] > len(slim_jobs):
+            out["job_count"] = len(slim_jobs)
+        out["jobs_truncated"] = True
+    if isinstance(out.get("job"), dict):
+        job = out["job"]
+        job["description"] = str(job.get("description") or "")[:500]
+        req = job.get("requirements")
+        if isinstance(req, dict):
+            for k in ("mandatory", "desirable"):
+                if isinstance(req.get(k), list):
+                    req[k] = [str(x)[:140] for x in req[k][:6]]
+        out["job_truncated"] = True
+    if isinstance(out.get("upload"), dict):
+        up = out["upload"]
+        for k in ("preview_text", "error", "message"):
+            if isinstance(up.get(k), str):
+                up[k] = _shorten(up[k], 170)
+        if isinstance(up.get("input_files"), list) and len(up["input_files"]) > 2:
+            up["input_files"] = up["input_files"][:2]
+            up["input_files_truncated"] = True
+    if isinstance(out.get("submission"), dict):
+        sub = out["submission"]
+        for k in ("confirmation_text", "reason"):
+            if isinstance(sub.get(k), str):
+                sub[k] = _shorten(sub[k], 320)
+        if isinstance(sub.get("validation_errors"), list):
+            sub["validation_errors"] = [str(x)[:140] for x in sub["validation_errors"][:3]]
+
+    def _bytes() -> int:
+        return _compact_json_bytes(out)
+
+    # Drop bulky payload bodies but retain their counts and the evidence ref.
+    if _bytes() > max_bytes and isinstance(out.get("jobs"), list):
+        out["jobs_truncated"] = True
+        out.pop("jobs", None)
+        out["jobs_omitted"] = True
+    if _bytes() > max_bytes and isinstance(out.get("job"), dict):
+        job = out["job"]
+        out["job_summary"] = {k: job.get(k) for k in ("title", "company", "url", "apply_url") if k in job}
+        out["job_truncated"] = True
+        out.pop("job", None)
+        out["job_omitted"] = True
+    if _bytes() > max_bytes and isinstance(out.get("upload"), dict):
+        up = out["upload"]
+        keep = (
+            "ok", "confirmed", "status", "method", "filename", "document_filename",
+            "size", "evidence", "processing_state", "retryable", "duplicate_prevented",
+            "error", "message",
+        )
+        out["upload"] = {k: up[k] for k in keep if k in up}
+    if _bytes() > max_bytes and isinstance(out.get("submission"), dict):
+        sub = out["submission"]
+        keep = (
+            "status", "confirmed", "confirmation_text", "reference", "url",
+            "title", "reason", "validation_errors",
+        )
+        out["submission"] = {k: sub[k] for k in keep if k in sub}
+        if isinstance(out["submission"].get("confirmation_text"), str):
+            out["submission"]["confirmation_text"] = _shorten(
+                out["submission"]["confirmation_text"], 160,
+            )
+
+    out["url"] = _shorten(out.get("url"), 400)
+    out["title"] = _shorten(out.get("title"), 120)
+    if isinstance(out.get("error"), str):
+        out["error"] = _shorten(out["error"], 400)
+
+    optional = (
+        "job_summary", "extraction_method", "total_found", "portal_playbook",
+        "input_files", "sha256", "frame_url", "preview_text",
+    )
+    for key in optional:
+        if _bytes() <= max_bytes:
+            break
+        out.pop(key, None)
+    if _bytes() > max_bytes and isinstance(out.get("upload"), dict):
+        for key in ("size", "method", "processing_state", "message"):
+            if _bytes() <= max_bytes:
+                break
+            out["upload"].pop(key, None)
+    if _bytes() > max_bytes and isinstance(out.get("submission"), dict):
+        out["submission"].pop("title", None)
+        if _bytes() > max_bytes:
+            out["submission"].pop("confirmation_text", None)
+    if _bytes() > max_bytes:
+        out["include_snapshot_hint"] = "call browser_snapshot() or pass include_snapshot=true"
+        if isinstance(out.get("summary"), dict):
+            out["summary"].pop("text_chars", None)
+            out["summary"]["validation_errors"] = out["summary"].get("validation_errors", [])[:1]
+    if _bytes() > max_bytes:
+        # Conservative final form: keep only the action's critical outcome and ref.
+        fallback: dict[str, Any] = {
+            k: out[k] for k in (
+                "ok", "action", "url", "title", "http_status", "navigation", "summary",
+                "state_changed", "no_change_streak", "field", "target", "submission",
+                "upload", "evidence_ref", "trimmed", "snapshot_omitted", "error", "code",
+            ) if k in out
+        }
+        fallback["include_snapshot_hint"] = "call browser_snapshot() or pass include_snapshot=true"
+        out = fallback
+    if _bytes() > max_bytes and isinstance(out.get("upload"), dict):
+        out["upload"].pop("message", None)
+    if _bytes() > max_bytes and isinstance(out.get("submission"), dict):
+        out["submission"].pop("reason", None)
     return out
 
 
@@ -1065,9 +2189,139 @@ class BrowserSession:
             pass
         return frames
 
+    async def _page_summary(self) -> dict[str, Any]:
+        """Compact, frame-aware counts + visible validation errors (no DOM dump)."""
+        page = self._active()
+        frames = self._page_frames(page)
+        totals: dict[str, Any] = {
+            "inputs": 0, "buttons": 0, "links": 0, "file_inputs": 0,
+            "validation_errors": [], "validation_error_count": 0,
+            "frames": len(frames), "inaccessible_frames": 0, "text_chars": 0,
+        }
+        seen: set[str] = set()
+        error_total = 0
+        for frame in frames:
+            try:
+                data = await frame.evaluate(_PAGE_SUMMARY_JS)
+            except Exception:  # noqa: BLE001
+                totals["inaccessible_frames"] += 1
+                continue
+            if not isinstance(data, dict):
+                totals["inaccessible_frames"] += 1
+                continue
+            for key in ("inputs", "buttons", "links", "file_inputs", "text_chars"):
+                try:
+                    totals[key] += int(data.get(key) or 0)
+                except (TypeError, ValueError):
+                    pass
+            error_total += int(data.get("validation_error_count") or 0)
+            for err in data.get("validation_errors") or []:
+                text = str(err or "").strip()[:200]
+                low = text.lower()
+                if text and low not in seen and len(totals["validation_errors"]) < 5:
+                    seen.add(low)
+                    totals["validation_errors"].append(text)
+        totals["validation_error_count"] = max(error_total, len(totals["validation_errors"]))
+        return totals
+
+    async def _detect_confirmation(self) -> dict[str, Any]:
+        page = self._active()
+        for frame in self._page_frames(page):
+            try:
+                data = await frame.evaluate(_CONFIRMATION_JS)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(data, dict) and data.get("confirmed"):
+                frame_url = getattr(frame, "url", None)
+                return {
+                    "confirmed": True,
+                    "status": "confirmed",
+                    "confirmation_text": str(data.get("text") or "")[:600],
+                    "reference": data.get("reference"),
+                    "url": str(data.get("url") or page.url),
+                    "title": str(data.get("title") or ""),
+                    "frame_url": frame_url,
+                }
+        return {"confirmed": False, "status": "not_found"}
+
+    async def get_evidence(self, ref: str) -> dict[str, Any]:
+        """Retrieve persisted full evidence referenced by a compact response."""
+        if not isinstance(ref, str) or not _EVIDENCE_REF_RE.match(ref):
+            raise BrowserError("invalid evidence_ref format")
+        directory = (Path(self.settings.data_dir) / "browser_evidence").resolve()
+        path = (directory / f"{ref}.json").resolve()
+        if path.parent != directory or not path.is_file():
+            raise BrowserError(f"evidence_ref {ref} not found")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {"evidence_ref": ref, "evidence": data}
+
+    async def _compact_action_response(
+        self,
+        action: str,
+        snap: dict[str, Any],
+        *,
+        include_snapshot: bool,
+        summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if include_snapshot:
+            return snap
+        if summary is None:
+            summary = await self._page_summary()
+        payload: dict[str, Any] = {
+            "ok": bool(snap.get("error") is None),
+            "action": action,
+            "url": snap.get("url"),
+            "title": snap.get("title"),
+            "summary": summary,
+            "state_changed": snap.get("state_changed"),
+            "no_change_streak": snap.get("no_change_streak"),
+            "snapshot_omitted": True,
+            "include_snapshot_hint": (
+                "call browser_snapshot(focus=..., filter_text=..., extract=...) or repeat "
+                "with include_snapshot=true for full elements/text"
+            ),
+        }
+        meta = snap.get("action") if isinstance(snap.get("action"), dict) else {}
+        if action == "open":
+            payload["http_status"] = snap.get("http_status")
+            payload["navigation"] = meta.get("navigation") or {
+                "http_status": snap.get("http_status"),
+                "ok": snap.get("http_status") is None
+                or 200 <= int(snap.get("http_status") or 0) < 400,
+            }
+            if isinstance(snap.get("job"), dict):
+                payload["job"] = snap["job"]
+                payload["job_count"] = 1
+            if isinstance(snap.get("jobs"), list):
+                payload["jobs"] = snap["jobs"]
+                payload["job_count"] = snap.get("job_count", len(snap["jobs"]))
+                payload["total_found"] = snap.get("total_found")
+            if snap.get("extraction_method"):
+                payload["extraction_method"] = snap.get("extraction_method")
+        elif action == "click":
+            if meta.get("target"):
+                payload["target"] = meta["target"]
+            if "url_changed" in meta:
+                payload["url_changed"] = bool(meta.get("url_changed"))
+            if isinstance(meta.get("submission"), dict):
+                payload["submission"] = meta["submission"]
+        elif action == "set":
+            if isinstance(meta.get("field"), dict):
+                payload["field"] = meta["field"]
+        elif action == "upload":
+            if isinstance(snap.get("upload"), dict):
+                payload["upload"] = snap["upload"]
+        full_evidence = {"action": action, "snapshot": snap, "summary": summary}
+        return _fit_compact_payload(
+            payload,
+            settings=self.settings,
+            action=action,
+            full_evidence=full_evidence,
+        )
+
     # ------------------------------------------------------------- actions ----
     async def open(self, url: str, headless: bool | None = None,
-                   extract: str | None = None) -> dict:
+                   extract: str | None = None, include_snapshot: bool = True) -> dict:
         if extract not in (None, "jobs", "job"):
             raise BrowserError("extract must be 'jobs', 'job' or omitted")
         page = await self.ensure(headless)
@@ -1082,10 +2336,22 @@ class BrowserSession:
         self._last_action_sig = None
         self._no_change_streak = 0
         out = await self._snap(text_chars=600, extract=extract)
-        out["http_status"] = resp.status if resp else None
+        status = resp.status if resp else None
+        nav_ok = status is None or 200 <= int(status) < 400
+        out["http_status"] = status
+        out["action"] = {
+            "type": "open",
+            "navigation": {
+                "http_status": status,
+                "ok": nav_ok,
+                "status": "ok" if nav_ok else "http_error",
+            },
+        }
         self._state_sig = await self._quick_state()
         out["state_changed"] = True
-        return out
+        return await self._compact_action_response(
+            "open", out, include_snapshot=include_snapshot,
+        )
 
     async def snapshot(self, focus: str | None = None, filter_text: str | None = None,
                        text_chars: int = 800, modal_only: bool = False,
@@ -1101,6 +2367,567 @@ class BrowserSession:
             return await self._snap_modal(filter_text)
         return await self._snap(text_chars=text_chars, focus=focus,
                                 filter_text=filter_text, extract=extract)
+
+    async def inspect_form(
+        self,
+        *,
+        limit: int = 60,
+        offset: int = 0,
+        include_options: bool = True,
+        frame_url: str | None = None,
+        shadow_host: str | None = None,
+        field_ref: str | None = None,
+        since_state_token: str | None = None,
+    ) -> dict[str, Any]:
+        """Single-call form inspection across light DOM, nested open Shadow DOM
+        and accessible iframes. Returns bounded, frame/shadow-aware locators
+        (data-wr-n ref + stable selector/path), validation errors, native/custom
+        options and explicit coverage limitations."""
+        page = self._active()
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+        frames = self._page_frames(page)
+        frames_info: list[dict[str, Any]] = []
+        inaccessible: list[dict[str, Any]] = []
+        raw_controls: list[dict[str, Any]] = []
+        validation_errors: list[dict[str, Any]] = []
+        closed_roots: list[dict[str, Any]] = []
+        frame_ref_map: dict[int, Any] = {}
+        current_offset = self._next_ref
+        main_url = page.url
+        main_title = ""
+        any_frame_truncated = False
+        for idx, frame in enumerate(frames):
+            furl = str(getattr(frame, "url", "") or "")
+            fname = str(getattr(frame, "name", "") or "")
+            finfo: dict[str, Any] = {"id": idx, "url": furl, "name": fname or None}
+            try:
+                data = await frame.evaluate(
+                    _INSPECT_FORM_JS,
+                    {"offset": current_offset, "include_options": bool(include_options)},
+                )
+            except Exception as exc:  # noqa: BLE001
+                inaccessible.append({
+                    "frame_index": idx, "url": furl, "name": fname or None,
+                    "error": _shorten(str(exc), 200),
+                })
+                frames_info.append({**finfo, "accessible": False, "controls": 0})
+                continue
+            if not isinstance(data, dict):
+                inaccessible.append({
+                    "frame_index": idx, "url": furl, "name": fname or None,
+                    "error": "inspection returned no data",
+                })
+                frames_info.append({**finfo, "accessible": False, "controls": 0})
+                continue
+            nr = data.get("next_ref")
+            if isinstance(nr, int) and nr > self._next_ref:
+                self._next_ref = nr
+            if idx == 0:
+                main_url = str(data.get("url") or main_url)
+                main_title = str(data.get("title") or main_title)
+            frame_controls = [c for c in (data.get("controls") or []) if isinstance(c, dict)]
+            for c in frame_controls:
+                ref = c.get("ref")
+                if isinstance(ref, int):
+                    frame_ref_map[ref] = frame
+                item = dict(c)
+                item["frame"] = idx
+                raw_controls.append(item)
+            for err in data.get("validation_errors") or []:
+                if isinstance(err, dict):
+                    item = dict(err)
+                    item["frame"] = idx
+                    validation_errors.append(item)
+            for host in data.get("closed_shadow_hosts") or []:
+                if isinstance(host, dict):
+                    item = dict(host)
+                    item["frame"] = idx
+                    closed_roots.append(item)
+            if data.get("truncated_controls"):
+                any_frame_truncated = True
+            frames_info.append({**finfo, "accessible": True, "controls": len(frame_controls)})
+        for ref, frame in frame_ref_map.items():
+            self._ref_frames[ref] = frame
+
+        # State token uses unfiltered form state and is independent of pagination/options flag.
+        state_controls = []
+        for c in raw_controls:
+            state_controls.append({
+                k: c.get(k) for k in (
+                    "frame", "ref", "kind", "type", "name", "id", "value",
+                    "checked", "disabled", "required", "options_total",
+                    "selected_values", "error", "sensitive",
+                )
+            })
+        state_material = {
+            "url": main_url,
+            "frames": [
+                {"id": f["id"], "url": f["url"], "accessible": f.get("accessible")}
+                for f in frames_info
+            ],
+            "controls": state_controls,
+            "validation_errors": [e.get("text") for e in validation_errors],
+            "closed_shadow_roots": [
+                {"frame": h.get("frame"), "selector": h.get("selector")} for h in closed_roots
+            ],
+        }
+        token = "ifs_" + hashlib.sha256(
+            json.dumps(state_material, ensure_ascii=False, default=str, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:12]
+
+        warnings: list[str] = []
+        frame_filter = frame_url.strip().lower() if frame_url else None
+        filtered = list(raw_controls)
+        if frame_filter:
+            frame_ids = {
+                f["id"] for f in frames_info
+                if frame_filter in str(f.get("url") or "").lower()
+                or frame_filter in str(f.get("name") or "").lower()
+            }
+            if not frame_ids:
+                warnings.append(f"no accessible frame matched frame_url={frame_url!r}")
+                filtered = []
+            else:
+                filtered = [c for c in filtered if c.get("frame") in frame_ids]
+                validation_errors = [
+                    e for e in validation_errors if e.get("frame") in frame_ids
+                ]
+                closed_roots = [h for h in closed_roots if h.get("frame") in frame_ids]
+        if shadow_host:
+            needle = shadow_host.lower()
+            filtered = [
+                c for c in filtered
+                if any(needle in str(p).lower() for p in (c.get("shadow_path") or []))
+                or needle in str(c.get("selector") or "").lower()
+            ]
+            if not filtered:
+                warnings.append(f"no controls matched shadow_host={shadow_host!r}")
+        targeted = bool(field_ref)
+        if field_ref:
+            needle_ref = str(field_ref)
+            filtered = [
+                c for c in filtered
+                if str(c.get("ref")) == needle_ref
+                or str(c.get("selector")) == needle_ref
+                or str(c.get("id")) == needle_ref
+            ]
+            if not filtered:
+                warnings.append(f"no controls matched field_ref={field_ref!r}")
+            matched_refs = {c.get("ref") for c in filtered}
+            validation_errors = [
+                e for e in validation_errors
+                if e.get("field_ref") in matched_refs
+                or any(
+                    c.get("selector") == e.get("selector") or c.get("id") == e.get("id")
+                    for c in filtered
+                )
+            ]
+
+        errors_out: list[dict[str, Any]] = []
+        for e in validation_errors[:40]:
+            errors_out.append({
+                "text": _shorten(str(e.get("text") or ""), 180),
+                "field_ref": e.get("field_ref"),
+                "selector": e.get("selector"),
+                "shadow_path": e.get("shadow_path") or [],
+                "frame": e.get("frame"),
+            })
+        closed_out: list[dict[str, Any]] = []
+        for h in closed_roots[:30]:
+            item = {
+                "tag": h.get("tag"),
+                "selector": h.get("selector"),
+                "frame": h.get("frame"),
+            }
+            if h.get("shadow_path"):
+                item["shadow_path"] = h["shadow_path"]
+            closed_out.append(item)
+        limitations = [
+            "Closed shadow roots are not traversable from page JS; reported by heuristic only.",
+            "Inaccessible iframes are listed explicitly; their controls cannot be inspected.",
+            "Controls/options are capped and paginated; use offset/limit, frame_url, shadow_host or field_ref.",
+        ]
+        if any_frame_truncated:
+            limitations.append("A frame hit the per-frame control cap (400).")
+        out: dict[str, Any] = {
+            "ok": True,
+            "url": main_url,
+            "title": main_title,
+            "state_token": token,
+            "stale": bool(since_state_token and since_state_token != token),
+            "state_unchanged": bool(since_state_token and since_state_token == token),
+            "targeted": targeted,
+            "frames": frames_info,
+            "inaccessible_frames": inaccessible,
+            "closed_shadow_roots": closed_out,
+            "limitations": limitations,
+            "controls": [],
+            "validation_errors": errors_out,
+            "controls_total": len(filtered),
+            "controls_total_all": len(raw_controls),
+            "controls_returned": 0,
+            "controls_truncated": False,
+            "offset": offset,
+            "limit": limit,
+            "has_more": False,
+            "next_offset": None,
+            "options_truncated": 0,
+            "options_included": bool(include_options),
+            "frame_control_cap_hit": bool(any_frame_truncated),
+            "warnings": warnings,
+            "detail_hint": (
+                "Use ref with browser_set/click/upload; selector/shadow_path/frame give stable "
+                "locators. Pass since_state_token or field_ref/frame_url/shadow_host as needed."
+            ),
+        }
+        if since_state_token:
+            if out["stale"]:
+                out["previous_state_token"] = since_state_token
+                out["stale_hint"] = (
+                    "Page/form state changed since the previous inspection; discard old "
+                    "refs/selectors and use the fresh controls below."
+                )
+            else:
+                out["stale_hint"] = "Page/form state unchanged since the previous inspection."
+
+        def _render_state(
+            entries: list[dict[str, Any]],
+            errs: list[dict[str, Any]],
+            closed: list[dict[str, Any]],
+            cut: bool,
+        ) -> int:
+            out["controls"] = entries
+            out["validation_errors"] = errs
+            out["closed_shadow_roots"] = closed
+            returned = len(entries)
+            out["controls_returned"] = returned
+            next_off = offset + returned if offset + returned < len(filtered) else None
+            out["has_more"] = next_off is not None
+            out["next_offset"] = next_off
+            out["controls_truncated"] = bool(
+                next_off is not None or cut or any_frame_truncated
+            )
+            out["page_limited_by_budget"] = bool(cut)
+            out["options_truncated"] = sum(
+                int(c.get("options_truncated") or 0) for c in entries
+            )
+            return _compact_json_bytes(out)
+
+        # Ensure metadata alone fits; trim diagnostics before touching controls.
+        while _render_state([], errors_out, closed_out, False) > FORM_INSPECT_MAX_BYTES:
+            if len(errors_out) > 2:
+                errors_out = errors_out[: max(1, len(errors_out) // 2)]
+            elif len(closed_out) > 2:
+                closed_out = closed_out[: max(1, len(closed_out) // 2)]
+            elif len(out["limitations"]) > 1:
+                out["limitations"] = out["limitations"][:1]
+            else:
+                break
+
+        option_cap = 30 if targeted else 12
+
+        def _slim_control(control: dict[str, Any], max_options: int) -> dict[str, Any]:
+            item = dict(control)
+            opts = item.get("options")
+            if isinstance(opts, list):
+                item["options"] = opts[:max_options]
+                if item.get("options_total") is not None:
+                    item["options_truncated"] = max(
+                        0, int(item["options_total"]) - len(item["options"]),
+                    )
+            return item
+
+        window = filtered[offset: offset + limit]
+        visible: list[dict[str, Any]] = []
+        cut_by_budget = False
+        for control in window:
+            rec = _slim_control(control, option_cap)
+            if _render_state(visible + [rec], errors_out, closed_out, False) <= FORM_INSPECT_MAX_BYTES:
+                visible.append(rec)
+                continue
+            if not visible:
+                fitted = None
+                for cap in (4, 0):
+                    alt = _slim_control(control, cap)
+                    if cap == 0:
+                        alt = {k: v for k, v in alt.items() if k != "options"}
+                    if _render_state([alt], errors_out, closed_out, True) <= FORM_INSPECT_MAX_BYTES:
+                        fitted = alt
+                        break
+                if fitted is None and errors_out:
+                    errors_out = errors_out[:2]
+                    if _render_state([_slim_control(control, 0)], errors_out, closed_out, True) <= FORM_INSPECT_MAX_BYTES:
+                        fitted = _slim_control(control, 0)
+                        fitted = {k: v for k, v in fitted.items() if k != "options"}
+                if fitted is not None:
+                    visible.append(fitted)
+                cut_by_budget = True
+            else:
+                cut_by_budget = True
+            break
+        _render_state(visible, errors_out, closed_out, cut_by_budget)
+        # Last-resort metadata shrink if a pathological single control pushed over budget.
+        while _compact_json_bytes(out) > FORM_INSPECT_MAX_BYTES and errors_out:
+            errors_out = errors_out[:-1]
+            _render_state(visible, errors_out, closed_out, cut_by_budget)
+        while _compact_json_bytes(out) > FORM_INSPECT_MAX_BYTES and closed_out:
+            closed_out = closed_out[:-1]
+            _render_state(visible, errors_out, closed_out, cut_by_budget)
+        if _compact_json_bytes(out) > FORM_INSPECT_MAX_BYTES and visible:
+            visible = [
+                {
+                    k: v for k, v in c.items()
+                    if k in (
+                        "ref", "kind", "type", "label", "name", "id", "data_test",
+                        "required", "value", "checked", "disabled", "selector",
+                        "shadow_path", "frame", "purpose", "error", "sensitive",
+                    )
+                }
+                for c in visible
+            ]
+            _render_state(visible, errors_out, closed_out, cut_by_budget)
+        return out
+
+    async def extract_cards(
+        self,
+        *,
+        limit: int = 25,
+        offset: int = 0,
+        keyword_filter: str | None = None,
+    ) -> dict[str, Any]:
+        """Extract deduplicated job listing cards + next-page control from the
+        current page (light DOM + nested open shadowRoots + accessible frames)
+        in one browser round-trip."""
+        page = self._active()
+        limit = max(1, min(int(limit), 100))
+        offset = max(0, int(offset))
+        frames = self._page_frames(page)
+        raw_cards: list[dict[str, Any]] = []
+        pagination: dict[str, Any] | None = None
+        inaccessible: list[dict[str, Any]] = []
+        main_url = page.url
+        main_title = ""
+        shadow_roots_visited = 0
+        current_offset = self._next_ref
+        for idx, frame in enumerate(frames):
+            furl = str(getattr(frame, "url", "") or "")
+            fname = str(getattr(frame, "name", "") or "")
+            try:
+                data = await frame.evaluate(
+                    _EXTRACT_CARDS_JS,
+                    {"offset": current_offset, "frame_id": idx},
+                )
+            except Exception as exc:  # noqa: BLE001
+                inaccessible.append({
+                    "frame_index": idx, "url": furl, "name": fname or None,
+                    "error": _shorten(str(exc), 200),
+                })
+                continue
+            if not isinstance(data, dict):
+                inaccessible.append({
+                    "frame_index": idx, "url": furl, "name": fname or None,
+                    "error": "card extraction returned no data",
+                })
+                continue
+            nr = data.get("next_ref")
+            if isinstance(nr, int) and nr > self._next_ref:
+                self._next_ref = nr
+            if idx == 0:
+                main_url = str(data.get("url") or main_url)
+                main_title = str(data.get("title") or main_title)
+            try:
+                shadow_roots_visited += int(data.get("shadow_roots_visited") or 0)
+            except (TypeError, ValueError):
+                pass
+            for c in data.get("cards") or []:
+                if isinstance(c, dict):
+                    item = dict(c)
+                    item["frame"] = int(item.get("frame", idx))
+                    raw_cards.append(item)
+            p = data.get("pagination")
+            if isinstance(p, dict):
+                if isinstance(p.get("ref"), int):
+                    self._ref_frames[p["ref"]] = frame
+                if pagination is None or (idx == 0 and pagination.get("frame") != 0):
+                    pagination = dict(p)
+
+        def _pagination_out(p: dict[str, Any] | None) -> dict[str, Any]:
+            if not isinstance(p, dict):
+                return {
+                    "found": False, "type": None, "next_url": None, "next_text": None,
+                    "disabled": False, "ref": None, "selector": None,
+                    "shadow_path": [], "frame": None,
+                }
+            return {
+                "found": bool(
+                    p.get("next_url") or p.get("next_text") or p.get("ref") is not None
+                ),
+                "type": p.get("type"),
+                "next_url": _shorten(p.get("next_url"), 500) if p.get("next_url") else None,
+                "next_text": _shorten(p.get("next_text"), 80) if p.get("next_text") else None,
+                "disabled": bool(p.get("disabled")),
+                "ref": p.get("ref"),
+                "selector": p.get("selector"),
+                "shadow_path": p.get("shadow_path") or [],
+                "frame": p.get("frame"),
+            }
+
+        deduped: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        seen_urls: set[str] = set()
+        for c in raw_cards:
+            href = _canonical_card_href(c.get("href"))
+            if not href:
+                continue
+            source = _source_from_href(href)
+            sid_raw = c.get("source_job_id")
+            rid_raw = c.get("requisition_id")
+            sid = str(sid_raw).strip() if sid_raw is not None and str(sid_raw).strip() else None
+            rid = str(rid_raw).strip() if rid_raw is not None and str(rid_raw).strip() else None
+            id_keys = []
+            if sid:
+                id_keys.append(f"{source}|sid|{sid}")
+            if rid:
+                id_keys.append(f"{source}|rid|{rid}")
+            if href in seen_urls or any(k in seen_ids for k in id_keys):
+                continue
+            seen_urls.add(href)
+            seen_ids.update(id_keys)
+            card = {
+                "title": _shorten(str(c.get("title") or ""), 160),
+                "company": _shorten(c.get("company"), 120) if c.get("company") else None,
+                "location": _shorten(c.get("location"), 100) if c.get("location") else None,
+                "href": href,
+                "snippet": _shorten(str(c.get("snippet") or ""), 220),
+                "posted_at": _shorten(c.get("posted_at"), 80) if c.get("posted_at") else None,
+                "salary": _parse_salary_display(c.get("salary_raw")),
+                "source_job_id": sid,
+                "requisition_id": rid,
+                "work_mode": c.get("work_mode") if c.get("work_mode") in (
+                    "remote", "hybrid", "onsite", "offshore",
+                ) else None,
+                "contract_type": c.get("contract_type") or None,
+                "source": source,
+                "frame": int(c.get("frame") or 0),
+            }
+            if c.get("shadow_path"):
+                card["shadow_path"] = list(c["shadow_path"])
+            deduped.append(card)
+
+        kw = str(keyword_filter).strip().lower() if keyword_filter else ""
+        warnings: list[str] = []
+        if kw:
+            def _match(c: dict[str, Any]) -> bool:
+                parts = [
+                    c.get("title"), c.get("company"), c.get("location"), c.get("snippet"),
+                    c.get("source_job_id"), c.get("requisition_id"), c.get("work_mode"),
+                    c.get("contract_type"), c.get("posted_at"), c.get("source"),
+                    (c.get("salary") or {}).get("raw") if isinstance(c.get("salary"), dict) else None,
+                ]
+                return kw in " ".join(str(p) for p in parts if p).lower()
+
+            filtered = [c for c in deduped if _match(c)]
+            if not filtered:
+                warnings.append(f"no job cards matched keyword_filter={keyword_filter!r}")
+        else:
+            filtered = list(deduped)
+        if not deduped:
+            warnings.append("no job cards found on the current page")
+        if inaccessible:
+            warnings.append(f"{len(inaccessible)} inaccessible frame(s) skipped; see inaccessible_frames")
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "url": main_url,
+            "title": main_title,
+            "total_unfiltered": len(deduped),
+            "total": len(filtered),
+            "returned": 0,
+            "offset": offset,
+            "limit": limit,
+            "has_more": False,
+            "next_offset": None,
+            "truncated_by_budget": False,
+            "page_limited_by_budget": False,
+            "cards": [],
+            "pagination": _pagination_out(pagination),
+            "shadow_roots_visited": shadow_roots_visited,
+            "inaccessible_frames": inaccessible,
+            "warnings": warnings,
+            "detail_hint": (
+                "Use cards[].href with browser_open; pagination.next_url (or next ref for a "
+                "button) continues pages; keyword_filter/offset/limit narrow results."
+            ),
+        }
+        window = filtered[offset: offset + limit]
+        visible: list[dict[str, Any]] = []
+        broke = False
+        for card in window:
+            trial = visible + [card]
+            out["cards"] = trial
+            out["returned"] = len(trial)
+            nxt = offset + len(trial) if offset + len(trial) < len(filtered) else None
+            out["has_more"] = nxt is not None
+            out["next_offset"] = nxt
+            if _compact_json_bytes(out) <= EXTRACT_CARDS_MAX_BYTES:
+                visible = trial
+                continue
+            if not visible:
+                small = dict(card)
+                small["title"] = _shorten(small.get("title"), 100) or ""
+                small["snippet"] = _shorten(small.get("snippet"), 80) or ""
+                if isinstance(small.get("salary"), dict):
+                    small["salary"] = {
+                        "raw": _shorten(small["salary"].get("raw"), 80),
+                        "currency": small["salary"].get("currency"),
+                        "period": small["salary"].get("period"),
+                    }
+                out["cards"] = [small]
+                out["returned"] = 1
+                nxt = offset + 1 if offset + 1 < len(filtered) else None
+                out["has_more"] = nxt is not None
+                out["next_offset"] = nxt
+                if _compact_json_bytes(out) <= EXTRACT_CARDS_MAX_BYTES:
+                    visible = [small]
+                else:
+                    minimal = {
+                        "title": _shorten(small.get("title"), 80) or "",
+                        "company": small.get("company"),
+                        "location": small.get("location"),
+                        "href": small.get("href"),
+                        "snippet": _shorten(small.get("snippet"), 40) or "",
+                        "posted_at": small.get("posted_at"),
+                        "salary": small.get("salary"),
+                        "source_job_id": small.get("source_job_id"),
+                        "requisition_id": small.get("requisition_id"),
+                        "work_mode": small.get("work_mode"),
+                        "contract_type": small.get("contract_type"),
+                        "source": small.get("source"),
+                        "frame": small.get("frame", 0),
+                    }
+                    out["cards"] = [minimal]
+                    out["returned"] = 1
+                    if _compact_json_bytes(out) <= EXTRACT_CARDS_MAX_BYTES:
+                        visible = [minimal]
+                broke = True
+            else:
+                broke = True
+            break
+        if len(visible) < len(window):
+            broke = True
+        out["cards"] = visible
+        out["returned"] = len(visible)
+        nxt = offset + len(visible) if offset + len(visible) < len(filtered) else None
+        out["has_more"] = nxt is not None
+        out["next_offset"] = nxt
+        out["truncated_by_budget"] = bool(broke)
+        out["page_limited_by_budget"] = bool(broke)
+        while _compact_json_bytes(out) > EXTRACT_CARDS_MAX_BYTES and out["warnings"]:
+            out["warnings"] = out["warnings"][:-1]
+        while _compact_json_bytes(out) > EXTRACT_CARDS_MAX_BYTES and out["inaccessible_frames"]:
+            out["inaccessible_frames"] = out["inaccessible_frames"][:-1]
+        return out
 
     async def _snap_modal(self, filter_text: str | None = None) -> dict:
         """Elements of the VISIBLE [role=dialog] only (Reed apply wizard,
@@ -1146,7 +2973,8 @@ class BrowserSession:
             data["portal_playbook"] = pb
         return compact_payload(data)
 
-    async def set(self, ref: int | str, value: str | list[str] | bool) -> dict:
+    async def set(self, ref: int | str, value: str | list[str] | bool,
+                  include_snapshot: bool = True) -> dict:
         """One mental model: set element #n to one value, whatever it is.
         input/textarea → fill; select → select_option (list or 'value');
         checkbox/radio → check('true'/true) or uncheck."""
@@ -1164,7 +2992,13 @@ class BrowserSession:
         else:
             el = page.locator(ref).first
             tag = ref.strip("<> ").split()[0].lower() if "<" in ref else ""
-            typ = ""
+            typ = (await el.get_attribute("type") or "") if tag else ""
+            if not tag:
+                try:
+                    tag = (await el.evaluate("e => e.tagName.toLowerCase()")) or ""
+                except Exception:  # noqa: BLE001
+                    tag = ""
+            typ = typ.lower()
         if tag == "select":
             await el.select_option(value if isinstance(value, list) else [str(value)])
         elif tag == "input" and typ in ("checkbox", "radio"):
@@ -1172,8 +3006,24 @@ class BrowserSession:
             await (el.check() if truthy else el.uncheck())
         else:
             await el.fill(str(value))
-        snap = await self._snap()
-        return self._annotate_state(snap, before, await self._quick_state(), action_sig)
+        snap = await self._snap(text_chars=800 if include_snapshot else 0)
+        snap = self._annotate_state(snap, before, await self._quick_state(), action_sig)
+        field = {"ref": ref, "tag": tag or None, "type": typ or None}
+        if typ == "password":
+            field["value_redacted"] = True
+        else:
+            raw_value = value if isinstance(value, (str, bool)) else json.dumps(value, ensure_ascii=False)
+            field["value"] = _shorten(str(raw_value), 80)
+        snap["action"] = {
+            "type": "set",
+            "field": field,
+            "outcome": "set",
+            "state_changed": snap.get("state_changed"),
+        }
+        summary = await self._page_summary()
+        return await self._compact_action_response(
+            "set", snap, include_snapshot=include_snapshot, summary=summary,
+        )
 
     async def form(self) -> dict:
         page = self._active()
@@ -1225,7 +3075,8 @@ class BrowserSession:
                 continue
         return out
 
-    async def click(self, ref: int | str, timeout_ms: int | None = None) -> dict:
+    async def click(self, ref: int | str, timeout_ms: int | None = None,
+                    include_snapshot: bool = True) -> dict:
         import time as _time
 
         action_sig = f"click:{ref}"
@@ -1234,6 +3085,22 @@ class BrowserSession:
             return guard
         before = await self._quick_state()
         el = await self._locate(ref)
+        target_info: dict[str, Any] = {}
+        try:
+            target_info = await el.evaluate(
+                "e => ({tag: e.tagName.toLowerCase(), type: (e.getAttribute('type') || '').toLowerCase(), "
+                "text: String(e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120), "
+                "aria: String(e.getAttribute('aria-label') || '').trim().slice(0, 120), "
+                "value: String(e.value || '').trim().slice(0, 80)})"
+            )
+        except Exception:  # noqa: BLE001
+            target_info = {}
+        before_url = self._active().url
+        before_confirmation = await self._detect_confirmation()
+        before_confirmation_key = (
+            json.dumps(before_confirmation, sort_keys=True, default=str)
+            if before_confirmation.get("confirmed") else ""
+        )
         self._last_click = _time.monotonic()
         old_page = self._page
         await el.click(timeout=timeout_ms)
@@ -1243,8 +3110,77 @@ class BrowserSession:
             except Exception:  # noqa: BLE001
                 pass
         await self._settle()
-        snap = await self._snap(text_chars=400)
-        return self._annotate_state(snap, before, await self._quick_state(), action_sig)
+        active = self._active()
+        after_state = await self._quick_state()
+        # A short bounded poll catches delayed validation/state changes without
+        # turning a no-op click into a fixed multi-second wait.
+        if after_state == before and active.url == before_url and self._page is old_page:
+            deadline = asyncio.get_running_loop().time() + 0.75
+            while asyncio.get_running_loop().time() < deadline:
+                await active.wait_for_timeout(75)
+                after_state = await self._quick_state()
+                active = self._active()
+                if after_state != before or active.url != before_url or self._page is not old_page:
+                    break
+        snap = await self._snap(text_chars=800 if include_snapshot else 400)
+        snap = self._annotate_state(snap, before, after_state, action_sig)
+        summary = await self._page_summary()
+        is_submission = _looks_like_submission(target_info)
+        submission: dict[str, Any] | None = None
+        if is_submission:
+            after_confirmation = await self._detect_confirmation()
+            after_key = (
+                json.dumps(after_confirmation, sort_keys=True, default=str)
+                if after_confirmation.get("confirmed") else ""
+            )
+            if after_confirmation.get("confirmed") and after_key != before_confirmation_key:
+                submission = {
+                    "status": "confirmed",
+                    "confirmed": True,
+                    "confirmation_text": after_confirmation.get("confirmation_text"),
+                    "reference": after_confirmation.get("reference"),
+                    "url": after_confirmation.get("url") or snap.get("url"),
+                    "title": after_confirmation.get("title") or snap.get("title"),
+                    "evidence_kind": "confirmation_text",
+                }
+            elif summary.get("validation_errors"):
+                submission = {
+                    "status": "blocked_validation",
+                    "confirmed": False,
+                    "validation_errors": summary["validation_errors"][:5],
+                    "reason": "validation errors are visible; submission not confirmed",
+                }
+            elif snap.get("state_changed") or active.url != before_url:
+                submission = {
+                    "status": "ambiguous",
+                    "confirmed": False,
+                    "reason": (
+                        "page changed after click but no explicit confirmation text or "
+                        "reference was found; do not record as submitted"
+                    ),
+                    "url": snap.get("url"),
+                }
+            else:
+                submission = {
+                    "status": "unknown",
+                    "confirmed": False,
+                    "reason": (
+                        "click produced no observable page change or confirmation evidence; "
+                        "submission not confirmed"
+                    ),
+                    "url": snap.get("url"),
+                }
+        snap["action"] = {
+            "type": "click",
+            "ref": ref,
+            "target": target_info or None,
+            "is_submission_click": is_submission,
+            "url_changed": active.url != before_url,
+            "submission": submission,
+        }
+        return await self._compact_action_response(
+            "click", snap, include_snapshot=include_snapshot, summary=summary,
+        )
 
     async def fill(self, ref: int | str, value: str, snapshot_after: bool = True) -> dict:
         action_sig = f"fill:{ref}:{value}" if snapshot_after else None
@@ -1523,7 +3459,8 @@ class BrowserSession:
         )
         return direct, matched, foreign
 
-    async def upload(self, ref: int | str, file_path: str) -> dict:
+    async def upload(self, ref: int | str, file_path: str,
+                     include_snapshot: bool = True) -> dict:
         """Attach ONE allowed file and verify the actual outcome (Stage 2 card 04).
 
         Success is confirmed only when the exact file remains in the input OR a
@@ -1538,11 +3475,21 @@ class BrowserSession:
         key = (page.url.split("#")[0], meta["sha256"])
         cached = self._confirmed_uploads.get(key)
         if cached:
-            snap = await self._snap()
+            snap = await self._snap(text_chars=800 if include_snapshot else 0)
             res = dict(cached["result"])
             res["duplicate_prevented"] = True
             snap["upload"] = res
-            return snap
+            snap["action"] = {
+                "type": "upload",
+                "ref": ref,
+                "outcome": "duplicate_prevented",
+                "status": res.get("status"),
+                "confirmed": bool(res.get("confirmed")),
+            }
+            summary = await self._page_summary()
+            return await self._compact_action_response(
+                "upload", snap, include_snapshot=include_snapshot, summary=summary,
+            )
 
         before = await self._upload_page_state(page)
         baseline_texts = {str(s["text"]).strip().lower() for s in before["snippets"]}
@@ -1746,9 +3693,19 @@ class BrowserSession:
         upload_result["status"] = status
         upload_result["processing_state"] = processing_state
         self._confirmed_uploads[key] = {"result": dict(upload_result)}
-        snap = await self._snap()
+        snap = await self._snap(text_chars=800 if include_snapshot else 0)
         snap["upload"] = upload_result
-        return snap
+        snap["action"] = {
+            "type": "upload",
+            "ref": ref,
+            "outcome": status,
+            "status": status,
+            "confirmed": confirmed,
+        }
+        summary = await self._page_summary()
+        return await self._compact_action_response(
+            "upload", snap, include_snapshot=include_snapshot, summary=summary,
+        )
 
     async def press(self, key: str) -> dict:
         page = self._active()

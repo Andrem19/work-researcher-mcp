@@ -39,6 +39,7 @@ def _payload(res):
 
 async def _evaluate_all(mcp, args: dict) -> dict:
     """Traverse resultBudget pages, returning the merged legacy-shaped result."""
+    args = {"compact": False, **args}
     page = _payload(await mcp.call_tool("evaluate_jobs", args))
     merged = dict(page)
     merged["groups"] = {k: list(v) for k, v in (page.get("groups") or {}).items()}
@@ -372,6 +373,7 @@ async def test_it_fixture_wrong_cv_agency_modes_and_experience(tmp_path: Path) -
 
     # Wrong CV (geology CV for software job) cannot be suitable_now.
     wrong = _payload(await mcp.call_tool("evaluate_jobs", {
+        "compact": False,
         "job_ids": [ids["remote_msc_wrong_cv"]], "constraints": IT_CONSTRAINTS,
         "cv_id": "cv_it_geo", "limit": 5,
     }))
@@ -449,6 +451,7 @@ async def test_evaluate_jobs_uses_pinned_cv_and_seen_before(tmp_path: Path, monk
     assert first["cv_pinning"]["cv_id"] == "cv_geo"
 
     ev1 = _payload(await mcp.call_tool("evaluate_jobs", {
+        "compact": False,
         "search_id": sid1, "constraints": {"ignore_location": True},
     }))
     cards1 = [c for grp in ev1["groups"].values() for c in grp]
@@ -466,6 +469,7 @@ async def test_evaluate_jobs_uses_pinned_cv_and_seen_before(tmp_path: Path, monk
     assert second["results"][0]["job_id"] == job_id
     assert second["results"][0]["is_new"] is False
     ev2 = _payload(await mcp.call_tool("evaluate_jobs", {
+        "compact": False,
         "search_id": sid2, "constraints": {"ignore_location": True},
     }))
     cards2 = [c for grp in ev2["groups"].values() for c in grp]
@@ -540,6 +544,7 @@ async def test_search_state_resumes_in_new_server_connection(tmp_path: Path, mon
     stored = _payload(await mcp2.call_tool("list_stored_jobs", {"search_id": sid}))
     assert stored["total"] >= 1 and any(j["job_id"] == job_id for j in stored["jobs"])
     ev = _payload(await mcp2.call_tool("evaluate_jobs", {
+        "compact": False,
         "search_id": sid, "constraints": {"ignore_location": True},
     }))
     assert ev["cv"]["cv_id"] == "cv_geo" and ev["cv"]["source"] == "pinned_search_id"

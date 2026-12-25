@@ -1,4 +1,4 @@
-# Work Researcher MCP v0.5.2
+# Work Researcher MCP v0.5.3
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -64,10 +64,14 @@ record_application ──► SQLite memory: never apply to the same job twice
   warning; superseded checksums stay in `cv_versions` and historical CV rows
   referenced by applications are archived, never deleted.
 - **Agent-optimized browser** — persistent login profile (real Edge by
-  default), Google SSO walkthrough, every action returns a fresh snapshot,
-  application forms with human-readable field labels, apply-wizard isolation
-  (`browser_snapshot(modal_only=true)`), direct file setting on hidden
-  inputs, cover-letter generation above board file-size minimums.
+  default), Google SSO walkthrough, compact <=3 KB summaries for open/click/
+  set/upload with `include_snapshot=true` opt-in, one-call
+  `browser_inspect_form` (light DOM + open Shadow DOM + iframes, options,
+  errors, stale-state detection) and `browser_extract_cards` (deduplicated
+  job cards + pagination next control), application forms with human-readable
+  field labels, apply-wizard isolation (`browser_snapshot(modal_only=true)`),
+  direct file setting on hidden inputs, cover-letter generation above board
+  file-size minimums.
 - **Adaptive response sizing** — tools accept the calling model's
   `context_window` (or an explicit `response_profile`), so a small local
   model gets compact resumable pages while a large model can take wider
@@ -91,7 +95,7 @@ record_application ──► SQLite memory: never apply to the same job twice
   quantify the outcomes) and `check_statement` gates every text before it is
   pasted into the form. See below.
 
-## Tool surface (grouped, 32 tools)
+## Tool surface (grouped, 34 tools)
 
 | Group | Tools |
 |---|---|
@@ -100,7 +104,7 @@ record_application ──► SQLite memory: never apply to the same job twice
 | cv | `list_cvs` (exactly two active CVs), `sync_cvs` (manual Drive refresh + reindex) |
 | apply | `start_application`, `record_application`, `list_applications`, `check_applied`, `manage_blocklist`, `make_cover_letter` |
 | statements | `check_statement` (quality gate), `record_sift_feedback` (panel scores → fixes) |
-| browser | `browser_login`, `browser_open`, `browser_snapshot`, `browser_form`, `browser_click`, `browser_set`, `browser_type`, `browser_upload`, `browser_press`, `browser_wait`, `browser_screenshot`, `browser_eval`, `browser_tabs`, `browser_close` |
+| browser | `browser_login`, `browser_open`, `browser_snapshot`, `browser_inspect_form`, `browser_extract_cards`, `browser_form`, `browser_click`, `browser_set`, `browser_type`, `browser_upload`, `browser_press`, `browser_wait`, `browser_screenshot`, `browser_eval`, `browser_tabs`, `browser_close` |
 
 ## Quick start
 
@@ -169,6 +173,51 @@ drive_file_id = "1pLauXGAd-Z9SGsacZisp0BXj6qhpaYnJ"
   warning; never delete working files or corrupt the index. A local file that
   is missing/corrupt while Drive is unreachable is marked unavailable and the
   MCP refuses to start/record an application with an unverified CV.
+
+## v0.5.3: Stage 3 compact responses, batch browser tools and paginated pipelines
+
+- **Browser action defaults are compact:** `browser_open`, `browser_click`, `browser_set`
+  and `browser_upload` return <=3 KB structured summaries (URL/title, HTTP/navigation status,
+  visible input/button/validation-error counts, action outcome). Full numbered elements/page
+  text remain available via `include_snapshot=true` or `browser_snapshot`. Click summaries
+  distinguish confirmed / ambiguous / unknown submission evidence (explicit confirmation text,
+  reference, URL; never inferred from a click alone) and upload summaries retain verified
+  filename, preview/portal acknowledgement and errors. Oversized evidence is persisted under
+  `data/browser_evidence/` and returned as an `evidence_ref` retrievable with
+  `browser_snapshot(evidence_ref=...)`.
+- **`browser_inspect_form`** replaces repetitive form micro-probes in one browser call: light
+  DOM + nested open `shadowRoot` + accessible iframes; inputs/textarea/select/custom combobox/
+  radio/checkbox/file inputs/dropzones/buttons; labels, required/value/checked/disabled,
+  validation errors, native/custom options with disabled/selected state, stable selector/
+  shadow_path/frame + actionable `ref` for `browser_set`/`browser_click`/`browser_upload`.
+  Bounded <=8 KB output with explicit control/option truncation and `field_ref`/`frame_url`/
+  `shadow_host` targeted reinspection; `state_token`/`since_state_token` detects dynamic/stale
+  state. Hidden inputs, passwords and token/secret values are never exposed; inaccessible
+  frames and suspected closed shadow roots are reported explicitly.
+- **`browser_extract_cards`** extracts deduplicated job listing cards in one call (including
+  open shadowRoot containers): title/company/location/absolute canonical href/snippet/posted
+  date, explicit salary `{raw,currency,period}`, Job/requisition ID, work mode, contract type,
+  source/frame/shadow provenance, plus next-page link/button with actionable ref. Missing
+  values stay null; deduplication uses only strong identifiers or exact canonical links;
+  `limit`/`offset`/`keyword_filter` and a deterministic <=6 KB budget with continuation.
+- **Compact paginated job pipeline:** `search_jobs`, `evaluate_jobs`, `list_stored_jobs` and
+  `submit_job_observations` default to `compact=True` concise records (id/title/company/
+  location/score/verdict/status/url/rationale <=200 chars) with explicit `total`/`offset`/
+  `limit`/`has_more`/`next_cursor` and <=6 KB pages. Preliminary search scores
+  (`score_kind="preliminary"`) are separated from final Candidate Match
+  (`score_kind="final_candidate_match"`); hard blocks, unknowns, confidence and recommendation
+  flags are never omitted. Full rows/cards and Evidence Matrix remain retrievable via
+  `compact=False`, `include_matrix=true`, `get_job` and `fetch_job_description`; cursors
+  preserve compact/full mode across pages.
+- **Verification:** new Stage 3 tests cover compact budgets, mock ATS forms/shadow/iframes,
+  card extraction, dynamic fields, stale locators, inaccessible frames, upload/submission
+  evidence and full-vs-compact evaluation integrity. Full pytest suite: 225 passed on
+  Windows and WSL. Reproducible mock-ATS benchmark (`scripts/stage3_benchmark.py`) vs
+  baseline v0.5.2: total tool output bytes 260,772 → 70,936 (-72.8%), `browser_eval` calls
+  6 → 0 (-100%). Real production search/application acceptance remains separately gated by
+  explicit owner permission.
+- **Environment:** metadata and console executable synchronized to 0.5.3 (`importlib.metadata`,
+  CLI `--version`, `doctor`, MCP `get_status`).
 
 ## v0.5.2: evidence-based Candidate Match and production acceptance
 

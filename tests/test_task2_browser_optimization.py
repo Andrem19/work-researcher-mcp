@@ -61,6 +61,7 @@ async def test_extract_job_returns_structured_detail_in_one_call(browser_env) ->
     _s, mcp, srv = browser_env
     snap = _payload(await mcp.call_tool("browser_open", {
         "url": srv.base_url + "/job-detail?jobId=GD-778", "extract": "job",
+        "include_snapshot": True,
     }))
     assert snap.get("error") is None, snap
     job = snap["job"]
@@ -149,13 +150,17 @@ async def _get_text(url: str) -> str:
 
 async def test_compact_payload_loop_guard_and_portal_playbooks(browser_env) -> None:
     _s, mcp, srv = browser_env
-    large = _payload(await mcp.call_tool("browser_open", {"url": srv.base_url + "/large"}))
+    large = _payload(await mcp.call_tool("browser_open", {
+        "url": srv.base_url + "/large", "include_snapshot": True,
+    }))
     assert large.get("compacted") is True
     assert len(json.dumps(large, ensure_ascii=False).encode("utf-8")) <= 28_000
     assert large.get("elements_total", 0) > len(large.get("elements") or [])
     assert "details_hint" in large
 
-    small = _payload(await mcp.call_tool("browser_open", {"url": srv.base_url + "/simple"}))
+    small = _payload(await mcp.call_tool("browser_open", {
+        "url": srv.base_url + "/simple", "include_snapshot": True,
+    }))
     js = "() => document.title"
     r1 = _payload(await mcp.call_tool("browser_eval", {"js": js}))
     r2 = _payload(await mcp.call_tool("browser_eval", {"js": js}))

@@ -78,7 +78,9 @@ async def test_job_extraction_jsonld_and_cards_in_one_call(env) -> None:
     metrics = {"calls_new": 0, "schema_errors": 0}
     try:
         metrics["calls_new"] += 1
-        snap = await _call(mcp, "browser_open", {"url": srv.base_url + "/jobs-jsonld", "extract": "jobs"})
+        snap = await _call(mcp, "browser_open", {
+            "url": srv.base_url + "/jobs-jsonld", "extract": "jobs", "include_snapshot": True,
+        })
         assert snap.get("error") is None, snap
         jobs = snap.get("jobs") or []
         assert snap["job_count"] == 2 and snap["extraction_method"] == "jsonld"
@@ -101,7 +103,9 @@ async def test_job_extraction_jsonld_and_cards_in_one_call(env) -> None:
         assert "Search results" in (snap.get("text") or "")
 
         metrics["calls_new"] += 1
-        cards_snap = await _call(mcp, "browser_open", {"url": srv.base_url + "/jobs-cards", "extract": "jobs"})
+        cards_snap = await _call(mcp, "browser_open", {
+            "url": srv.base_url + "/jobs-cards", "extract": "jobs", "include_snapshot": True,
+        })
         assert cards_snap.get("error") is None, cards_snap
         cjobs = cards_snap.get("jobs") or []
         assert cards_snap["job_count"] == 2 and cards_snap["extraction_method"] == "dom_cards"
@@ -124,7 +128,9 @@ async def test_job_extraction_jsonld_and_cards_in_one_call(env) -> None:
         again = await _call(mcp, "browser_snapshot", {"extract": "jobs"})
         assert again.get("job_count") == 2
         metrics["calls_new"] += 1
-        empty = await _call(mcp, "browser_open", {"url": srv.base_url + "/jobs-empty", "extract": "jobs"})
+        empty = await _call(mcp, "browser_open", {
+            "url": srv.base_url + "/jobs-empty", "extract": "jobs", "include_snapshot": True,
+        })
         assert empty.get("jobs") == [] and empty["job_count"] == 0
         assert empty["extraction_method"] == "none"
         assert "No matching jobs" in (empty.get("text") or "")
@@ -153,7 +159,9 @@ async def test_smart_apply_upload_conversion_delay_foreign_old_and_reject(env, m
     try:
         # A) Successful DOCX->PDF conversion: input.files is cleared but a NEW
         # preview proves the target PDF; confirmed file is never re-uploaded.
-        snap = await _call(mcp, "browser_open", {"url": srv.base_url + "/smart-apply?mode=ok&delay=300"})
+        snap = await _call(mcp, "browser_open", {
+            "url": srv.base_url + "/smart-apply?mode=ok&delay=300", "include_snapshot": True,
+        })
         file_ref = _find(snap, tag="input", etype="file")["n"]
         up = await _call(mcp, "browser_upload", {"n": file_ref, "file_path": cv_path})
         u = up["upload"]
@@ -171,7 +179,9 @@ async def test_smart_apply_upload_conversion_delay_foreign_old_and_reject(env, m
 
         # B) Still converting beyond wait timeout => pending, never confirmed or re-uploaded.
         monkeypatch.setattr(browser_mod, "UPLOAD_SETTLE_TIMEOUT_S", 0.35)
-        snap = await _call(mcp, "browser_open", {"url": srv.base_url + "/smart-apply?mode=ok&delay=1500"})
+        snap = await _call(mcp, "browser_open", {
+            "url": srv.base_url + "/smart-apply?mode=ok&delay=1500", "include_snapshot": True,
+        })
         file_ref = _find(snap, tag="input", etype="file")["n"]
         slow = await _call(mcp, "browser_upload", {"n": file_ref, "file_path": cv_path})
         su = slow["upload"]
@@ -185,7 +195,9 @@ async def test_smart_apply_upload_conversion_delay_foreign_old_and_reject(env, m
         assert count2["result"] == 1
 
         # C) Foreign document in a changed preview -> rejected, not confirmed.
-        snap = await _call(mcp, "browser_open", {"url": srv.base_url + "/smart-apply?mode=foreign&delay=100"})
+        snap = await _call(mcp, "browser_open", {
+            "url": srv.base_url + "/smart-apply?mode=foreign&delay=100", "include_snapshot": True,
+        })
         file_ref = _find(snap, tag="input", etype="file")["n"]
         foreign = await _call(mcp, "browser_upload", {"n": file_ref, "file_path": cv_path})
         fu = foreign["upload"]
@@ -194,7 +206,9 @@ async def test_smart_apply_upload_conversion_delay_foreign_old_and_reject(env, m
 
         # D) Old preview that already shows the target name is NOT new evidence.
         monkeypatch.setattr(browser_mod, "UPLOAD_SETTLE_TIMEOUT_S", 0.35)
-        snap = await _call(mcp, "browser_open", {"url": srv.base_url + "/smart-apply?mode=old"})
+        snap = await _call(mcp, "browser_open", {
+            "url": srv.base_url + "/smart-apply?mode=old", "include_snapshot": True,
+        })
         file_ref = _find(snap, tag="input", etype="file")["n"]
         old = await _call(mcp, "browser_upload", {"n": file_ref, "file_path": cv_path})
         ou = old["upload"]
@@ -202,7 +216,9 @@ async def test_smart_apply_upload_conversion_delay_foreign_old_and_reject(env, m
         assert ou["retryable"] is False
 
         # E) Extension-only target stem (.txt) does not confirm.
-        snap = await _call(mcp, "browser_open", {"url": srv.base_url + "/smart-apply?mode=extension&delay=100"})
+        snap = await _call(mcp, "browser_open", {
+            "url": srv.base_url + "/smart-apply?mode=extension&delay=100", "include_snapshot": True,
+        })
         file_ref = _find(snap, tag="input", etype="file")["n"]
         ext = await _call(mcp, "browser_upload", {"n": file_ref, "file_path": cv_path})
         eu = ext["upload"]
@@ -210,7 +226,9 @@ async def test_smart_apply_upload_conversion_delay_foreign_old_and_reject(env, m
         assert eu["evidence"] == "foreign_document"
 
         # F) Explicit portal refusal is rejected immediately, never confirmed.
-        snap = await _call(mcp, "browser_open", {"url": srv.base_url + "/smart-apply?mode=reject"})
+        snap = await _call(mcp, "browser_open", {
+            "url": srv.base_url + "/smart-apply?mode=reject", "include_snapshot": True,
+        })
         file_ref = _find(snap, tag="input", etype="file")["n"]
         rej = await _call(mcp, "browser_upload", {"n": file_ref, "file_path": cv_path})
         ru = rej["upload"]

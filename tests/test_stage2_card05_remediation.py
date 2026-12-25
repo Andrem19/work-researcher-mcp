@@ -100,6 +100,7 @@ async def test_glassdoor_est_abbreviation_is_aggregator_estimate(tmp_path: Path)
             "field_min_salary": 35000, "field_strict_gt": True,
             "field_requires_expenses": True,
         }},
+        "compact": False,
     }))
     cards = [c for grp in (ev.get("groups") or {}).values() for c in grp]
     assert len(cards) == 1, ev

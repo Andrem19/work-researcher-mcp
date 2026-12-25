@@ -304,7 +304,9 @@ async def test_five_local_ats_mocks_resolve_profile_without_submitting(tmp_path:
 
         async def form_for(path: str, *, employer: str | None = None,
                            job_source: str | None = None) -> dict:
-            opened = _payload(await mcp.call_tool("browser_open", {"url": srcv.base_url + path}))
+            opened = _payload(await mcp.call_tool("browser_open", {
+                "url": srcv.base_url + path, "include_snapshot": True,
+            }))
             assert not opened.get("error"), opened
             args: dict = {}
             if employer is not None:

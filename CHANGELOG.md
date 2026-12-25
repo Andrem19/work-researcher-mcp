@@ -2,6 +2,50 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.5.3] - 2026-12-25
+
+### Added
+- **`browser_inspect_form` MCP tool** — single-call light DOM + nested open `shadowRoot` +
+  accessible iframe form inspection: inputs/textareas/selects/custom comboboxes/radios/
+  checkboxes/file inputs/dropzones/buttons and inline validation errors, native/custom
+  options (label/value/selected/disabled), frame/shadow-aware actionable locators (`ref` usable
+  with `browser_set`/`browser_click`/`browser_upload`, stable selector, shadow_path, frame),
+  `state_token`/`since_state_token` stale-state detection, `field_ref`/`frame_url`/
+  `shadow_host` targeted reinspection, bounded <=8 KB output with explicit control/option
+  truncation, inaccessible-frame and closed-shadow-root reporting, hidden/password/token
+  redaction.
+- **`browser_extract_cards` MCP tool** — single-call deduplicated job listing cards from light
+  DOM + nested open `shadowRoot` containers (title/company/location/absolute canonical href/
+  snippet/posted date, advertised salary `{raw,currency,period}`, Job/requisition ID, work
+  mode, contract type, source/frame/shadow provenance) plus pagination next-page link/button
+  with actionable ref; strong-ID/exact-canonical-link dedup only; `limit`/`offset`/
+  `keyword_filter`; deterministic <=6 KB budget with continuation metadata.
+- **Compact paginated job pipeline** — `search_jobs`, `evaluate_jobs`, `list_stored_jobs`,
+  `submit_job_observations` default to `compact=True` concise records (id/title/company/
+  location/score/verdict/status/url/<=200-char rationale) with explicit `total`/`offset`/
+  `limit`/`has_more`/`next_cursor` <=6 KB pages. Preliminary vs final scores labelled via
+  `score_kind`; hard blocks, unknowns, confidence and critical flags preserved; compact=False/
+  include_matrix/get_job/fetch_job_description retain full details and Evidence Matrix.
+
+### Changed
+- **Browser action tools compact by default** — `browser_open`, `browser_click`, `browser_set`
+  and `browser_upload` return <=3 KB summaries (URL/title, HTTP/navigation status, control and
+  validation-error counts, action outcome/diff); `include_snapshot=true` or `browser_snapshot`
+  returns full elements/text. Click summaries distinguish confirmed/ambiguous/unknown
+  submission evidence with confirmation text/reference/URL and never infer success from a
+  click; upload summaries retain verified filename/document/evidence/errors; oversized
+  evidence persists under `data/browser_evidence/` behind `evidence_ref` retrievable with
+  `browser_snapshot(evidence_ref=...)`.
+- **Reproducible Stage 3 benchmark** — `scripts/stage3_benchmark.py` workflow vs baseline
+  `v0.5.2` `a238f0e`: total tool output bytes 260,772 → 70,936 (-72.8%) and `browser_eval`
+  calls 6 → 0 (-100%) on the same mock-ATS + seeded-local-pipeline workflow (full details in
+  gitignored `data/stage3/benchmark_*.json`).
+- **Tests/skill/release** — 225 pytest tests pass on Windows and WSL; work-researcher Skill
+  updated for `browser_inspect_form`, `browser_extract_cards`, compact job pagination and
+  compact browser action defaults; Agent Workspace pins/lock/skill synced.
+- Version 0.5.3 across pyproject, package `__version__`, `importlib.metadata`, CLI
+  (`--version`, `doctor`), MCP `get_status`, Skill and Agent Workspace pins.
+
 ## [0.5.2] - 2026-12-25
 
 ### Added

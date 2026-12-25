@@ -356,7 +356,9 @@ async def test_mock_ats_end_to_end_submission_via_browser_tools(tmp_path: Path) 
         app_id = started["plan"]["application_id"]
         cv_path = str(tmp_path / "cvs" / CV_NAME)
 
-        snap = _payload(await mcp.call_tool("browser_open", {"url": srv.base_url + "/simple"}))
+        snap = _payload(await mcp.call_tool("browser_open", {
+            "url": srv.base_url + "/simple", "include_snapshot": True,
+        }))
         call_count()
         def el(snapshot, tag, name=None, etype=None):
             for e in snapshot.get("elements") or []:
@@ -374,7 +376,7 @@ async def test_mock_ats_end_to_end_submission_via_browser_tools(tmp_path: Path) 
         for name, args in (
             ("browser_set", {"n": name_ref, "value": "Mock Applicant"}),
             ("browser_set", {"n": email_ref, "value": "mock@example.test"}),
-            ("browser_upload", {"n": file_ref, "file_path": cv_path}),
+            ("browser_upload", {"n": file_ref, "file_path": cv_path, "include_snapshot": True}),
         ):
             res = _payload(await mcp.call_tool(name, args))
             call_count()

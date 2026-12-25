@@ -1,6 +1,6 @@
 """MCP server wiring: search, CVs, applications and the embedded browser.
 
-Tool surface (32 tools, prefix-grouped, backward-compatible):
+Tool surface (34 tools, prefix-grouped, backward-compatible):
   profile    manage_profiles
   search     get_status, search_jobs, get_job, list_stored_jobs,
              fetch_job_description, submit_job_observations, evaluate_jobs, manage_blocklist
@@ -8,10 +8,10 @@ Tool surface (32 tools, prefix-grouped, backward-compatible):
   apply      start_application, record_application, list_applications,
              check_applied, check_statement, record_sift_feedback,
              make_cover_letter
-  browser    browser_login, browser_open, browser_snapshot, browser_form,
-             browser_click, browser_set, browser_type, browser_upload,
-             browser_press, browser_wait, browser_screenshot, browser_eval,
-             browser_tabs, browser_close
+  browser    browser_login, browser_open, browser_snapshot, browser_inspect_form,
+             browser_extract_cards, browser_form, browser_click, browser_set,
+             browser_type, browser_upload, browser_press, browser_wait,
+             browser_screenshot, browser_eval, browser_tabs, browser_close
 
 Stdio transport; logs go to stderr only (stdout carries the protocol).
 """
@@ -43,7 +43,7 @@ from .ranking import score_job
 from .textutils import now_iso
 
 INSTRUCTIONS = (
-    f"Work Researcher MCP v{__version__} (32 tools): UK job search, strict screening, safe applications.\n"
+    f"Work Researcher MCP v{__version__} (34 tools): UK job search, strict screening, safe applications.\n"
     "CVS: exactly two active canonical CVs sync automatically from public Google Drive before a new task "
     "and before a new application stage (list_cvs shows both; Engineering Geology track vs Data Engineering "
     "track; general requests cover BOTH tracks with separate search_ids). Never edit/copy CVs or use "
@@ -61,6 +61,15 @@ INSTRUCTIONS = (
     "hard gates and 3 groups: suitable_now only if ALL gates verified_match; unknown -> needs_clarification "
     "with a concrete question; estimates never prove advertised salary. (4) Report in Russian with 4 "
     "sections + source coverage table; search-only requests end WITHOUT applying.\n"
+    "STAGE3 EFFICIENCY: search_jobs/evaluate_jobs/list_stored_jobs/submit_job_observations default to "
+    "compact <=6 KB pages with total/offset/limit/has_more/next_cursor and preliminary vs final score_kind; "
+    "page via next_cursor and use compact=false/include_matrix=true/get_job/fetch_job_description only "
+    "for full detail/Evidence Matrix. For job listing pages call browser_extract_cards(limit=25, offset=0, "
+    "keyword_filter=...) once before any browser_eval scraping; for forms (light + open Shadow DOM + "
+    "iframes) call browser_inspect_form once (controls carry ref/selector/shadow_path/frame, options, "
+    "validation errors and state_token; use field_ref/frame_url/shadow_host for targeted reinspection). "
+    "browser_open/click/set/upload default to compact summaries; pass include_snapshot=true or "
+    "browser_snapshot when full elements/text are needed; never infer submission success from a click alone.\n"
     "SAFETY: never read credentials/Login Data/cookies, never serve CVs via HTTP or Base64 through model/DOM; "
     "browser_upload takes ONE concrete file inside cv_dir/data_dir and must be confirmed (upload.confirmed "
     "filename/size); prefer browser_wait(text/selector/url_contains) state waits; stale ref -> fresh snapshot; "
@@ -97,6 +106,7 @@ FETCH_ITEM_TIMEOUT_S = 12.0
 # `resultBudget` marker for live verification.
 RESULT_BUDGET_BYTES = 40_000
 _RESULT_TARGET_BYTES = 38_500
+COMPACT_PAGE_BYTES = 6_000
 _SEARCH_COVERAGE_KEYS = (
     "source", "status", "method", "ok", "reason", "browser_required",
     "browser_fallback", "queries_attempted", "queries_ok", "queries_empty",
@@ -136,10 +146,11 @@ def _finish_budgeted(
     omitted: list[str] | None = None,
     details: bool = True,
     page: dict[str, Any] | None = None,
+    limit_bytes: int = RESULT_BUDGET_BYTES,
 ) -> tuple[str, int]:
     """Attach the resultBudget marker and return (compact_json, wire_bytes)."""
     marker: dict[str, Any] = {
-        "limitBytes": RESULT_BUDGET_BYTES,
+        "limitBytes": limit_bytes,
         "wireBytes": 0,
         "trimmed": bool(trimmed),
         "truncated": False,
@@ -184,6 +195,7 @@ def _budgeted_result(
     omitted: list[str] | None = None,
     details: bool = True,
     page: dict[str, Any] | None = None,
+    limit_bytes: int = RESULT_BUDGET_BYTES,
 ) -> CallToolResult:
     if isinstance(payload.get("resultBudget"), dict) and trimmed is None and omitted is None:
         text, _ = _refresh_budget_marker(payload)
@@ -194,6 +206,7 @@ def _budgeted_result(
             omitted=omitted,
             details=details,
             page=page,
+            limit_bytes=limit_bytes,
         )
     return CallToolResult(content=[TextContent(type="text", text=text)])
 
@@ -269,6 +282,230 @@ def _fit_items(items: list[dict[str, Any]], max_bytes: int = _PAGE_BYTE_BUDGET) 
         out.append(item)
         used += size
     return out, len(out) < len(items)
+
+
+def _clip_text(value: Any, limit: int) -> str | None:
+    if value is None:
+        return None
+    text = re.sub(r"\s+", " ", str(value)).strip()
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _compact_search_record(brief: dict[str, Any]) -> dict[str, Any]:
+    """Concise search result: preliminary score, status, <=200-char rationale."""
+    jid = str(brief.get("job_id") or "")
+    already = bool(brief.get("already_applied"))
+    app_status = brief.get("application_status")
+    novelty = brief.get("novelty") or ("new" if brief.get("is_new") else "seen_before")
+    status = "already_applied" if already else (app_status or novelty)
+    verdict = "already_applied" if already else "preliminary"
+    parts: list[str] = []
+    if brief.get("score") is not None:
+        parts.append(f"Preliminary search score {brief['score']}")
+    if brief.get("requirements_status"):
+        parts.append(f"requirements {brief['requirements_status']}")
+    if brief.get("location_status"):
+        parts.append(f"location {brief['location_status']}")
+    if brief.get("work_mode"):
+        parts.append(str(brief["work_mode"]))
+    if brief.get("posted_by"):
+        parts.append(f"posted_by {brief['posted_by']}")
+    rec: dict[str, Any] = {
+        "id": jid,
+        "job_id": jid,
+        "title": _clip_text(brief.get("title"), 120),
+        "company": _clip_text(brief.get("company"), 100),
+        "location": _clip_text(brief.get("location_text"), 90),
+        "match_score": brief.get("score"),
+        "score_kind": "preliminary",
+        "verdict": verdict,
+        "status": status,
+        "url": _clip_text(brief.get("url"), 300),
+        "rationale": _clip_text(
+            "; ".join(parts) or "Preliminary search result; not yet evaluated", 140,
+        ),
+    }
+    if "is_new" in brief:
+        rec["is_new"] = bool(brief.get("is_new"))
+    if brief.get("already_applied"):
+        rec["already_applied"] = True
+    if brief.get("history_kind") and brief.get("history_kind") != "none":
+        rec["history_kind"] = brief["history_kind"]
+    if brief.get("application_status"):
+        rec["application_status"] = brief["application_status"]
+    if brief.get("requirements_status"):
+        rec["requirements_status"] = brief["requirements_status"]
+    if brief.get("observed"):
+        rec["observed"] = True
+    if brief.get("observed_at"):
+        rec["observed_at"] = brief["observed_at"]
+    if brief.get("discovered_via"):
+        rec["discovered_via"] = brief["discovered_via"]
+    if brief.get("description_excerpt"):
+        rec["description_excerpt"] = _clip_text(brief["description_excerpt"], 120)
+    return rec
+
+
+def _compact_stored_record(item: dict[str, Any]) -> dict[str, Any]:
+    """Concise stored-job record while keeping provenance/history flags."""
+    jid = str(item.get("job_id") or "")
+    already = bool(item.get("prior_application") or item.get("already_applied"))
+    app_status = item.get("app_status") or item.get("application_status")
+    status = "already_applied" if already else (app_status or "stored")
+    verdict = "already_applied" if already else "unscored"
+    score = item.get("search_score")
+    parts = ["Stored local job"]
+    if item.get("source"):
+        parts.append(f"source {item['source']}")
+    if item.get("requirements_status"):
+        parts.append(f"requirements {item['requirements_status']}")
+    if item.get("location_status"):
+        parts.append(f"location {item['location_status']}")
+    if item.get("work_mode"):
+        parts.append(str(item["work_mode"]))
+    rec: dict[str, Any] = {
+        "id": jid,
+        "job_id": jid,
+        "title": _clip_text(item.get("title"), 120),
+        "company": _clip_text(item.get("company"), 100),
+        "location": _clip_text(item.get("location"), 90),
+        "match_score": score,
+        "score_kind": "preliminary" if score is not None else None,
+        "verdict": verdict,
+        "status": status,
+        "url": _clip_text(item.get("url") or item.get("apply_url"), 300),
+        "rationale": _clip_text("; ".join(parts), 200),
+    }
+    for key in (
+        "source", "salary_raw", "work_mode", "already_applied", "app_status",
+        "application_status", "history_kind", "prior_application",
+        "requirements_status", "location_status", "observed", "observed_at",
+        "discovered_via", "canonical_url_key",
+    ):
+        if key in item and item.get(key) is not None:
+            rec[key] = item[key]
+    return rec
+
+
+def _compact_observation_record(
+    item: dict[str, Any],
+    job_row: dict[str, Any] | None,
+    score: float | None,
+) -> dict[str, Any]:
+    """Concise observation result; preserves merge/conflict/history flags."""
+    jid = item.get("job_id")
+    if not jid:
+        err: dict[str, Any] = {
+            "index": item.get("index"),
+            "id": None, "job_id": None,
+            "verdict": "invalid", "status": "invalid",
+            "error": _clip_text(item.get("error"), 200),
+        }
+        for key in ("title", "source"):
+            if item.get(key) is not None:
+                err[key] = _clip_text(item[key], 100)
+        return err
+    row = job_row or {}
+    already = bool(item.get("prior_application") or item.get("already_applied"))
+    status = item.get("status") or ("already_applied" if already else "stored")
+    verdict = "already_applied" if already else "preliminary"
+    parts: list[str] = []
+    if score is not None:
+        parts.append(f"Preliminary search score {round(float(score), 1)}")
+    if item.get("merge_reason"):
+        parts.append(str(item["merge_reason"]))
+    if item.get("requirements_status"):
+        parts.append(f"requirements {item['requirements_status']}")
+    if item.get("location_status"):
+        parts.append(f"location {item['location_status']}")
+    if item.get("skipped_reason"):
+        parts.append(f"skipped {item['skipped_reason']}")
+    rec: dict[str, Any] = {
+        "index": item.get("index"),
+        "id": str(jid),
+        "job_id": str(jid),
+        "title": _clip_text(row.get("title") or item.get("title"), 120),
+        "company": _clip_text(row.get("company") or item.get("company"), 100),
+        "location": _clip_text(row.get("location_text") or item.get("location"), 90),
+        "match_score": round(float(score), 1) if score is not None else None,
+        "score_kind": "preliminary" if score is not None else None,
+        "verdict": verdict,
+        "status": status,
+        "url": _clip_text(row.get("apply_url") or row.get("url") or item.get("url"), 300),
+        "rationale": _clip_text("; ".join(parts) or "Stored browser observation", 200),
+        "source": item.get("source") or row.get("source"),
+    }
+    for key in (
+        "history_kind", "prior_application", "already_applied", "application_status",
+        "match_type", "merge_reason", "conflict_reason", "requirements_status",
+        "location_status", "work_mode", "skipped_reason", "error",
+    ):
+        if key in item and item.get(key) is not None:
+            val = item[key]
+            rec[key] = _clip_text(val, 160) if isinstance(val, str) else val
+    return rec
+
+
+def _compact_evaluation_record(card: dict[str, Any], group: str) -> dict[str, Any]:
+    """Concise final Candidate Match record; decision flags are never omitted."""
+    m = card.get("match") or {}
+    req = card.get("requirements") or {}
+    jid = card.get("job_id")
+    match_state = m.get("match_status") or req.get("status") or group
+    hard = bool(card.get("hard_block") or m.get("hard_block"))
+    hb_reasons = card.get("hard_block_reasons") or m.get("hard_block_reasons") or []
+    unknown = m.get("unknown_conditions") or []
+    rationale = card.get("recommendation_reason") or m.get("recommendation_reason") or m.get("reason")
+    if not rationale:
+        parts = [str(match_state)]
+        if card.get("match_confidence"):
+            parts.append(f"confidence {card['match_confidence']}")
+        if card.get("match_category"):
+            parts.append(str(card["match_category"]))
+        if hard and hb_reasons:
+            parts.append("hard block: " + "; ".join(str(x) for x in hb_reasons[:2]))
+        elif unknown:
+            parts.append("unknown: " + "; ".join(str(x) for x in unknown[:2]))
+        rationale = "; ".join(parts)
+    rec: dict[str, Any] = {
+        "id": jid,
+        "job_id": jid,
+        "title": _clip_text(card.get("title"), 120),
+        "company": _clip_text(card.get("company"), 100),
+        "location": _clip_text(card.get("location_text"), 90),
+        "url": _clip_text(card.get("url") or card.get("direct_url"), 300),
+        "match_score": card.get("candidate_match"),
+        "score_kind": "final_candidate_match",
+        "opportunity_value": card.get("opportunity_value"),
+        "ranking_score": card.get("ranking_score"),
+        "verdict": card.get("match_category") or card.get("recommendation_tier") or match_state,
+        "status": match_state,
+        "group": group,
+        "match_confidence": card.get("match_confidence") or m.get("confidence"),
+        "hard_block": hard,
+        "hard_block_reasons": [
+            _clip_text(str(x), 120) for x in (hb_reasons[:2] if isinstance(hb_reasons, list) else [hb_reasons])
+        ],
+        "unknown_conditions": [
+            _clip_text(str(x), 120) for x in (unknown[:3] if isinstance(unknown, list) else [unknown])
+        ],
+        "recommended": bool(card.get("recommended")),
+        "rationale": _clip_text(rationale, 200),
+    }
+    for key in (
+        "cv_id", "is_new_in_search", "seen_before", "history_status",
+        "match_status", "candidate_match_exact",
+    ):
+        val = card.get(key)
+        if val is None and key == "match_status":
+            val = m.get("match_status")
+        if val is None and key == "candidate_match_exact":
+            val = m.get("candidate_match_exact")
+        if val is not None:
+            rec[key] = _clip_text(val, 80) if isinstance(val, str) else val
+    return rec
 
 
 def _error_payload(code: str, message: str, *, next_action: str | None = None,
@@ -1447,6 +1684,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         order_snapshot: list[str] | None = None,
         snapshot_id: str | None = None,
         include_details: bool = False,
+        compact: bool = True,
     ) -> dict:
         # Full-signature cache guard (only when NOT explicitly attaching to an existing search_id)
         async def _recent_duplicate(cv_fp: str) -> str | None:
@@ -1479,6 +1717,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         if dup_id:
             out = await _page_results(
                 dup_id, response_policy, offset=offset, include_details=include_details,
+                compact=compact,
             )
             out["note_duplicate"] = (
                 "identical search (same params, profile, location_policy, CV fingerprint) "
@@ -1542,6 +1781,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             snapshot_id=snapshot_id,
             include_details=include_details,
             delta_job_ids=delta_ids,
+            compact=compact,
         )
 
     async def _saved_response_policy(search_id: str) -> dict[str, Any] | None:
@@ -1574,6 +1814,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         snapshot_id: str | None = None,
         include_details: bool = False,
         delta_job_ids: list[str] | None = None,
+        compact: bool = True,
     ) -> dict:
         limit = response_policy["page_limit"]
 
@@ -1645,7 +1886,19 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 saved_stats, channel.get("unique_jobs_by_source") or {}
             )
             raw_reports = reports if reports is not None else list((saved_stats.get("providers") or {}).values())
-            if include_details:
+            if compact:
+                source_cov_out = [
+                    {
+                        k: (_clip_text(v, 120) if isinstance(v, str) else v)
+                        for k, v in entry.items()
+                        if k in _SEARCH_COVERAGE_KEYS
+                    }
+                    for entry in source_coverage_full
+                    if isinstance(entry, dict)
+                ]
+                reports_out = []
+                coverage_out = []
+            elif include_details:
                 source_cov_out = source_coverage_full
                 reports_out = raw_reports
                 coverage_out = saved_stats.get("coverage") or []
@@ -1669,6 +1922,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "next_cursor": None,
                 "truncated": False,
                 "page_limited_by_budget": False,
+                "compact": bool(compact),
                 "response_policy": response_policy,
                 "cv_used": cv_used or saved_stats.get("cv_used"),
                 "cv_pinning": saved_stats.get("cv_pinning"),
@@ -1678,9 +1932,24 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "coverage_summary": coverage_summary,
                 "unique_jobs_by_channel": channel,
                 "provider_reports": reports_out,
-                "hints": list(_SHORT_HINTS),
+                "hints": (
+                    ["Compact preliminary records; use get_job/fetch_job_description or compact=false."]
+                    if compact else list(_SHORT_HINTS)
+                ),
                 "details_available": True,
             }
+            if compact:
+                out.pop("coverage", None)
+                out.pop("provider_reports", None)
+                out["response_policy"] = {
+                    "profile": response_policy.get("profile"),
+                    "page_limit": limit,
+                    "max_limit": response_policy.get("max_limit"),
+                }
+                out["detail_hint"] = (
+                    "Compact preliminary search scores; use get_job/fetch_job_description for "
+                    "detail, evaluate_jobs for final verdicts, or compact=false."
+                )
             if scope == "new_in_query":
                 out["delta_total"] = page_total
             changes: dict[str, Any] = {}
@@ -1709,7 +1978,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 out["has_more"] = nxt is not None
                 out["next_offset"] = nxt
                 out["next_cursor"] = (
-                    _encode_cursor({"search_id": search_id, "offset": nxt, "snap": snap_id})
+                    _encode_cursor({
+                        "search_id": search_id, "offset": nxt, "snap": snap_id,
+                        "compact": bool(compact),
+                    })
                     if nxt is not None and snap_id else None
                 )
                 if nxt is not None:
@@ -1729,6 +2001,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     details=True,
                     page={"returned": len(visible), "total": page_total, "searchTotal": overall_total,
                           "offset": offset, "hasMore": nxt is not None, "scope": scope},
+                    limit_bytes=COMPACT_PAGE_BYTES if compact else RESULT_BUDGET_BYTES,
                 )
                 return wire
 
@@ -1746,6 +2019,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     out, trimmed=False, details=True,
                     page={"returned": 0, "total": page_total, "searchTotal": overall_total,
                           "offset": offset, "hasMore": False, "scope": scope},
+                    limit_bytes=COMPACT_PAGE_BYTES if compact else RESULT_BUDGET_BYTES,
                 )
                 return out
 
@@ -1772,6 +2046,49 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 b["description_excerpt_only"] = True
                 b["full_description_available"] = True
                 briefs.append(b)
+            if compact:
+                records = [_compact_search_record(b) for b in briefs]
+                visible: list[dict[str, Any]] = []
+                cut_by_budget = False
+                for rec in records:
+                    trial = visible + [rec]
+                    wire = _render(trial, False)
+                    if wire <= COMPACT_PAGE_BYTES:
+                        visible = trial
+                        continue
+                    if not visible:
+                        for drop in (
+                            "hints", "detail_hint", "response_policy", "current_query_changes",
+                            "active_profile", "showing", "cv_pinning",
+                        ):
+                            out.pop(drop, None)
+                            wire = _render([rec], True)
+                            if wire <= COMPACT_PAGE_BYTES:
+                                break
+                        if wire <= COMPACT_PAGE_BYTES:
+                            visible = [rec]
+                        else:
+                            minimal = {
+                                k: rec.get(k) for k in (
+                                    "id", "job_id", "title", "company", "location",
+                                    "match_score", "score_kind", "verdict", "status",
+                                    "url", "rationale",
+                                )
+                            }
+                            minimal["title"] = _clip_text(minimal.get("title"), 80)
+                            minimal["rationale"] = _clip_text(minimal.get("rationale"), 120)
+                            wire = _render([minimal], True)
+                            if wire <= COMPACT_PAGE_BYTES:
+                                visible = [minimal]
+                        cut_by_budget = True
+                    else:
+                        cut_by_budget = True
+                    break
+                if len(visible) < len(records):
+                    cut_by_budget = True
+                _render(visible, cut_by_budget)
+                return out
+
             visible: list[dict[str, Any]] = []
             cut_by_budget = False
             for brief in briefs:
@@ -1781,10 +2098,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     visible = trial
                     continue
                 if not visible:
-                    compact = _compact_brief(trial[0], 120)
-                    wire2 = _render([compact], True)
+                    compacted_brief = _compact_brief(trial[0], 120)
+                    wire2 = _render([compacted_brief], True)
                     if wire2 <= RESULT_BUDGET_BYTES:
-                        visible = [compact]
+                        visible = [compacted_brief]
                     cut_by_budget = True
                     break
                 cut_by_budget = True
@@ -1826,13 +2143,16 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         cv_id: str | None = None,
         role_domain: str | None = None,
         include_details: bool = False,
+        compact: bool = True,
     ) -> dict:
         """Run a UK job search OR page an earlier search_id.
 
-        Responses are compact JSON with a `resultBudget` marker; the whole
-        serialized response stays under the client budget regardless of
-        context_window. Page with `next_cursor`; `include_details=true` restores
-        verbose coverage reports on request.
+        Compact default (<=6 KB/page): concise per-job records with preliminary
+        search score/status/<=200-char rationale, explicit total/offset/limit/
+        has_more metadata, and `next_cursor` continuation. Preliminary search
+        scores are NOT final Candidate Match verdicts. Use get_job /
+        fetch_job_description for full descriptions, compact=False for verbose
+        rows, and include_details=true for verbose coverage reports.
 
         To combine multiple queries into one run, pass `search_id` together with
         `query`! To page an existing run without re-searching, pass `search_id`
@@ -1850,6 +2170,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         order_snapshot: list[str] | None = None
         snapshot_id: str | None = None
         if cursor_data:
+            if isinstance(cursor_data.get("compact"), bool):
+                compact = bool(cursor_data["compact"])
             if search_id is None and isinstance(cursor_data.get("search_id"), str):
                 search_id = cursor_data["search_id"]
             if isinstance(cursor_data.get("offset"), int) and cursor_data["offset"] >= 0:
@@ -1858,6 +2180,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 order_snapshot = [x for x in cursor_data["order"] if isinstance(x, str)]
             if isinstance(cursor_data.get("snap"), str):
                 snapshot_id = cursor_data["snap"]
+        compact = bool(compact and not include_details)
         # Pagination only (no new query)
         if search_id and not query and not profile:
             if response_profile == "auto" and context_window is None and limit is None:
@@ -1868,9 +2191,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             result = await _page_results(
                 search_id, response_policy, offset,
                 order_snapshot=order_snapshot, snapshot_id=snapshot_id,
-                include_details=include_details,
+                include_details=include_details, compact=compact,
             )
-            return _budgeted_result(result)
+            return _budgeted_result(
+                result,
+                limit_bytes=COMPACT_PAGE_BYTES if compact else RESULT_BUDGET_BYTES,
+            )
 
         response_policy = _resolve_response_policy(response_profile, context_window, limit)
         # A brand-new search starts a new task: check the two Drive CVs first.
@@ -1966,9 +2292,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         result = await _run_search(
             params, response_policy, attach_search_id=search_id,
             offset=offset, order_snapshot=order_snapshot, snapshot_id=snapshot_id,
-            include_details=include_details,
+            include_details=include_details, compact=compact,
         )
-        return _budgeted_result(result) if isinstance(result, dict) and "resultBudget" in result else result
+        return _budgeted_result(
+            result,
+            limit_bytes=COMPACT_PAGE_BYTES if compact else RESULT_BUDGET_BYTES,
+        ) if isinstance(result, dict) and "resultBudget" in result else result
 
     @mcp.tool()
     async def get_job(
@@ -2351,19 +2680,26 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         offset: int = 0,
         limit: int = 20,
         cursor: str | None = None,
+        compact: bool = True,
     ) -> dict:
         """Search the LOCAL job database without board calls (use INSTEAD of SQL/Bash).
 
-        Returns a compact, byte-bounded page; page through `next_cursor`/`next_offset`
-        for all matches, or pass `job_id` for one vacancy."""
+        Default returns concise <=6 KB pages: id/title/company/location/preliminary
+        search score/status/url/<=200-char rationale with total/offset/limit/has_more.
+        Page through `next_cursor`/`next_offset`. Pass compact=False for full rows
+        (descriptions excerpts, provenance, requirements flags), or job_id for one
+        vacancy. Use get_job(include_description=true) for the full description."""
         cursor_data = _decode_cursor(cursor) if cursor else None
         if cursor and cursor_data is None:
             return _error_payload(
                 "invalid_cursor", "cursor is malformed",
                 next_action="repeat list_stored_jobs without cursor",
             )
-        if cursor_data and isinstance(cursor_data.get("offset"), int) and cursor_data["offset"] >= 0:
-            offset = cursor_data["offset"]
+        if cursor_data:
+            if isinstance(cursor_data.get("compact"), bool):
+                compact = bool(cursor_data["compact"])
+            if isinstance(cursor_data.get("offset"), int) and cursor_data["offset"] >= 0:
+                offset = cursor_data["offset"]
         limit = max(1, min(int(limit), 100))
         offset = max(0, int(offset))
         async with db.connect(settings.db_path) as conn:
@@ -2403,6 +2739,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "j.posted_at, j.source, j.source_job_id, j.url, j.apply_url, "
                 "j.extra, j.description, "
                 "j.first_seen, j.last_seen, "
+                "(SELECT MAX(sr2.score) FROM search_results sr2 WHERE sr2.job_id = j.id) AS search_score, "
                 "(SELECT a.status FROM applications a WHERE a.job_id=j.id ORDER BY a.updated_at DESC LIMIT 1) AS app_status "
                 f"FROM jobs j{joins} WHERE {' AND '.join(where)} "
                 + ("ORDER BY sr.rank ASC" if search_id else "ORDER BY j.last_seen DESC")
@@ -2449,6 +2786,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "posted_at": r["posted_at"],
                     "source": r["source"],
                     "url": r["url"],
+                    "search_score": r.get("search_score"),
                     "app_status": ast,
                     "posted_by": pb,
                     "posted_by_confidence": extra.get("posted_by_confidence"),
@@ -2477,6 +2815,77 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     item["history_kind"] = h.get("history_kind")
                     item["prior_application"] = bool(h.get("prior_application"))
                     item["possible_matches_count"] = h.get("possible_count", 0)
+            if compact:
+                total = len(filtered)
+                candidates = [_compact_stored_record(item) for item in filtered[offset:offset + limit]]
+                out: dict[str, Any] = {
+                    "jobs": [],
+                    "count": 0,
+                    "returned": 0,
+                    "total": total,
+                    "offset": offset,
+                    "limit": limit,
+                    "has_more": False,
+                    "next_offset": None,
+                    "next_cursor": None,
+                    "truncated": False,
+                    "page_limited_by_budget": False,
+                    "compact": True,
+                    "detail_hint": (
+                        "Compact stored records; call get_job(job_ids=[...], include_description=true) "
+                        "for full detail or list_stored_jobs(compact=false) for verbose rows."
+                    ),
+                }
+
+                def _render_stored(visible_jobs: list[dict[str, Any]], cut: bool) -> int:
+                    next_off = offset + len(visible_jobs) if offset + len(visible_jobs) < total else None
+                    out["jobs"] = visible_jobs
+                    out["count"] = len(visible_jobs)
+                    out["returned"] = len(visible_jobs)
+                    out["has_more"] = next_off is not None
+                    out["next_offset"] = next_off
+                    out["next_cursor"] = (
+                        _encode_cursor({"offset": next_off, "compact": True})
+                        if next_off is not None else None
+                    )
+                    out["page_limited_by_budget"] = bool(cut)
+                    _, wire = _finish_budgeted(
+                        out,
+                        trimmed=bool(cut),
+                        omitted=["jobs_after_page_budget"] if cut else None,
+                        details=True,
+                        page={"returned": len(visible_jobs), "total": total, "offset": offset,
+                              "hasMore": next_off is not None},
+                        limit_bytes=COMPACT_PAGE_BYTES,
+                    )
+                    return wire
+
+                visible_jobs: list[dict[str, Any]] = []
+                cut = False
+                for rec in candidates:
+                    trial = visible_jobs + [rec]
+                    wire = _render_stored(trial, False)
+                    if wire <= COMPACT_PAGE_BYTES:
+                        visible_jobs = trial
+                        continue
+                    if not visible_jobs:
+                        minimal = {
+                            k: rec.get(k) for k in (
+                                "id", "job_id", "title", "company", "location",
+                                "match_score", "score_kind", "verdict", "status",
+                                "url", "rationale",
+                            )
+                        }
+                        minimal["rationale"] = _clip_text(minimal.get("rationale"), 120)
+                        wire = _render_stored([minimal], True)
+                        if wire <= COMPACT_PAGE_BYTES:
+                            visible_jobs = [minimal]
+                    cut = True
+                    break
+                if len(visible_jobs) < len(candidates):
+                    cut = True
+                _render_stored(visible_jobs, cut)
+                return _budgeted_result(out)
             candidate_page = filtered[offset:offset + limit]
             page, cut_by_budget = _fit_items(candidate_page)
             next_offset = offset + len(page) if offset + len(page) < len(filtered) else None
@@ -2490,11 +2899,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "has_more": next_offset is not None,
                 "next_offset": next_offset,
                 "next_cursor": (
-                    _encode_cursor({"offset": next_offset})
+                    _encode_cursor({"offset": next_offset, "compact": False})
                     if next_offset is not None else None
                 ),
                 "truncated": False,
                 "page_limited_by_budget": cut_by_budget,
+                "compact": False,
             }
 
     @mcp.tool()
@@ -2506,13 +2916,22 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         query: str | None = None,
         location_policy: str = "auto",
         source_statuses: dict[str, str] | None = None,
+        compact: bool = True,
+        offset: int = 0,
+        limit: int | None = None,
     ) -> dict:
         """Feed browser-discovered jobs into the SAME unified dedup/screening pipeline.
 
         Validates each item; one bad row never discards valid rows. `source_statuses`
         records an honest browser pass even with zero findings, e.g.
         {"cv-library": "empty", "glassdoor": "partial"}; allowed statuses are
-        ok|empty|partial|blocked|browser_required|error."""
+        ok|empty|partial|blocked|browser_required|error.
+
+        Compact default returns <=6 KB pages of concise per-job records (id/title/
+        company/location/preliminary score/status/url/<=200-char rationale) with
+        explicit total/offset/limit/has_more metadata; pass compact=False for
+        verbose per-item merge/conflict details. Use list_stored_jobs(search_id=...)
+        or get_job for stored details."""
         from .domain import ObservationIn
         from .textutils import is_salary_estimate_text, parse_salary
 
@@ -2616,12 +3035,47 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             valid_indices.append(idx)
 
         if not valid_cards and not status_map:
+            total_errors = len(errors)
+            offset_eff = max(0, int(offset))
+            page_limit = max(1, min(int(limit), 100)) if limit is not None else (20 if compact else max(1, total_errors))
+            if compact:
+                compact_errors = [_compact_observation_record(it, None, None) for it in errors]
+                page = compact_errors[offset_eff: offset_eff + page_limit]
+                next_off = offset_eff + len(page) if offset_eff + len(page) < total_errors else None
+                out: dict[str, Any] = {
+                    "stored": 0,
+                    "invalid": len(errors),
+                    "duplicates_merged": 0,
+                    "search_id": search_id,
+                    "items": page,
+                    "items_total": total_errors,
+                    "items_returned": len(page),
+                    "items_truncated": next_off is not None,
+                    "total": total_errors,
+                    "offset": offset_eff,
+                    "limit": page_limit,
+                    "has_more": next_off is not None,
+                    "next_offset": next_off,
+                    "has_more_items": next_off is not None,
+                    "truncated": False,
+                    "compact": True,
+                }
+                return _budgeted_result(out, limit_bytes=COMPACT_PAGE_BYTES)
+            page = errors[offset_eff: offset_eff + page_limit] if (limit is not None or offset_eff) else errors
             return {
                 "stored": 0,
                 "invalid": len(errors),
                 "duplicates_merged": 0,
                 "search_id": search_id,
-                "items": errors,
+                "items": page,
+                "items_total": total_errors,
+                "items_returned": len(page),
+                "total": total_errors,
+                "offset": offset_eff,
+                "limit": page_limit if limit is not None else None,
+                "has_more": (offset_eff + len(page)) < total_errors,
+                "next_offset": (offset_eff + len(page)) if (offset_eff + len(page)) < total_errors else None,
+                "compact": False,
             }
 
         eff_query = query or ((valid_cards[0].title if valid_cards else None) or "browser observation")
@@ -2690,6 +3144,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 cv_id=pinned_cv,
             )
             hist_map: dict[str, dict[str, Any]] = {}
+            job_rows_map: dict[str, dict[str, Any]] = {}
+            score_map: dict[str, float] = {}
             try:
                 seen_jobs: dict[str, dict[str, Any]] = {}
                 for detail in ev_summary["per_item"]:
@@ -2698,7 +3154,15 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         jrow = await db.get_job(conn, jid)
                         if jrow:
                             seen_jobs[jid] = jrow
+                job_rows_map = dict(seen_jobs)
                 hist_map = await db.history_summaries(conn, list(seen_jobs.values()))
+                if seen_jobs:
+                    sr_rows = await db.get_search_results_for_ids(
+                        conn, ev_summary["search_id"], list(seen_jobs),
+                    )
+                    for sr in sr_rows:
+                        if sr.get("score") is not None:
+                            score_map[str(sr["id"])] = float(sr["score"])
             except Exception:  # noqa: BLE001
                 hist_map = {}
             for src, cnt in per_source_counts.items():
@@ -2746,7 +3210,116 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             items.append(d)
         items.sort(key=lambda x: x["index"])
         total_items = len(items)
-        visible_items, cut_by_budget = _fit_items(items)
+        offset_eff = max(0, int(offset))
+        page_limit = (
+            max(1, min(int(limit), 100)) if limit is not None
+            else (20 if compact else max(1, total_items))
+        )
+        if compact:
+            out: dict[str, Any] = {
+                "search_id": ev_summary["search_id"],
+                "stored": len(valid_cards),
+                "invalid": len(errors),
+                "new_jobs": ev_summary["new_jobs"],
+                "duplicates_merged": ev_summary["duplicates_merged"],
+                "by_source": per_source_counts,
+                "cv_pinning": ev_summary.get("cv_pinning"),
+                "items": [],
+                "items_total": total_items,
+                "items_returned": 0,
+                "items_truncated": False,
+                "total": total_items,
+                "offset": offset_eff,
+                "limit": page_limit,
+                "has_more": False,
+                "next_offset": None,
+                "has_more_items": False,
+                "truncated": False,
+                "page_limited_by_budget": False,
+                "compact": True,
+                "detail_hint": (
+                    "Compact preliminary records; use list_stored_jobs(compact=false, "
+                    "search_id=...) or get_job(job_ids=[...], include_description=true) for detail."
+                ),
+            }
+            if status_map:
+                out["source_statuses"] = status_map
+                out["source_coverage"] = _compact_source_coverage(cov_out or [])
+                out["coverage_summary"] = cov_summary_out
+                out["unique_jobs_by_channel"] = channel_out
+            compact_items = [
+                _compact_observation_record(
+                    it,
+                    job_rows_map.get(str(it.get("job_id") or "")),
+                    score_map.get(str(it.get("job_id") or "")),
+                )
+                for it in items
+            ]
+            candidates = compact_items[offset_eff: offset_eff + page_limit]
+
+            def _render_obs(visible_items: list[dict[str, Any]], cut: bool) -> int:
+                next_off = (
+                    offset_eff + len(visible_items)
+                    if offset_eff + len(visible_items) < total_items else None
+                )
+                out["items"] = visible_items
+                out["items_returned"] = len(visible_items)
+                out["items_truncated"] = bool(cut)
+                out["total"] = total_items
+                out["offset"] = offset_eff
+                out["limit"] = page_limit
+                out["has_more"] = next_off is not None
+                out["next_offset"] = next_off
+                out["has_more_items"] = next_off is not None
+                out["truncated"] = False
+                out["page_limited_by_budget"] = bool(cut)
+                _, wire = _finish_budgeted(
+                    out,
+                    trimmed=bool(cut),
+                    omitted=["items_after_page_budget"] if cut else None,
+                    details=True,
+                    page={"returned": len(visible_items), "total": total_items,
+                          "offset": offset_eff, "hasMore": next_off is not None},
+                    limit_bytes=COMPACT_PAGE_BYTES,
+                )
+                return wire
+
+            visible_items: list[dict[str, Any]] = []
+            cut_by_budget = False
+            for rec in candidates:
+                trial = visible_items + [rec]
+                wire = _render_obs(trial, False)
+                if wire <= COMPACT_PAGE_BYTES:
+                    visible_items = trial
+                    continue
+                if not visible_items:
+                    minimal = {
+                        k: rec.get(k) for k in (
+                            "index", "id", "job_id", "title", "company", "location",
+                            "match_score", "score_kind", "verdict", "status",
+                            "url", "rationale", "error",
+                        ) if k in rec
+                    }
+                    minimal["rationale"] = _clip_text(minimal.get("rationale"), 120)
+                    wire = _render_obs([minimal], True)
+                    if wire <= COMPACT_PAGE_BYTES:
+                        visible_items = [minimal]
+                cut_by_budget = True
+                break
+            if len(visible_items) < len(candidates):
+                cut_by_budget = True
+            _render_obs(visible_items, cut_by_budget)
+            return _budgeted_result(out)
+
+        items_for_page = (
+            items[offset_eff: offset_eff + page_limit]
+            if (offset_eff or limit is not None) else items
+        )
+        visible_items, cut_by_budget = _fit_items(items_for_page)
+        next_off = (
+            offset_eff + len(visible_items)
+            if offset_eff + len(visible_items) < total_items else None
+        )
         out = {
             "search_id": ev_summary["search_id"],
             "stored": len(valid_cards),
@@ -2760,7 +3333,13 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "items_returned": len(visible_items),
             "items_truncated": cut_by_budget,
             "truncated": cut_by_budget,
-            "has_more_items": cut_by_budget,
+            "has_more_items": next_off is not None,
+            "total": total_items,
+            "offset": offset_eff,
+            "limit": page_limit if limit is not None else None,
+            "has_more": next_off is not None,
+            "next_offset": next_off,
+            "compact": False,
         }
         if status_map:
             out["source_statuses"] = status_map
@@ -2768,7 +3347,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             out["coverage_summary"] = cov_summary_out
             out["unique_jobs_by_channel"] = channel_out
         if cut_by_budget:
-            out["omitted_indexes"] = [it["index"] for it in items[len(visible_items):]]
+            out["omitted_indexes"] = [it["index"] for it in items_for_page[len(visible_items):]]
             out["note"] = (
                 "All observations were stored; per-item summary was capped to stay under "
                 "the response budget — query list_stored_jobs(search_id=...) for the rest."
@@ -3517,8 +4096,19 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         include_details: bool = False,
         assessments: dict | None = None,
         include_matrix: bool = False,
+        compact: bool = True,
+        offset: int = 0,
     ) -> dict:
         """Evidence-based Candidate Match + hard-gate screening and ranking.
+
+        Compact default returns <=6 KB pages of concise final Candidate Match
+        records (id/title/company/location, candidate_match score with
+        score_kind=final_candidate_match, verdict/status, hard_block/unknown
+        flags, confidence, url, <=200-char rationale) with explicit
+        total/offset/limit/has_more metadata. The complete Evidence Matrix, gates,
+        source excerpts and CV quotes stay persisted and are retrievable with
+        compact=False or include_matrix=True (or include_details=True); use
+        get_job/fetch_job_description for full descriptions.
 
         Every card carries a Requirement Evidence Matrix built by the calling
         model (DeepSeek semantic pass) and/or the MCP deterministic extractor.
@@ -3570,6 +4160,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "invalid_cursor", "evaluation cursor is malformed",
                     next_action="call evaluate_jobs again without cursor to restart",
                 )
+            if isinstance(cursor_data.get("compact"), bool):
+                compact = bool(cursor_data["compact"])
             eval_id = cursor_data.get("evaluation_id")
             offset = cursor_data.get("offset", 0)
             if not isinstance(eval_id, str) or not isinstance(offset, int) or offset < 0:
@@ -3586,8 +4178,19 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         next_action="re-run evaluate_jobs with the job_ids/constraints (stored snapshots are local and may expire)",
                         retryable=False,
                     )
+            effective_compact = bool(compact and not (include_details or include_matrix))
+            cursor_limit = cursor_data.get("limit")
+            page_limit = (
+                max(1, min(int(cursor_limit), 20))
+                if isinstance(cursor_limit, int) and cursor_limit >= 1
+                else max(1, min(int(limit), 20))
+            )
             return _budgeted_result(
-                _render_evaluation_page(snapshot, offset, eval_id, reused=True, include_details=include_details)
+                _render_evaluation_page(
+                    snapshot, offset, eval_id, reused=True, include_details=include_details,
+                    compact=effective_compact,
+                    page_limit=page_limit if effective_compact else None,
+                ),
             )
 
         await _auto_sync_cvs("evaluate_jobs")
@@ -3597,6 +4200,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         raw_constraints_input = dict(constraints or {})
         constraints, cmeta = evaluation.normalize_constraints(raw_constraints_input)
         limit = max(1, min(int(limit), 20))
+        offset = max(0, int(offset))
+        effective_compact = bool(compact and not (include_details or include_matrix))
         search_context_map: dict[str, dict[str, Any]] = {}
         pin_cv_id = None
         pin_domain = None
@@ -3866,7 +4471,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             snap_id = await db.save_response_snapshot(conn, "evaluation", snapshot)
             await conn.commit()
         return _budgeted_result(
-            _render_evaluation_page(snapshot, 0, snap_id, reused=False, include_details=include_details)
+            _render_evaluation_page(
+                snapshot, offset, snap_id, reused=False, include_details=include_details,
+                compact=effective_compact,
+                page_limit=limit if effective_compact else None,
+            )
         )
 
     def _render_evaluation_page(
@@ -3876,6 +4485,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         *,
         reused: bool,
         include_details: bool,
+        compact: bool = True,
+        page_limit: int | None = None,
     ) -> dict:
         groups_full = snapshot.get("groups") or {}
         flat: list[tuple[str, dict[str, Any]]] = []
@@ -3883,6 +4494,148 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             for card in groups_full.get(gname) or []:
                 flat.append((gname, card))
         total = len(flat)
+
+        if compact:
+            page_limit = max(1, min(int(page_limit or 12), 20))
+            out: dict[str, Any] = {
+                "search_id": snapshot.get("search_id"),
+                "cv": snapshot.get("cv"),
+                "constraints_used": snapshot.get("constraints_used") or {},
+                "evaluated": snapshot.get("evaluated", total),
+                "unique_evaluated": snapshot.get("unique_evaluated", snapshot.get("evaluated", total)),
+                "requested": snapshot.get("requested"),
+                "unique_requested": snapshot.get("unique_requested"),
+                "duplicates_removed": snapshot.get("duplicates_removed", 0),
+                "truncated_job_ids": snapshot.get("truncated_job_ids") or [],
+                "errors": (snapshot.get("errors") or [])[:5],
+                "counts": snapshot.get("counts") or {},
+                "total": total,
+                "total_cards": total,
+                "returned": 0,
+                "offset": offset,
+                "limit": page_limit,
+                "has_more": False,
+                "next_offset": None,
+                "next_cursor": None,
+                "truncated": False,
+                "page_limited_by_budget": False,
+                "compact": True,
+                "evaluationRun": {"id": snap_id, "reused": bool(reused)},
+                "groups": {"suitable_now": [], "needs_clarification": [], "excluded": []},
+                "recommendations": [],
+                "recommendation_counts": snapshot.get("recommendation_counts") or {},
+                "match_thresholds": snapshot.get("match_thresholds") or {},
+                "assessment_validation": snapshot.get("assessment_validation") or {},
+                "details_available": True,
+                "detail_hint": (
+                    "Compact final Candidate Match records; call evaluate_jobs(compact=false, ...) "
+                    "or include_matrix=true for the full evidence matrix/gates/source excerpts; "
+                    "get_job(job_ids=[...], include_description=true) for full descriptions."
+                ),
+            }
+            if snapshot.get("search_id"):
+                out["coverage_summary"] = snapshot.get("coverage_summary")
+                out["source_coverage"] = _compact_source_coverage(
+                    snapshot.get("source_coverage") or [],
+                )
+                out["unique_jobs_by_channel"] = snapshot.get("unique_jobs_by_channel")
+
+            def _render_compact(visible_records: list[tuple[str, dict[str, Any]]], cut: bool) -> int:
+                page_groups: dict[str, list[dict[str, Any]]] = {
+                    "suitable_now": [], "needs_clarification": [], "excluded": [],
+                }
+                for gname, rec in visible_records:
+                    page_groups[gname].append(rec)
+                nxt = offset + len(visible_records) if offset + len(visible_records) < total else None
+                out["groups"] = page_groups
+                out["returned"] = len(visible_records)
+                out["has_more"] = nxt is not None
+                out["next_offset"] = nxt
+                out["next_cursor"] = (
+                    _encode_cursor({
+                        "evaluation_id": snap_id, "offset": nxt,
+                        "limit": page_limit, "compact": True,
+                    })
+                    if nxt is not None and snap_id else None
+                )
+                recs = [rec for _, rec in visible_records]
+                recommended = sorted(
+                    (rec for rec in recs if rec.get("recommended")),
+                    key=lambda r: (-(float(r.get("ranking_score") or 0)), str(r.get("job_id") or "")),
+                )[:5]
+                out["recommendations"] = [
+                    {
+                        "job_id": r.get("job_id"),
+                        "title": r.get("title"),
+                        "company": r.get("company"),
+                        "candidate_match": r.get("match_score"),
+                        "opportunity_value": r.get("opportunity_value"),
+                        "match_confidence": r.get("match_confidence"),
+                        "verdict": r.get("verdict"),
+                        "recommended": r.get("recommended"),
+                        "url": r.get("url"),
+                        "rationale": r.get("rationale"),
+                    }
+                    for r in recommended
+                ]
+                out["page_limited_by_budget"] = bool(cut)
+                _, wire = _finish_budgeted(
+                    out,
+                    trimmed=bool(cut),
+                    omitted=["groups_after_page_budget"] if cut else None,
+                    details=True,
+                    page={"returned": len(visible_records), "total": total,
+                          "offset": offset, "hasMore": nxt is not None},
+                    limit_bytes=COMPACT_PAGE_BYTES,
+                )
+                return wire
+
+            if total == 0 or offset >= total:
+                out["note"] = "no evaluation cards at this offset" if total else "no jobs evaluated"
+                _render_compact([], False)
+                return out
+
+            records = [
+                (gname, _compact_evaluation_record(card, gname))
+                for gname, card in flat[offset: offset + page_limit]
+            ]
+            visible_records: list[tuple[str, dict[str, Any]]] = []
+            cut = False
+            for item in records:
+                trial = visible_records + [item]
+                wire = _render_compact(trial, False)
+                if wire <= COMPACT_PAGE_BYTES:
+                    visible_records = trial
+                    continue
+                if not visible_records:
+                    minimal = {
+                        k: item[1].get(k) for k in (
+                            "id", "job_id", "title", "company", "location", "match_score",
+                            "score_kind", "verdict", "status", "group", "url",
+                            "match_confidence", "hard_block", "hard_block_reasons",
+                            "unknown_conditions", "recommended", "rationale",
+                        )
+                    }
+                    minimal["rationale"] = _clip_text(minimal.get("rationale"), 120)
+                    wire = _render_compact([(item[0], minimal)], True)
+                    if wire > COMPACT_PAGE_BYTES:
+                        for drop in (
+                            "constraints_used", "source_coverage", "coverage_summary",
+                            "unique_jobs_by_channel", "recommendation_counts",
+                            "match_thresholds", "assessment_validation", "errors",
+                        ):
+                            out.pop(drop, None)
+                            wire = _render_compact([(item[0], minimal)], True)
+                            if wire <= COMPACT_PAGE_BYTES:
+                                break
+                    if wire <= COMPACT_PAGE_BYTES:
+                        visible_records = [(item[0], minimal)]
+                cut = True
+                break
+            if len(visible_records) < len(records):
+                cut = True
+            _render_compact(visible_records, cut)
+            return out
 
         def _compact_card(card: dict[str, Any], level: int = 1) -> dict[str, Any]:
             c = dict(card)
@@ -3954,14 +4707,17 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "truncated_job_ids": snapshot.get("truncated_job_ids") or [],
                 "errors": snapshot.get("errors") or [],
                 "counts": snapshot.get("counts") or {},
+                "total": total,
                 "total_cards": total,
                 "returned": 0,
                 "offset": offset,
+                "limit": page_limit,
                 "has_more": False,
                 "next_offset": None,
                 "next_cursor": None,
                 "truncated": False,
                 "page_limited_by_budget": False,
+                "compact": False,
                 "evaluationRun": {"id": snapshot_id_val, "reused": bool(reused)},
                 "groups": {"suitable_now": [], "needs_clarification": [], "excluded": []},
                 "recommendations": snapshot.get("recommendations") or [],
@@ -3997,7 +4753,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             out["has_more"] = nxt is not None
             out["next_offset"] = nxt
             out["next_cursor"] = (
-                _encode_cursor({"evaluation_id": snap_id, "offset": nxt})
+                _encode_cursor({
+                    "evaluation_id": snap_id, "offset": nxt, "compact": False,
+                    **({"limit": page_limit} if page_limit is not None else {}),
+                })
                 if nxt is not None and snap_id else None
             )
             out["page_limited_by_budget"] = bool(cut)
@@ -4027,15 +4786,15 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 visible = trial
                 continue
             if not visible:
-                compact = pair[1]
+                card_compact = pair[1]
                 wire2 = wire
                 for level in (1, 2, 3):
-                    compact = _compact_card(pair[1], level)
-                    wire2 = _render([(pair[0], compact)], True)
+                    card_compact = _compact_card(pair[1], level)
+                    wire2 = _render([(pair[0], card_compact)], True)
                     if wire2 <= RESULT_BUDGET_BYTES:
                         break
                 if wire2 <= RESULT_BUDGET_BYTES:
-                    visible = [(pair[0], compact)]
+                    visible = [(pair[0], card_compact)]
                 cut = True
                 break
             cut = True
@@ -4185,17 +4944,24 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
     @mcp.tool()
     async def browser_open(url: str, headless: bool | None = None,
-                           extract: Literal["jobs", "job"] | None = None) -> dict:
-        """Open a URL in the persistent browser; returns first snapshot.
-        extract="jobs" extracts structured job cards (url, source/IDs, title,
-        company, location, salary, work_mode, text); extract="job" returns one
-        job detail (title, employer, location, salary, description, mandatory
-        and desirable requirements, apply_url, source_job_id) — no browser_eval
-        needed. Universal DOM/JSON-LD fallback; elements/text stay."""
+                           extract: Literal["jobs", "job"] | None = None,
+                           include_snapshot: bool = False) -> dict:
+        """Open a URL in the persistent browser.
+
+        Default returns a compact <=3 KB summary (URL, title, HTTP status,
+        visible input/button/validation-error counts, and the extraction result
+        when extract is requested). Pass include_snapshot=true for the full
+        numbered DOM/accessibility snapshot + page text. extract="jobs"/"job"
+        extracts structured job cards/detail without browser_eval."""
         try:
-            return await get_session(settings).open(url, headless, extract=extract)
+            return await get_session(settings).open(
+                url, headless, extract=extract, include_snapshot=include_snapshot,
+            )
         except Exception as exc:  # noqa: BLE001
-            return {"error": str(exc)}
+            return {
+                "ok": False, "action": "open", "code": "navigation_failed",
+                "error": str(exc)[:800],
+            }
 
     @mcp.tool()
     async def browser_snapshot(
@@ -4204,12 +4970,17 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         text_chars: int = 800,
         modal_only: bool = False,
         extract: Literal["jobs", "job"] | None = None,
+        evidence_ref: str | None = None,
     ) -> dict:
         """Look at the page: numbered elements + text; extract="jobs" adds
         structured job cards; extract="job" returns one job detail (title,
         employer, location, salary, description, requirements, apply_url,
-        source_job_id) in the same pass; elements/text remain as fallback."""
+        source_job_id) in the same pass; elements/text remain as fallback.
+        Pass evidence_ref from a compact action response to retrieve its full
+        persisted evidence (snapshot, upload/confirmation details)."""
         try:
+            if evidence_ref:
+                return await get_session(settings).get_evidence(evidence_ref)
             if extract in ("jobs", "job"):
                 return await get_session(settings).snapshot(
                     focus, filter_text, text_chars, modal_only, extract=extract,
@@ -4217,6 +4988,79 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             return await get_session(settings).snapshot(focus, filter_text, text_chars, modal_only)
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
+
+    @mcp.tool()
+    async def browser_inspect_form(
+        limit: int = 60,
+        offset: int = 0,
+        include_options: bool = True,
+        frame_url: str | None = None,
+        shadow_host: str | None = None,
+        field_ref: str | None = None,
+        since_state_token: str | None = None,
+    ) -> dict:
+        """Inspect form controls in ONE browser round-trip across light DOM,
+        nested open Shadow DOM and accessible iframes.
+
+        Returns compact structured JSON (<=8 KB, paginated via limit/offset with
+        explicit controls_total/controls_truncated/next_offset) for text/email/
+        tel/number inputs, textareas, native selects, custom comboboxes, radios,
+        checkboxes, file inputs/dropzones, inline validation errors and submit/
+        next/primary buttons. Each control has label, type, name/id/data-test,
+        required, current value/checked state, disabled, validation error and a
+        frame/shadow-aware actionable locator (`ref` for browser_set/click/upload,
+        plus stable selector/shadow_path/frame id). Options include label, value,
+        disabled and selected state; option/control truncation is explicit.
+
+        Supports dynamic/dependent fields: call again after changes and pass
+        `since_state_token` from the previous response to detect stale state.
+        Use frame_url, shadow_host, field_ref and offset/limit for bounded
+        targeted reinspection. Inaccessible frames and suspected closed shadow
+        roots are reported explicitly. Hidden inputs and password/token/secret
+        values are never exposed."""
+        try:
+            payload = await get_session(settings).inspect_form(
+                limit=limit, offset=offset, include_options=include_options,
+                frame_url=frame_url, shadow_host=shadow_host, field_ref=field_ref,
+                since_state_token=since_state_token,
+            )
+            # Emit compact JSON text so the <=8 KB budget is measured on the
+            # actual MCP wire payload rather than pretty-printed indentation.
+            return CallToolResult(content=[TextContent(type="text", text=_compact_json(payload))])
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False, "action": "inspect_form", "code": "inspect_form_failed",
+                "error": str(exc)[:800],
+            }
+
+    @mcp.tool()
+    async def browser_extract_cards(
+        limit: int = 25,
+        offset: int = 0,
+        keyword_filter: str | None = None,
+    ) -> dict:
+        """Extract deduplicated job listing cards + next-page control in ONE call.
+
+        Traverses light DOM and nested open shadowRoot containers (and accessible
+        iframes). Each card has title, company, location, absolute canonical href,
+        short snippet, posted date if present, salary {raw, currency, period} when
+        explicitly advertised, source_job_id / requisition_id, work_mode
+        (remote|hybrid|onsite|offshore), contract_type, source and frame path.
+        Missing values stay null. Deduplication uses only strong identifiers or
+        exact canonical links; cross-source identity resolution stays in the
+        normal MCP dedup pipeline. Returns `pagination` (next_url and/or clickable
+        next ref) and obeys limit/offset and a deterministic <=6 KB compact budget;
+        truncated pages expose has_more/next_offset/truncated_by_budget."""
+        try:
+            payload = await get_session(settings).extract_cards(
+                limit=limit, offset=offset, keyword_filter=keyword_filter,
+            )
+            return CallToolResult(content=[TextContent(type="text", text=_compact_json(payload))])
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False, "action": "extract_cards", "code": "extract_cards_failed",
+                "error": str(exc)[:800],
+            }
 
     @mcp.tool()
     async def browser_form(employer: str | None = None,
@@ -4317,20 +5161,27 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             return {"error": str(exc)}
 
     @mcp.tool()
-    async def browser_click(n: int, timeout_ms: int | None = None) -> dict:
-        """Click element #n -> returns the fresh snapshot."""
+    async def browser_click(n: int | str, timeout_ms: int | None = None,
+                            include_snapshot: bool = False) -> dict:
+        """Click element #n (or a CSS selector string) -> compact summary by default
+        (URL/title/counts, action outcome, validation errors, submission confirmation
+        evidence when explicit). Never treats a click alone as successful submission.
+        Pass include_snapshot=true for the fresh numbered snapshot + page text."""
         try:
-            return await get_session(settings).click(n, timeout_ms)
+            return await get_session(settings).click(n, timeout_ms, include_snapshot=include_snapshot)
         except Exception as exc:  # noqa: BLE001
-            return {"error": str(exc)}
+            return {"ok": False, "action": "click", "error": str(exc)[:800]}
 
     @mcp.tool()
-    async def browser_set(n: int, value: str | list[str] | bool) -> dict:
-        """Set element #n to a value (input/select/checkbox/radio) -> fresh snapshot."""
+    async def browser_set(n: int | str, value: str | list[str] | bool,
+                          include_snapshot: bool = False) -> dict:
+        """Set element #n (or CSS selector string) for input/select/checkbox/radio:
+        compact summary by default; pass include_snapshot=true for the fresh
+        numbered snapshot."""
         try:
-            return await get_session(settings).set(n, value)
+            return await get_session(settings).set(n, value, include_snapshot=include_snapshot)
         except Exception as exc:  # noqa: BLE001
-            return {"error": str(exc)}
+            return {"ok": False, "action": "set", "error": str(exc)[:800]}
 
     @mcp.tool()
     async def browser_type(n: int, text: str, submit: bool = False) -> dict:
@@ -4341,13 +5192,16 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             return {"error": str(exc)}
 
     @mcp.tool()
-    async def browser_upload(n: int | str, file_path: str) -> dict:
+    async def browser_upload(n: int | str, file_path: str,
+                             include_snapshot: bool = False) -> dict:
         """Attach ONE concrete allowed file to upload control #n (or element/frame ref).
 
-        Returns a fresh snapshot plus `upload` {ok, confirmed, method, filename,
-        size, sha256, input_files, input_ref, frame_url}. Refuses directories,
-        unsupported/empty/too-large files and files outside cv_dir/data_dir.
-        On failure returns a diagnosable error + next_action."""
+        Default returns a compact summary with the full `upload` verification
+        object {confirmed, status, filename, document_filename, evidence,
+        message, ...}; never confirms from a filename/old preview alone. Pass
+        include_snapshot=true for the fresh numbered snapshot + page text.
+        Refuses directories, unsupported/empty/too-large files and files outside
+        cv_dir/data_dir; failures preserve diagnosable error + next_action."""
         from pathlib import Path as _Path
 
         if (settings.cv_sync or {}).get("enabled") and _Path(file_path).name in {
@@ -4361,16 +5215,20 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             if not ok_up:
                 return {
                     "ok": False,
+                    "action": "upload",
                     "error": err_up,
                     "code": "cv_not_verified",
                     "next_action": "call sync_cvs() when Google Drive is reachable, then retry the upload once",
                 }
         try:
-            return await get_session(settings).upload(n, file_path)
+            return await get_session(settings).upload(
+                n, file_path, include_snapshot=include_snapshot,
+            )
         except Exception as exc:  # noqa: BLE001
             return {
                 "ok": False,
-                "error": str(exc),
+                "action": "upload",
+                "error": str(exc)[:800],
                 "code": "upload_failed",
                 "next_action": (
                     "take a fresh snapshot (the DOM/tab/frame may have changed), target the exact "

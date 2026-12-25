@@ -563,6 +563,245 @@ NO_UPLOAD_PAGE = """
 <div id="note"></div>
 """
 
+SHADOW_FORM_PAGE = """
+<h1>Employer ATS — Shadow DOM form</h1>
+<form id="light-form" action="/submit" method="post" enctype="multipart/form-data">
+  <input name="full_name" aria-label="Full name" required>
+  <input type="email" id="email" name="email" aria-label="Email" aria-invalid="true"
+         aria-describedby="email-err" value="bad">
+  <div id="email-err" role="alert" class="error">Please enter a valid email</div>
+  <input type="tel" name="phone" aria-label="Phone">
+  <input type="number" name="years" aria-label="Years experience" value="3">
+  <textarea name="cover_note" aria-label="Cover note">Short note</textarea>
+  <label for="country">Country</label>
+  <select id="country" name="country">
+    <option value="">Select</option>
+    <option value="uk" selected>United Kingdom</option>
+    <option value="ie">Ireland</option>
+    <option value="us" disabled>United States (disabled)</option>
+  </select>
+  <label for="employment_type">Employment type</label>
+  <select id="employment_type" name="employment_type">
+    <option value="">Select</option>
+    <option value="permanent">Permanent</option>
+    <option value="contract">Contract</option>
+  </select>
+  <div id="dependent_fields"></div>
+  <input type="checkbox" name="consent" aria-label="I consent to the privacy policy">
+  <label><input type="radio" name="travel" value="yes" checked> Willing to travel</label>
+  <label><input type="radio" name="travel" value="no"> Not willing to travel</label>
+  <input type="file" id="light_cv" name="cv_file" aria-label="CV file" accept=".pdf,.docx" style="display:none">
+  <div id="cv-dropzone" class="dropzone" data-dropzone aria-label="CV dropzone">Drag and drop your CV here</div>
+  <input type="password" id="pwd" name="password" aria-label="Password" value="SuperSecret123">
+  <input type="hidden" name="csrf_token" value="secret-csrf-token">
+  <input type="text" name="api_token" aria-label="API token" value="tok_secret_abc">
+  <div role="combobox" id="custom_mode" name="custom_mode" aria-label="Custom work mode"
+       aria-controls="custom_modes" data-testid="custom-mode">Hybrid</div>
+  <ul id="custom_modes" role="listbox">
+    <li role="option" data-value="remote">Remote</li>
+    <li role="option" data-value="hybrid" aria-selected="true">Hybrid</li>
+    <li role="option" data-value="onsite" aria-disabled="true">Onsite (disabled)</li>
+  </ul>
+  <div id="outer-host"></div>
+  <closed-form-host></closed-form-host>
+  <button type="submit" aria-label="Submit application">Submit application</button>
+  <button type="button" id="next_btn" aria-label="Next step">Next</button>
+</form>
+<script>
+const dep = document.getElementById('employment_type');
+const df = document.getElementById('dependent_fields');
+dep.addEventListener('change', () => {
+  df.innerHTML = '';
+  if (dep.value === 'contract') {
+    const l = document.createElement('label');
+    l.htmlFor = 'contract_end'; l.textContent = 'Contract end date';
+    const i = document.createElement('input');
+    i.id = 'contract_end'; i.name = 'contract_end'; i.required = true;
+    i.setAttribute('aria-label', 'Contract end date');
+    df.appendChild(l); df.appendChild(i);
+  }
+});
+const outer = document.getElementById('outer-host').attachShadow({mode: 'open'});
+outer.innerHTML = '<div class="outer-wrap"><inner-fields></inner-fields></div>';
+class InnerFields extends HTMLElement {
+  constructor() {
+    super();
+    const inner = this.attachShadow({mode: 'open'});
+    inner.innerHTML = `
+      <label for="sh_first">First name</label>
+      <input id="sh_first" name="first_name" data-testid="shadow-first" required>
+      <label for="sh_mode">Work mode</label>
+      <select id="sh_mode" name="shadow_mode" aria-label="Shadow work mode">
+        <option value="">Select</option>
+        <option value="remote">Remote</option>
+        <option value="hybrid" selected>Hybrid</option>
+        <option value="onsite" disabled>Onsite (closed)</option>
+      </select>
+      <input type="checkbox" id="sh_consent" name="shadow_consent" aria-label="Shadow consent">
+      <input type="file" id="sh_cv" name="shadow_cv" accept=".pdf,.docx" aria-label="Shadow CV file">
+      <button type="submit">Submit shadow</button>`;
+  }
+}
+customElements.define('inner-fields', InnerFields);
+class ClosedFormHost extends HTMLElement {
+  constructor() {
+    super();
+    const s = this.attachShadow({mode: 'closed'});
+    s.innerHTML = '<input name="closed_secret" value="closed-secret-value"><button>Closed submit</button>';
+  }
+}
+customElements.define('closed-form-host', ClosedFormHost);
+</script>
+"""
+
+FRAME_SHADOW_PAGE = """
+<h1>Iframe Shadow Form</h1>
+<form id="iframe-form" action="/submit" method="post">
+  <label for="if_email">Email</label>
+  <input id="if_email" name="email" type="email" required>
+  <shadow-fields-frame></shadow-fields-frame>
+  <button type="submit">Submit iframe</button>
+</form>
+<script>
+class ShadowFieldsFrame extends HTMLElement {
+  constructor() {
+    super();
+    const s = this.attachShadow({mode: 'open'});
+    s.innerHTML = `
+      <label for="if_shadow_name">Iframe shadow name</label>
+      <input id="if_shadow_name" name="shadow_name" required>
+      <input type="checkbox" name="iframe_consent" aria-label="Iframe consent">
+      <button type="button">Next in shadow</button>`;
+  }
+}
+customElements.define('shadow-fields-frame', ShadowFieldsFrame);
+</script>
+"""
+
+NESTED_IFRAME_PAGE = """
+<h1>Employer ATS — Nested iframe portal</h1>
+<iframe id="ats_frame" name="ats_frame" src="/frame-shadow" width="720" height="480"></iframe>
+<button type="button" aria-label="Home">Home</button>
+"""
+
+JOB_BOARD_PAGE = """
+<h1>Job board — mock</h1>
+<main id="results">
+  <article class="job-card" data-job-id="CARD-1001" data-work-mode="hybrid"
+           data-contract-type="permanent">
+    <h2><a href="https://uk.indeed.com/viewjob?jk=1111222233334444&utm_source=test">Graduate Geologist</a></h2>
+    <span class="company">Rock Labs Ltd</span>
+    <span class="location">Blackpool</span>
+    <span class="salary">£34,000 per year</span>
+    <span class="posted"><time datetime="2026-12-20">20 Dec 2026</time></span>
+    <p>Hybrid graduate ground investigation role with logging and reporting.</p>
+  </article>
+  <article class="job-card" data-requisition-id="REQ-778" data-work-mode="onsite"
+           data-contract-type="contract">
+    <h2><a href="https://www.reed.co.uk/jobs/field-geologist/57712345">Field Geologist</a></h2>
+    <span class="company">Field Geo Ltd</span>
+    <span class="location">Lancaster</span>
+    <span class="salary">£36,500 - £40,000 per year</span>
+    <span class="posted">2 days ago</span>
+    <p>On-site field based role with nationwide travel and paid overnight stays.</p>
+    <span class="job-id">Job ID: JOB-778</span>
+    <span class="requisition">Requisition ID: REQ-778</span>
+  </article>
+  <article class="job-card">
+    <h2><a href="https://example.test/jobs/778899">Offshore Survey Geologist</a></h2>
+    <p>Offshore rotation survey role.</p>
+  </article>
+  <article class="job-card" data-job-id="CARD-1003">
+    <h2><a href="/jobs/graduate-geologist/1003">Graduate Geologist</a></h2>
+    <span class="company">North Geo Ltd</span>
+    <span class="location">Preston</span>
+    <span class="salary">£35,000 per year</span>
+    <p>Graduate ground investigation role in Preston.</p>
+  </article>
+  <article class="job-card" data-job-id="CARD-1004">
+    <h2><a href="/jobs/graduate-geologist/1004?utm_campaign=test">Graduate Geologist</a></h2>
+    <span class="company">South Geo Ltd</span>
+    <span class="location">Wigan</span>
+    <span class="salary">£37,000 per year</span>
+    <p>Similar title but distinct graduate geologist vacancy in Wigan.</p>
+  </article>
+  <article class="job-card" data-job-id="CARD-1003">
+    <h2><a href="/jobs/graduate-geologist/1003?ref=dup">Graduate Geologist</a></h2>
+    <span class="company">North Geo Ltd</span>
+    <span class="location">Preston</span>
+    <span class="salary">£35,000 per year</span>
+    <p>Repeated card instance that must be deduplicated.</p>
+  </article>
+  <article class="job-card">
+    <h2><a href="https://uk.indeed.com/viewjob?jk=1111222233334444&utm_source=dup">Graduate Geologist</a></h2>
+    <span class="company">Rock Labs Ltd</span>
+    <span class="location">Blackpool</span>
+    <p>Exact canonical link repeated from the first card.</p>
+  </article>
+  <jobs-shadow></jobs-shadow>
+</main>
+<pagination-shadow></pagination-shadow>
+<script>
+class JobsShadow extends HTMLElement {
+  constructor() {
+    super();
+    const s = this.attachShadow({mode: 'open'});
+    s.innerHTML = `
+      <article class="job-card" data-job-id="SHADOW-2001" data-contract-type="permanent">
+        <h2><a href="https://www.cv-library.co.uk/job/225925283/geotechnical-engineer">Geotechnical Engineer</a></h2>
+        <span class="company">Shadow Geo Ltd</span>
+        <span class="location">Preston</span>
+        <span class="salary">£40,000 per annum</span>
+        <span class="posted">Posted 2026-12-18</span>
+        <p>Remote geotechnical engineering role with ground investigation and reporting.</p>
+      </article>`;
+  }
+}
+customElements.define('jobs-shadow', JobsShadow);
+class PaginationShadow extends HTMLElement {
+  constructor() {
+    super();
+    const s = this.attachShadow({mode: 'open'});
+    s.innerHTML = `
+      <nav aria-label="Pagination">
+        <a href="?page=0" aria-label="Previous page">Previous</a>
+        <a rel="next" href="/job-board?page=2">Next</a>
+      </nav>`;
+  }
+}
+customElements.define('pagination-shadow', PaginationShadow);
+</script>
+"""
+
+AMBIGUOUS_FORM = """
+<h1>Employer ATS — Ambiguous submission</h1>
+<form action="/submit-ambiguous" method="post">
+  <input type="hidden" name="flow" value="ambiguous">
+  <label for="a_name">Full name</label><input id="a_name" name="full_name" aria-label="Full name">
+  <button type="submit" aria-label="Submit application">Submit application</button>
+</form>
+"""
+
+VALIDATION_FORM = """
+<h1>Employer ATS — Validation submission</h1>
+<form id="vf" action="/submit" method="post">
+  <input type="hidden" name="flow" value="validation">
+  <label for="v_email">Email</label>
+  <input id="v_email" name="email" type="email" aria-label="Email">
+  <div id="err" role="alert"></div>
+  <button type="submit" aria-label="Submit application">Submit application</button>
+</form>
+<script>
+document.getElementById('vf').addEventListener('submit', (e) => {
+  const email = document.getElementById('v_email');
+  if (!email.value.trim()) {
+    e.preventDefault();
+    document.getElementById('err').textContent = 'Please enter your email before submitting';
+  }
+});
+</script>
+"""
+
 
 def _parse_multipart(content_type: str, body: bytes) -> tuple[dict[str, str], dict[str, dict]]:
     raw = (
@@ -654,6 +893,54 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, _page("Multi-step ATS", MULTI_FORM))
         elif path == "/no-upload":
             self._send(200, _page("Manual-only ATS", NO_UPLOAD_PAGE))
+        elif path == "/ambiguous-submit":
+            self._send(200, _page("Ambiguous ATS", AMBIGUOUS_FORM))
+        elif path == "/validation-submit":
+            self._send(200, _page("Validation ATS", VALIDATION_FORM))
+        elif path == "/shadow-form":
+            self._send(200, _page("Shadow Form ATS", SHADOW_FORM_PAGE))
+        elif path == "/nested-iframe":
+            self._send(200, _page("Nested iframe ATS", NESTED_IFRAME_PAGE))
+        elif path == "/frame-shadow":
+            self._send(200, _page("Iframe Shadow Form", FRAME_SHADOW_PAGE))
+        elif path == "/complex-form":
+            inputs = "".join(
+                f"<label for='cf{i}'>Field {i}</label>"
+                f"<input id='cf{i}' name='f{i}'{' required' if i < 10 else ''}>"
+                for i in range(90)
+            )
+            selects = "".join(
+                f"<label for='cs{i}'>Select {i}</label><select id='cs{i}' name='s{i}'>"
+                + "".join(
+                    f"<option value='o{j}'{' disabled' if j == 25 else ''}>Option {j}</option>"
+                    for j in range(30)
+                )
+                + "</select>"
+                for i in range(10)
+            )
+            body = (
+                "<h1>Complex form</h1>" + inputs + selects
+                + "<button type='submit'>Submit complex</button>"
+            )
+            self._send(200, _page("Complex form", body))
+        elif path == "/job-board":
+            self._send(200, _page("Job board mock", JOB_BOARD_PAGE))
+        elif path == "/complex-jobs":
+            cards_html = []
+            for i in range(30):
+                cards_html.append(
+                    f"<article class='job-card' data-job-id='CX-{i:03d}' "
+                    f"data-work-mode='{'remote' if i % 2 else 'hybrid'}' "
+                    f"data-contract-type='permanent'>"
+                    f"<h2><a href='https://example.test/jobs/complex-{i}'>Complex Geologist Role {i}</a></h2>"
+                    f"<span class='company'>Complex Employer {i} Ltd</span>"
+                    f"<span class='location'>Location {i}</span>"
+                    f"<span class='salary'>£{30000 + i * 500:,} per year</span>"
+                    f"<p>{'Long description snippet text for pagination and filter coverage. ' * 6}</p>"
+                    "</article>"
+                )
+            body = "<h1>Complex job board</h1><main>" + "".join(cards_html) + "</main>"
+            self._send(200, _page("Complex job board", body))
         elif path == "/state":
             body = json.dumps({"submissions": state["submissions"]}).encode("utf-8")
             self._send(200, body, "application/json")
@@ -662,7 +949,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
-        if path != "/submit":
+        if path not in ("/submit", "/submit-ambiguous"):
             self._send(404, _page("Not found", "<h1>Not found</h1>"))
             return
         state = self.server.ats_state  # type: ignore[attr-defined]
@@ -684,6 +971,13 @@ class Handler(BaseHTTPRequestHandler):
             "received_at": time.time(),
         }
         state["submissions"].append(entry)
+        if path == "/submit-ambiguous":
+            body_html = (
+                "<h1>Request logged</h1>"
+                "<div id='note'>The portal changed page but did not display confirmation text.</div>"
+            )
+            self._send(200, _page("Request logged", body_html))
+            return
         summary = (
             "Application complete — "
             f"flow: {html.escape(fields.get('flow', ''))}; "
@@ -696,6 +990,7 @@ class Handler(BaseHTTPRequestHandler):
             "<h1>Application complete</h1>"
             f"<div id='summary'>{summary}</div>"
             "<div id='confirmation'>Thank you. Your application has been received.</div>"
+            "<div id='reference'>Reference: APP-2026-0042</div>"
         )
         self._send(200, _page("Application complete", body_html))
 

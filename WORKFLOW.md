@@ -1,4 +1,4 @@
-# Workflow and lessons learned (v0.5.2)
+# Workflow and lessons learned (v0.5.3)
 
 One compact path from a request to a verified, honest answer:
 
@@ -6,12 +6,14 @@ One compact path from a request to a verified, honest answer:
 get_status / manage_profiles list
   → list_cvs() + list_cvs(cv_id, include_text=true)   (read the chosen CV once)
   → search_jobs(query, cv_id, role_domain, context_window=1000000) → ONE search_id
-      ├─ API/HTML synonyms on the same search_id (page via next_cursor)
-      └─ browser pass: browser_open/browser_snapshot/browser_wait on applicable
-         browser or blocked sources → submit_job_observations(search_id, observations)
+      ├─ compact pages (<=6 KB) via next_cursor/next_offset; compact=false only for detail
+      └─ browser pass: browser_extract_cards for job listings, browser_inspect_form for
+         forms (light + open Shadow DOM + iframes), compact browser_open/set/upload/click,
+         include_snapshot=true only when full DOM/text is needed; submit_job_observations
   → list_stored_jobs(search_id) / get_job (no SQL, no Bash on the DB)
   → fetch_job_description(search_id, job_ids=[2–3])  (24s budget; retry failed only)
   → evaluate_jobs(search_id, job_ids, constraints=<current request>)
+      → compact final Candidate Match pages (<=6 KB); include_matrix/compact=false for full matrix
       → hard gates verified_match / verified_fail / unknown + source URL + date
       → groups: suitable_now (ALL verified_match) | needs_clarification | excluded
   → Russian report: suitable cards + clarification questions + excluded/history
@@ -21,6 +23,18 @@ get_status / manage_profiles list
 
 ## Invariants moved into the MCP (not model memory)
 
+- **Stage 3 context efficiency (v0.5.3):** `browser_open`/`browser_click`/`browser_set`/
+  `browser_upload` default to compact <=3 KB summaries with `include_snapshot=true` opt-in;
+  upload/confirmation evidence survives the cap (or persists behind `evidence_ref`), and a
+  click never implies successful submission without explicit confirmation text/reference/URL.
+  `browser_inspect_form` returns bounded form controls/options/errors across light DOM,
+  nested open shadowRoot and accessible iframes with `ref`/selector/shadow_path/frame locators
+  and `state_token` stale detection; `browser_extract_cards` extracts deduplicated job cards +
+  pagination next control in one call (<=6 KB with continuation). `search_jobs`,
+  `evaluate_jobs`, `list_stored_jobs` and `submit_job_observations` default to compact <=6 KB
+  pages with `total`/`offset`/`limit`/`has_more` metadata; preliminary vs final scores are
+  labelled via `score_kind`, critical flags/Evidence Matrix stay in storage and full detail is
+  available via `compact=false`, `include_matrix=true`, `get_job`, `fetch_job_description`.
 - **Evidence-based Candidate Match (v0.5.2):** the agent does semantic requirement
   extraction/matching for top candidates and submits `assessments` to `evaluate_jobs`; MCP
   validates every quote, reconciles omitted critical/core requirements, deduplicates and
@@ -121,5 +135,10 @@ get_status / manage_profiles list
 
 - `tests/test_v031_*` — identity/history, bounded responses, provider coverage,
   evaluation fixtures, mock ATS browser scenarios, submission integrity, MCP stdio.
+- `tests/test_stage3_card0*.py` — compact browser action budgets/evidence, compact paginated
+  job pipeline parity, `browser_inspect_form` (light/shadow/iframe/dynamic/stale/secrets),
+  `browser_extract_cards` (dedup/metadata/pagination/byte caps).
+- `scripts/stage3_benchmark.py` — reproducible baseline v0.5.2 vs Stage 3 mock-ATS workflow
+  byte/eval-count benchmark (results kept under gitignored `data/stage3/`).
 - `scripts/migrate_v031_identities.py` — audited migration with backup/rollback.
 - Local reports/metrics live outside Git in `stage1/evidence` (no personal data in Git).

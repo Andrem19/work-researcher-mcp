@@ -61,6 +61,9 @@ class BrowserHarness:
         if name == "browser_upload":
             self.upload_calls += 1
             METRICS["upload_calls"] += 1
+        # Legacy scenario harness consumes the full numbered snapshot on actions.
+        if name in {"browser_open", "browser_click", "browser_set", "browser_upload"}:
+            args.setdefault("include_snapshot", True)
         res = await self.mcp.call_tool(name, args)
         raw = res.content[0].text if hasattr(res, "content") else res
         if isinstance(raw, tuple):
