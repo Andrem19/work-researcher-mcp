@@ -290,3 +290,132 @@ async def test_browser_extract_cards_halliburton_next_not_last_and_nes_spa_settl
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_completion_check_matches_cleaned_description_hash(tmp_path: Path) -> None:
+    s = _settings(tmp_path)
+    cv_file = s.cv_dir / "Andrew_Remniow_CV_Engineering_Geology.docx"
+    cv_file.write_bytes(b"placeholder")
+    await db.init_db(s.db_path)
+    async with db.connect(s.db_path) as conn:
+        await conn.execute(
+            """INSERT INTO cvs(id, filename, path, sha256, size, mtime, full_text, text_preview,
+               doc_type, purpose, is_active, indexed_at)
+               VALUES('cv_geo', 'Andrew_Remniow_CV_Engineering_Geology.docx', ?, 'sha_geo', 100, 1.0,
+               'BSc Geology. Field Geologist in UK. Full UK driving licence.',
+               'BSc Geology', 'cv', 'engineering_geology', 1, '2026-12-25T00:00:00+00:00')""",
+            (str(cv_file),),
+        )
+        await conn.commit()
+
+    mcp, _ = create_server(s)
+    # Adzuna-style raw chrome prefix that clean_description() strips before hashing.
+    raw_desc = (
+        "What? Where? Search Create alert Sign in Back to search results "
+        "Geo-Environmental Engineer - Warrington. "
+        "Requirements: BSc in Geology or Earth Sciences, full UK driving licence. "
+        + ("Field investigation, trial pits, soil logging and technical reporting. " * 20)
+    )
+    sub = _payload(await mcp.call_tool("submit_job_observations", {
+        "search_id": "v057_clean_hash",
+        "cv_id": "cv_geo",
+        "role_domain": "engineering_geology",
+        "observations": [{
+            "source": "adzuna",
+            "title": "Geo-Environmental Engineer",
+            "company": "Gattaca",
+            "location": "Warrington, UK",
+            "url": "https://www.adzuna.co.uk/jobs/details/9999999",
+            "description": raw_desc,
+        }],
+    }))
+    jid = sub["items"][0]["job_id"]
+
+    await mcp.call_tool("evaluate_jobs", {
+        "search_id": "v057_clean_hash",
+        "job_ids": [jid],
+        "compact": True,
+    })
+    cc = _payload(await mcp.call_tool("evaluate_jobs", {
+        "search_id": "v057_clean_hash",
+        "job_ids": [jid],
+        "completion_check": True,
+    }))
+    rc = cc["research_completion"]
+    assert rc["status"] == "complete"
+    assert rc["stale_or_wrong_cv_total"] == 0
+    assert rc["evaluated_current"] == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_job_description_handles_large_15kb_page_without_persist_error(tmp_path: Path) -> None:
+    long_body = (
+        "Ground Investigation Engineer - Lancashire, up to £45,000. "
+        "Requirements: BSc in Geology or Geotechnical Engineering, full UK driving licence. "
+        + ("Site investigation, borehole logging, trial pits, factual geotechnical reporting. " * 220)
+    )
+    html_page = f"<!doctype html><html><head><title>GI Engineer</title></head><body><main><div class='job-description'>{long_body}</div></main></body></html>"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = html_page.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        s = _settings(tmp_path)
+        cv_file = s.cv_dir / "Andrew_Remniow_CV_Engineering_Geology.docx"
+        cv_file.write_bytes(b"placeholder")
+        await db.init_db(s.db_path)
+        async with db.connect(s.db_path) as conn:
+            await conn.execute(
+                """INSERT INTO cvs(id, filename, path, sha256, size, mtime, full_text, text_preview,
+                   doc_type, purpose, is_active, indexed_at)
+                   VALUES('cv_geo', 'Andrew_Remniow_CV_Engineering_Geology.docx', ?, 'sha_geo', 100, 1.0,
+                   'BSc Geology. Field Geologist in UK. Full UK driving licence.',
+                   'BSc Geology', 'cv', 'engineering_geology', 1, '2026-12-25T00:00:00+00:00')""",
+                (str(cv_file),),
+            )
+            await conn.commit()
+
+        mcp, _ = create_server(s)
+        sub = _payload(await mcp.call_tool("submit_job_observations", {
+            "search_id": "v057_long_jd",
+            "cv_id": "cv_geo",
+            "role_domain": "engineering_geology",
+            "observations": [{
+                "source": "central-alliance.current-vacancies.com",
+                "title": "Ground Investigation Engineers",
+                "company": "Central Alliance (RSK Group)",
+                "location": "Lancashire, UK",
+                "url": f"http://127.0.0.1:{port}/Jobs/FeedLink/4345442",
+                "description": "Short card snippet",
+            }],
+        }))
+        jid = sub["items"][0]["job_id"]
+        try:
+            res = _payload(await mcp.call_tool("fetch_job_description", {
+                "search_id": "v057_long_jd",
+                "job_ids": [jid],
+            }))
+            assert res["succeeded"] == 1
+            assert res["failed"] == 0
+            item = res["results"][0]
+            assert item["ok"] is True
+            assert item["status"] == "ok"
+            assert item["description_length"] == 8000
+        finally:
+            await mcp.call_tool("browser_close", {})
+    finally:
+        server.shutdown()
+        server.server_close()

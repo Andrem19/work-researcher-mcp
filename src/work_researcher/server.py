@@ -41,6 +41,7 @@ from .config import Settings, ensure_dirs, load_settings, set_active_profile
 from .domain import JobCard, SearchParams
 from .providers import BROWSER_ONLY_NOTES, run_search
 from .ranking import score_job
+from .evaluation import clean_description
 from .textutils import now_iso
 
 INSTRUCTIONS = (
@@ -838,9 +839,9 @@ _EXTRACT_JD_JS = r"""
     title: document.title || '',
     url: location.href,
     selector: bestSel,
-    text: best.slice(0, 10000),
+    text: best.slice(0, 8000),
     full_len: best.length,
-    body_text_sample: ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 2000),
+    body_text_sample: ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 1500),
   };
 }
 """
@@ -2154,11 +2155,13 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             if desc is None:
                 stale.append(jid)
                 continue
-            desc_sha = ev_mod._sha(ev_mod.norm_text(desc))
+            desc_clean = clean_description(desc)
+            desc_sha = ev_mod._sha(ev_mod.norm_text(desc_clean))
+            raw_desc_sha = ev_mod._sha(ev_mod.norm_text(desc))
             current = None
             for er in rows:
                 if (
-                    er.get("desc_sha256") == desc_sha
+                    er.get("desc_sha256") in (desc_sha, raw_desc_sha)
                     and er.get("cv_sha256") == cv_sha
                     and str(er.get("profile_version") or "") == pv
                     and er.get("engine_version") == ev_mod.ENGINE_VERSION
@@ -3259,7 +3262,34 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         async def _process(job: dict[str, Any], eval_res: dict[str, Any]) -> dict[str, Any]:
             jid = job["id"]
             url = job.get("apply_url") or job.get("url")
-            payload = eval_res.get("result") or {}
+            raw_payload = eval_res.get("result") if isinstance(eval_res, dict) else eval_res
+            if isinstance(raw_payload, dict):
+                payload = raw_payload
+            elif isinstance(raw_payload, str):
+                # Defensive fallback if browser_eval capped a huge JSON payload to a string.
+                parsed_str = None
+                try:
+                    parsed_str = json.loads(raw_payload)
+                except (TypeError, ValueError):
+                    parsed_str = None
+                if isinstance(parsed_str, dict):
+                    payload = parsed_str
+                else:
+                    m_txt = re.search(r'"text"\s*:\s*"((?:\\.|[^"\\])*)"', raw_payload)
+                    extracted_txt = raw_payload
+                    if m_txt:
+                        try:
+                            extracted_txt = json.loads('"' + m_txt.group(1) + '"')
+                        except (TypeError, ValueError):
+                            extracted_txt = m_txt.group(1)
+                    payload = {
+                        "text": extracted_txt,
+                        "body_text_sample": extracted_txt[:1500],
+                        "url": eval_res.get("page_url") if isinstance(eval_res, dict) else url,
+                        "selector": "capped_string_fallback",
+                    }
+            else:
+                payload = {}
             raw_desc = (payload.get("text") or "").strip()[:8000]
             body_sample = (payload.get("body_text_sample") or "").lower()
             is_stub = req_mod.is_stub_or_cookie_text(raw_desc)
