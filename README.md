@@ -1,4 +1,4 @@
-# Work Researcher MCP v0.5.5
+# Work Researcher MCP v0.5.6
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -173,6 +173,15 @@ drive_file_id = "1pLauXGAd-Z9SGsacZisp0BXj6qhpaYnJ"
   warning; never delete working files or corrupt the index. A local file that
   is missing/corrupt while Drive is unreachable is marked unavailable and the
   MCP refuses to start/record an application with an unverified CV.
+
+## v0.5.6: Workflow reliability & production acceptance — mandatory evaluation, CV pinning, completeness and Browser Extract Cards
+
+- **Mandatory evaluate_jobs workflow gate:** search/browser results remain preliminary; `evaluate_jobs` is required for every shortlisted Ready/Promising job and persists the Evidence Matrix. `evaluate_jobs(..., completion_check=True)` verifies current evaluations/Evidence Matrix for the pinned CV and returns `research_completion.status=complete|needs_evaluation` with exact next actions; objectively unavailable JDs stay valid `insufficient_evidence` records with reasons. Optional `constraints.preferences.user_ranking_weights` is a secondary ordering only (never changes Candidate Match/Opportunity/practical_group/Hard Block).
+- **Explicit CV/role_domain pinning:** caller-supplied search IDs are deterministic contexts; new browser contexts require explicit `cv_id`+`role_domain` (no silent Engineering Geology fallback; conflicts return `needs_cv_selection`/`cv_pin_conflict`/`domain_pin_conflict`). Existing contexts inherit pins; `start_application` inherits the single pinned CV or requires explicit choice when a job sits in both CV contexts. `sch_3a7486d68cae` was safely corrected to Data Engineering with audit history (no evaluations existed).
+- **Completeness and persistence:** `browser_extract_cards` exposes `next_action` distinguishing card-page offsets from the next site page; all 23/23 cards are read without loss/duplicates. `submit_job_observations` stores `verification_status` and `attractiveness_reasons`; report-only promising findings were recovered/saved into their pinned contexts.
+- **Browser Extract Cards:** Airswift token-aware card containers (footer "View all jobs" excluded; location/contract/date/ID extracted; no invented employer); Rigzone URL numeric ad ID outranks German prose labels (`erenznummer` impossible; `Stellenreferenznummer` parsed as requisition); Workday `remote type On Site` = onsite, Hybrid = hybrid, Remote = remote, no title-word work-mode inference; German `m/w/d` relevance filtering keeps genuine MWD/MLWD cards, including MWD cards that also contain m/w/d.
+- **Production application check:** active CVs/SHA/Drive sync verified; 12 control vacancies evaluated in their pinned contexts (2 with semantic assessments, Evidence Matrix persisted, completion complete); 0 Ready to Apply, 6 Promising — Verification Required (clarify before applying), 1 Hard Block (TotalEnergies MSc requirement), 5 Not Recommended / already applied; no real submissions — `AWAITING_USER_SELECTION`.
+- **Verification:** 279 tests pass on Windows and Linux/WSL; Agent Workspace v3.8.0 pins v0.5.6 + updated Skill + work-researcher Stop-hook reminder; ASUS compatibility prepared (no physical deployment); real data preserved (`data/backups/pre_v056_20261225-150758`, `data/backups/acceptance_v056/`).
 
 ## v0.5.5: Reliability & production acceptance — pagination, Opportunity, extraction, uncertainty
 

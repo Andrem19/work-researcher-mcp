@@ -374,11 +374,13 @@ def domain_track(value: str | None) -> str | None:
 
 def infer_role_domains(text: str | None) -> set[str]:
     """Infer canonical role domains from the user's current request text."""
-    low = (text or "").lower()
+    low = re.sub(r"\s+", " ", (text or "").lower())
     matched: set[str] = set()
     for domain, phrases in INTENT_DOMAIN_TERMS.items():
         for phrase in phrases:
-            if phrase in low:
+            # Word-boundary matching: short tokens like "gis" must not match
+            # inside "geologist", and "etl" must not match inside another word.
+            if re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", low):
                 matched.add(domain)
                 break
     if "geospatial_data_engineering" in matched:

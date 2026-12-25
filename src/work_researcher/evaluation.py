@@ -462,6 +462,9 @@ _SUPPORTED_CONSTRAINT_KEYS = frozenset({
     # Threshold overrides accepted by evaluate_job.
     "excellent_match", "strong_match", "strategic_min_match",
     "strategic_min_opportunity", "low_match_threshold",
+    # Optional user-defined secondary ranking weights, applied ONLY after the
+    # evidence-based Candidate Match / Opportunity Value / hard gates are computed.
+    "user_ranking_weights",
 })
 _PREFERENCE_EFFECTIVE_KEYS = _SUPPORTED_CONSTRAINT_KEYS
 
@@ -3308,6 +3311,162 @@ async def evaluate_job(
         },
     }
     return {"_points": points, "card": card}
+
+
+_USER_WEIGHT_ALIASES = {
+    "qualification": "qualification", "candidate_match": "qualification", "match": "qualification",
+    "financial": "financial", "financial_attractiveness": "financial", "pay": "financial",
+    "career": "career", "career_prospects": "career", "career_potential": "career",
+    "rotation": "rotation", "rotation_living": "rotation", "living": "rotation",
+    "rotation_and_living_conditions": "rotation", "rotation_living_conditions": "rotation",
+    "conditions": "rotation",
+    "visa": "visa", "visa_logistics": "visa", "logistics": "visa",
+}
+_USER_RANKING_NOTE = (
+    "Secondary ordering only, applied AFTER Candidate Match, Opportunity Value, "
+    "Evidence Matrix and hard gates; it never changes scores, verdicts, "
+    "practical_group or a confirmed Hard Block exclusion."
+)
+
+
+def compute_user_ranking(cards: list[dict[str, Any]], raw_weights: Any) -> dict[str, Any] | None:
+    """Apply optional user weights as a secondary ranking over already evaluated cards.
+
+    Components are read from evidence-backed fields (no new scoring system):
+    qualification = Candidate Match (preliminary midpoint when only a range exists);
+    financial = confirmed pay/benefits opportunity components;
+    career = confirmed career opportunity component;
+    rotation = confirmed arrangement component;
+    visa_logistics = confirmed location/logistics component.
+    Hard-blocked and not_recommended cards are never promoted; the function does
+    not mutate any card. Unknown components reduce coverage_pct and are omitted
+    from the weighted average rather than treated as zero.
+    """
+    if raw_weights is None:
+        return None
+    if isinstance(raw_weights, str):
+        try:
+            parsed = json.loads(raw_weights)
+        except Exception:  # noqa: BLE001
+            parsed = None
+        raw_weights = parsed
+    if not isinstance(raw_weights, dict) or not raw_weights:
+        return {
+            "weights": {}, "invalid_keys": [],
+            "error": "user_ranking_weights must be an object with positive weights for "
+                     "qualification/financial/career/rotation/visa",
+            "order": [], "note": _USER_RANKING_NOTE,
+        }
+    weights: dict[str, float] = {}
+    invalid: list[str] = []
+    for raw_key, raw_val in raw_weights.items():
+        key = _USER_WEIGHT_ALIASES.get(str(raw_key or "").strip().lower().replace("-", "_").replace(" ", "_"))
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            val = -1.0
+        if not key or val < 0:
+            invalid.append(str(raw_key))
+            continue
+        weights[key] = weights.get(key, 0.0) + val
+    total_weight = sum(weights.values())
+    if total_weight <= 0:
+        return {
+            "weights": {}, "invalid_keys": invalid,
+            "error": "user_ranking_weights requires at least one positive weight",
+            "order": [], "note": _USER_RANKING_NOTE,
+        }
+    norm = {k: round(v * 100.0 / total_weight, 1) for k, v in weights.items()}
+    order: list[dict[str, Any]] = []
+    excluded_hard_blocks: list[str] = []
+    for card in cards:
+        if not isinstance(card, dict):
+            continue
+        m = card.get("match") or {}
+        jid = str(card.get("job_id") or "")
+        if bool(m.get("hard_block") or card.get("hard_block")):
+            excluded_hard_blocks.append(jid)
+            continue
+        comps = m.get("opportunity_components") or {}
+        def _known_rating(name: str) -> float | None:
+            comp = comps.get(name) if isinstance(comps, dict) else None
+            if isinstance(comp, dict) and comp.get("known") and comp.get("rating") is not None:
+                try:
+                    return float(comp["rating"])
+                except (TypeError, ValueError):
+                    return None
+            return None
+        pay = _known_rating("pay")
+        benefits = _known_rating("benefits")
+        fin_parts = []
+        if pay is not None:
+            fin_parts.append((pay, 30.0))
+        if benefits is not None:
+            fin_parts.append((benefits, 10.0))
+        financial = (
+            sum(r * w for r, w in fin_parts) / sum(w for _, w in fin_parts)
+            if fin_parts else None
+        )
+        qual = card.get("candidate_match")
+        preliminary = False
+        if qual is None:
+            rng = card.get("preliminary_match_range") or m.get("preliminary_match_range")
+            if isinstance(rng, (list, tuple)) and len(rng) == 2:
+                try:
+                    qual = (float(rng[0]) + float(rng[1])) / 2.0
+                    preliminary = True
+                except (TypeError, ValueError):
+                    qual = None
+        values = {
+            "qualification": float(qual) if qual is not None else None,
+            "financial": financial,
+            "career": _known_rating("career"),
+            "rotation": _known_rating("arrangement"),
+            "visa": _known_rating("location"),
+        }
+        known_weight = sum(norm[k] for k, v in values.items() if v is not None and k in norm)
+        if known_weight <= 0:
+            continue
+        score = sum(norm[k] * v for k, v in values.items() if v is not None and k in norm) / known_weight
+        coverage = round(known_weight, 1)
+        pg = str(card.get("practical_group") or "not_recommended")
+        eligible = card.get("group") != "excluded" and pg in (
+            "recommended", "promising_verification_required",
+        ) and coverage >= 70.0
+        order.append({
+            "job_id": jid,
+            "title": card.get("title"),
+            "company": card.get("company"),
+            "user_weighted_score": round(score, 1),
+            "coverage_pct": coverage,
+            "preliminary_qualification": preliminary,
+            "eligible_secondary_ranking": eligible,
+            "practical_group": pg,
+            "candidate_match": card.get("candidate_match"),
+            "opportunity_confirmed": card.get("opportunity_confirmed", card.get("opportunity_value")),
+            "opportunity_potential": card.get("opportunity_potential"),
+            "components": {k: (round(v, 1) if v is not None else None) for k, v in values.items()},
+        })
+    order.sort(key=lambda x: (
+        0 if x["eligible_secondary_ranking"] else 1,
+        -float(x["user_weighted_score"]),
+        -float(x["coverage_pct"]),
+        x["job_id"],
+    ))
+    rank = 0
+    for item in order:
+        if item["eligible_secondary_ranking"]:
+            rank += 1
+            item["secondary_rank"] = rank
+        else:
+            item["secondary_rank"] = None
+    return {
+        "weights": norm,
+        "invalid_keys": invalid,
+        "order": order,
+        "excluded_hard_blocks": excluded_hard_blocks,
+        "note": _USER_RANKING_NOTE,
+    }
 
 
 def rank_and_group(evaluated: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:

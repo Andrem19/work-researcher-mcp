@@ -123,6 +123,27 @@ class ObservationIn(BaseModel):
     requisition_id: str | None = None
     observed_at: datetime | None = None
     discovered_via: str | None = None
+    verification_status: str | None = None
+    attractiveness_reasons: list[str] | None = None
+
+    @field_validator("attractiveness_reasons", mode="before")
+    @classmethod
+    def _canonical_reasons(cls, value: Any) -> list[str] | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return [x.strip() for x in re.split(r"[;\n]+", value) if x.strip()][:10]
+        if isinstance(value, (list, tuple)):
+            return [str(x).strip() for x in value if str(x).strip()][:10]
+        raise ValueError("attractiveness_reasons must be a list of strings or a ';'-separated string")
+
+    @field_validator("verification_status")
+    @classmethod
+    def _canonical_verification_status(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        raw = str(value).strip().lower().replace(" ", "_").replace("-", "_")
+        return raw[:60] or None
 
     @model_validator(mode="before")
     @classmethod

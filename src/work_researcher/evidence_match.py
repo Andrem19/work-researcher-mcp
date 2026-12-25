@@ -17,7 +17,7 @@ import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
-ENGINE_VERSION = "evidence-match-v0.5.5"
+ENGINE_VERSION = "evidence-match-v0.5.6"
 PROFILE_PARSER_VERSION = "1"
 
 STATUSES = (

@@ -21,7 +21,7 @@ import httpx
 
 from .config import Settings
 
-UA = "work-researcher-mcp/0.5.5 (job-search agent; contact via config)"
+UA = "work-researcher-mcp/0.5.6 (job-search agent; contact via config)"
 
 # Strong remote markers (not bare "work from home" buried in benefits).
 FULL_REMOTE_PAT = re.compile(

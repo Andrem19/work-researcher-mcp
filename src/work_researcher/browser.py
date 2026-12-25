@@ -1159,22 +1159,33 @@ _EXTRACT_CARDS_JS = r"""
     let reqId = attrOf(card, a, [
       'data-requisition-id', 'data-req-id', 'data-requisition', 'data-requisitionid',
     ]);
-    const idTexts = [];
+    const domLabelTexts = [];
     for (const sel of [
       '[class*="job-id" i]', '[data-testid*="job-id" i]',
       '[class*="requisition" i]', '[data-testid*="requisition" i]',
       '[data-automation-id*="requisition" i]', '[data-automation-id*="jobPostingId" i]',
     ]) {
       const t = textOf(pick(card, sel), 120);
-      if (t) idTexts.push(t);
+      if (t) domLabelTexts.push(t);
     }
-    if (rawText) idTexts.push(clean(rawText, 900));
-    for (const t of idTexts) {
-      let m = t.match(/(?:job\s*id|job\s*ref(?:erence)?|posting\s*id|vacancy\s*id|reference|ref)\s*[:#\-]?\s*([A-Za-z0-9][A-Za-z0-9_\/\-]{1,40})/i);
-      if (m && !sourceId && !/requisition/i.test(m[0])) sourceId = m[1];
-      m = t.match(/(?:job\s+)?requisition(?:\s*(?:id|number|no\.?))?\s*[:#\-]?\s*([A-Za-z0-9][A-Za-z0-9_\/\-]{1,40})/i);
-      if (m && !reqId) reqId = m[1];
-    }
+    const applyLabels = (t) => {
+      // Strong labels may omit the colon; ambiguous "ref/reference" require an
+      // explicit separator and a full word boundary so prose fragments never match.
+      let m = t.match(/(?:^|[^A-Za-z])(?:job\s*id|posting\s*id|vacancy\s*id)(?![A-Za-z])\s*(?:[:#\-]\s*|\s+)([A-Za-z0-9][A-Za-z0-9_\/\-]{1,40})/i);
+      if (!m) m = t.match(/(?:^|[^A-Za-z])(?:reference|ref)(?![A-Za-z])\s*[:#\-]\s*([A-Za-z0-9][A-Za-z0-9_\/\-]{1,40})/i);
+      if (m && !sourceId) sourceId = clean(m[1], 60);
+      let m2 = t.match(/(?:^|[^A-Za-z])(?:job\s+)?requisition(?:\s*(?:id|number|no\.?))?(?![A-Za-z])\s*[:#\-]?\s*([A-Za-z0-9][A-Za-z0-9_\/\-]{1,40})/i);
+      if (m2 && !reqId) reqId = clean(m2[1], 60);
+      if (!reqId) {
+        const m3 = t.match(/(?:^|[^A-Za-z])(?:stellen)?referenz(?:nummer)?(?![A-Za-z])\s*[:#\-]\s*(\d{3,})/i);
+        if (m3) reqId = clean(m3[1], 60);
+      }
+    };
+    // Explicit DOM label elements outrank URL-derived fallbacks (e.g. Job ID: JOB-778).
+    for (const t of domLabelTexts) applyLabels(t);
+    // URL/path IDs come FIRST for known boards/ATS: a canonical numeric ID in
+    // the URL must outrank ambiguous label fragments in German prose
+    // ("Stellenreferenznummer: ..." previously yielded source_job_id="erenznummer").
     try {
       const u = new URL(href);
       const host = u.hostname.toLowerCase();
@@ -1189,7 +1200,7 @@ _EXTRACT_CARDS_JS = r"""
       }
       // Path-based IDs only for known job boards/ATS; a generic site's
       // /jobs/778899 path is NOT assumed to be a source job ID (unknown stays unknown).
-      const knownPathHost = /(?:^|\.)(?:reed\.co\.uk|linkedin\.com|myworkdayjobs\.com|smartrecruiters\.com|cv-library\.co\.uk|totaljobs\.com|rigzone\.com|lever\.co|ashbyhq\.com|greenhouse\.io|eploy\.net|halliburton\.com|bakerhughes\.com|slb\.com|successfactors\.[a-z.]+)$/.test(host);
+      const knownPathHost = /(?:^|\.)(?:reed\.co\.uk|linkedin\.com|myworkdayjobs\.com|smartrecruiters\.com|cv-library\.co\.uk|totaljobs\.com|rigzone\.com|lever\.co|ashbyhq\.com|greenhouse\.io|eploy\.net|halliburton\.com|bakerhughes\.com|slb\.com|airswift\.com|successfactors\.[a-z.]+)$/.test(host);
       if (knownPathHost) {
         const segs = u.pathname.split('/').filter(Boolean);
         for (let i = segs.length - 1; i >= 0; i--) {
@@ -1206,6 +1217,11 @@ _EXTRACT_CARDS_JS = r"""
           if (mnum && !sourceId && /(?:rigzone|totaljobs|cv-library|halliburton|bakerhughes|reed|linkedin)\./.test(host)) {
             sourceId = clean(mnum[1], 60);
           }
+          // Airswift job cards: /jobs/<slug>-<numeric-id>
+          if (/(?:^|\.)airswift\.com$/.test(host) && !sourceId) {
+            const mtail = s.match(/-(\d{4,})$/);
+            if (mtail) sourceId = clean(mtail[1], 60);
+          }
           if (/^\d{4,}$/.test(s) && !sourceId) sourceId = clean(s, 60);
           if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s) && !sourceId) {
             sourceId = clean(s, 60);
@@ -1213,6 +1229,8 @@ _EXTRACT_CARDS_JS = r"""
         }
       }
     } catch (e) {}
+    // Free-text labels are a last-resort fallback after URL/attribute IDs.
+    if (rawText) applyLabels(clean(rawText, 900));
     return {source_job_id: sourceId || null, requisition_id: reqId || null};
   };
   const extractLabeledValue = (text, labels) => {
@@ -1239,7 +1257,7 @@ _EXTRACT_CARDS_JS = r"""
     if (/\bremote\b|work\s+from\s+home|\bwfh\b|telecommute/.test(s)) add('remote');
     if (/\bon[- ]?site\b|\bonsite\b|office[- ]based|in[- ]office|\bsite[- ]based\b/.test(s)) add('onsite');
     if (/\boffshore\b/.test(s)) add('offshore');
-    if (/\bonshore\b|field[- ]based|\bfield\s+(?:role|position|work|based|geologist|engineer|technician)\b/.test(s)) add('field');
+    if (/\bonshore\b|field[- ]based/.test(s)) add('field');
     const rotation = /(?:^|[^a-z])(fifo|fly[-\s]?in[-\s]?fly[-\s]?out)(?:[^a-z]|$)/.test(s) ? 'fifo'
       : /\bresidential\b|\blocal resident\b|\bno rotation\b/.test(s) ? 'residential'
       : /\b(?:rotational|rotation|rota)\b|\b\d{1,2}\s*\/\s*\d{1,2}\b|\b\d{1,2}\s*(?:weeks?|days?)\s+on\b/.test(s) ? 'rotation'
@@ -1270,7 +1288,7 @@ _EXTRACT_CARDS_JS = r"""
       if (/\b(?:fully\s+remote|remote\s+(?:[a-z][a-z/-]*\s+){0,3}(?:role|position|job|opportunity|working|work)\b|work(?:ing)?\s+(?:fully\s+)?remote\b|work\s+from\s+home)\b|(?:^|[-–|,]\s*)remote\b/i.test(cleaned)) add('remote');
       if (/\bon[- ]?site\s+(?:role|position|work|based)\b|\bonsite\b|\bsite[- ]based\b|\boffice[- ]based\b|\bin[- ]office\b|(?:^|[-–|,]\s*)on[- ]?site\b/i.test(cleaned)) add('onsite');
       if (/\boffshore\b[^.]{0,45}\b(?:role|rotation|work|survey|geologist|engineer|technician|geotechnical|operations?)\b|\bwork(?:ing)?\s+offshore\b/i.test(cleaned)) add('offshore');
-      if (/\bfield[- ]based\b|\bfield\s+(?:role|position|geologist|engineer|technician)\b|\bonshore\b/i.test(cleaned)) add('field');
+      if (/\bfield[- ]based\b|\bonshore\b/i.test(cleaned)) add('field');
       const rot = /(?:^|[^a-z])(fifo|fly[-\s]?in[-\s]?fly[-\s]?out)(?:[^a-z]|$)/i.test(cleaned) ? 'fifo'
         : /\bresidential\b|\blocal resident\b|\bno rotation\b/i.test(cleaned) ? 'residential'
         : /\b(?:rotational\s+(?:schedule|work|basis|roster)|rotation\s+schedule|field\s+rotations?)\b/i.test(cleaned) ? 'rotation'
@@ -1370,13 +1388,17 @@ _EXTRACT_CARDS_JS = r"""
     + '[class*="vacancy-card" i],[class*="search-result" i],[class*="result-card" i],'
     + 'article,li,[role="listitem"]';
   const cardContainers = strongCardSel;
-  const strongCardLike = (el) => !!el && (
-    el.hasAttribute('data-job-id') || el.hasAttribute('data-jobkey') || el.hasAttribute('data-jk')
-    || el.hasAttribute('data-requisition-id')
-    || /job[-_ ]?(card|result|listing|item)|vacancy-card|search-result|result-card/i.test(
-      (el.getAttribute('class') || '') + ' ' + (el.getAttribute('data-qa') || '')
-      + ' ' + (el.getAttribute('data-testid') || ''))
-  );
+  const strongCardLike = (el) => {
+    if (!el) return false;
+    if (el.hasAttribute('data-job-id') || el.hasAttribute('data-jobkey') || el.hasAttribute('data-jk')
+        || el.hasAttribute('data-requisition-id')) return true;
+    const cls = ' ' + [el.getAttribute('class') || '', el.getAttribute('data-qa') || '',
+      el.getAttribute('data-testid') || ''].join(' ') + ' ';
+    // Token-aware: c-card-job-item matches, but BEM children such as
+    // c-card-job-item__title and c-footer__job-item do NOT (so Airswift's
+    // article is the card container, never only its title paragraph/footer).
+    return /(?:^|[\s-])(?:job[-_ ]?(?:card|item|result|listing)|vacancy-card|search-result|result-card)(?=$|\s)/i.test(cls);
+  };
   const metaSignal = (el) => !!el && !!el.querySelector && !!el.querySelector(
     '[data-company],[data-location],[data-salary],[itemprop="hiringOrganization"],'
     + '[class*="company" i],[class*="employer" i],[class*="location" i],[class*="salary" i],'
@@ -1403,6 +1425,11 @@ _EXTRACT_CARDS_JS = r"""
     if (/\/account\/|shortlisted|saved-jobs|job-alerts|applied-jobs|\/login|\/sign-?in|\/register|\/help\b|\/privacy|\/cookies|\/terms\b|\/blog\b/.test(path)) return false;
     if (/(?:keywords|locationname|search|query)=\w/i.test(searchLow) && !urlHasStrongId(u)) return false;
     if (/\/jobs\/search\b|\/search\/jobs\b/.test(path)) return false;
+    // Listing roots ("View all jobs", "Find jobs") are navigation, never a vacancy.
+    if (/^\/(?:jobs?|careers?|vacanc(?:y|ies)|search|positions?|openings?)\/?$/i.test(path)) return false;
+    if (/(?:^|\.)airswift\.com$/.test(host)) {
+      return /^\/jobs\/[a-z0-9][a-z0-9._-]*-\d{4,}\/?$/i.test(path);
+    }
     // Reed: real cards are /jobs/<slug>/<numeric-id>; category/search pages end -jobs.
     if (/(?:^|\.)reed\.co\.uk$/.test(host)) {
       return /\/jobs\/[^/]+\/\d{3,}(?:\/|$)/.test(path) && !/\/account\//.test(path);
@@ -1441,6 +1468,10 @@ _EXTRACT_CARDS_JS = r"""
       if (seenAnchors.has(a)) continue;
       seenAnchors.add(a);
       if (!visible(a)) continue;
+      // Footer/nav/sidebar links are site chrome, never job cards (Airswift
+      // "View all jobs", category links, legal links, etc.).
+      if (a.closest('footer,nav,aside,[role="navigation"],[role="contentinfo"]')) continue;
+      if (a.closest('header') && !a.closest('main')) continue;
       const rawHref = a.getAttribute('href') || '';
       if (!rawHref || /^(#|javascript:|mailto:|tel:)/i.test(rawHref)) continue;
       const href = canonical(rawHref);
@@ -1455,11 +1486,14 @@ _EXTRACT_CARDS_JS = r"""
         let cur = card || a.parentElement || a;
         let steps = 0;
         let found = null;
-        while (cur && steps < 5 && cur !== document.body) {
-          if (strongCardLike(cur) || metaSignal(cur)) { found = cur; break; }
+        let metaFound = null;
+        while (cur && steps < 6 && cur !== document.body) {
+          if (strongCardLike(cur)) { found = cur; break; }
+          if (!metaFound && metaSignal(cur)) metaFound = cur;
           cur = cur.parentElement;
           steps += 1;
         }
+        if (!found) found = metaFound;
         if (found) { card = found; strongLike = strongCardLike(card); }
       }
       const cardJobLike = strongLike;
@@ -1468,6 +1502,8 @@ _EXTRACT_CARDS_JS = r"""
         || a.getAttribute('title') || '', 160)
         || textOf(pick(card, 'h1,h2,h3,h4'), 160);
       if (!title || title.length < 2) continue;
+      if (/^(?:view\s+all|find|browse|search|see\s+all|all)\s+(?:jobs?|vacancies|positions|openings)|^jobs?\s+in\s+/i.test(title)
+          && !/\d{4,}/.test(href)) continue;
       const container = card || a.parentElement || a;
       let company = fieldText(container, [
         '[data-company]', '[itemprop="hiringOrganization"]', '[class*="company" i]',
@@ -1498,6 +1534,13 @@ _EXTRACT_CARDS_JS = r"""
           /(?:posted|date posted|published)\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9 ,\/\-]{2,40})/i);
         if (m) posted = clean(m[1], 60);
       }
+      try {
+        const hostLow = new URL(href).hostname.toLowerCase();
+        if (!posted && /(?:^|\.)airswift\.com$/.test(hostLow)) {
+          const dEl = pick(container, '.c-card-job-item__top-cell--right');
+          if (dEl) posted = clean(dEl.innerText || dEl.textContent || '', 60) || null;
+        }
+      } catch (e) {}
       const rawText = textOf(container, 1600);
       const portalMeta = parsePortalMeta(container, rawText, href, frameId, title);
       company = company || portalMeta.company || null;
@@ -3285,6 +3328,38 @@ class BrowserSession:
                 card["shadow_path"] = list(c["shadow_path"])
             deduped.append(card)
 
+        # Search-relevance layer for an explicit page query (e.g. Rigzone ?sk=MWD):
+        # m/w/d is stripped by term_coverage, so German gender-marker adverts with no
+        # real MWD context are not presented as matching results. Genuine cards that
+        # contain both MWD and m/w/d keep their positive relevance and are never
+        # dropped merely for the gender marker. Zero-relevance cards are hidden only
+        # when at least one positive match exists on the page; the count is reported.
+        from urllib.parse import parse_qs, urlparse
+        from .textutils import query_terms, term_coverage
+
+        page_query = ""
+        try:
+            qs = parse_qs(urlparse(main_url).query)
+            for qk in ("sk", "search", "q", "query", "keywords", "keyword", "searchTerm", "term"):
+                vals = qs.get(qk)
+                if vals and str(vals[0]).strip():
+                    page_query = str(vals[0]).strip()
+                    break
+        except Exception:  # noqa: BLE001
+            page_query = ""
+        relevance_filtered = 0
+        if page_query and deduped:
+            rel_terms = query_terms(page_query)
+            if rel_terms:
+                scored: list[tuple[float, dict[str, Any]]] = []
+                for c in deduped:
+                    hay = f"{c.get('title') or ''} {str(c.get('snippet') or '')[:160]}"
+                    scored.append((round(term_coverage(rel_terms, hay), 2), c))
+                if any(score > 0 for score, _ in scored):
+                    kept = [c for score, c in scored if score > 0]
+                    relevance_filtered = len(deduped) - len(kept)
+                    deduped = kept
+
         kw = str(keyword_filter).strip().lower() if keyword_filter else ""
         warnings: list[str] = []
         if kw:
@@ -3327,9 +3402,11 @@ class BrowserSession:
             "inaccessible_frames": inaccessible,
             "warnings": warnings,
             "detail_hint": (
-                "Use cards[].href with browser_open; pagination.next_url (or next ref for a "
-                "button) continues pages; keyword_filter/offset/limit narrow results."
+                "Cards are preliminary. Follow next_action: finish this card page "
+                "(offset/next_offset) before the next site page; use browser_open on cards[].href."
             ),
+            **({"query": page_query} if page_query else {}),
+            **({"query_relevance_filtered": relevance_filtered} if relevance_filtered else {}),
         }
         window = filtered[offset: offset + limit]
         visible: list[dict[str, Any]] = []
@@ -3427,12 +3504,39 @@ class BrowserSession:
         out["next_offset"] = nxt
         out["truncated_by_budget"] = bool(broke)
         out["page_limited_by_budget"] = bool(broke)
+        pag_out = out.get("pagination") or {}
+        if out["has_more"]:
+            args = {"offset": nxt, "limit": limit}
+            if keyword_filter:
+                args["keyword_filter"] = keyword_filter
+            out["next_action"] = {
+                "tool": "browser_extract_cards",
+                "arguments": args,
+                "reason": "current card page still has more cards; read until has_more=false before moving to the next site page",
+            }
+        elif pag_out.get("found") and not pag_out.get("disabled"):
+            if pag_out.get("next_url"):
+                out["next_action"] = {
+                    "tool": "browser_open",
+                    "arguments": {"url": pag_out.get("next_url")},
+                    "reason": "all cards on this page read; open the next site page and call browser_extract_cards",
+                }
+            elif pag_out.get("ref") is not None:
+                out["next_action"] = {
+                    "tool": "browser_click",
+                    "arguments": {"ref": pag_out.get("ref")},
+                    "reason": "all cards on this page read; click the next site page and call browser_extract_cards",
+                }
+            else:
+                out["next_action"] = None
+        else:
+            out["next_action"] = None
         while _compact_json_bytes(out) > EXTRACT_CARDS_MAX_BYTES and out["warnings"]:
             out["warnings"] = out["warnings"][:-1]
         while _compact_json_bytes(out) > EXTRACT_CARDS_MAX_BYTES and out["inaccessible_frames"]:
             out["inaccessible_frames"] = out["inaccessible_frames"][:-1]
         if _compact_json_bytes(out) > EXTRACT_CARDS_MAX_BYTES:
-            for key in ("detail_hint", "warnings", "inaccessible_frames"):
+            for key in ("detail_hint", "next_action", "warnings", "inaccessible_frames"):
                 out.pop(key, None)
                 if _compact_json_bytes(out) <= EXTRACT_CARDS_MAX_BYTES:
                     break

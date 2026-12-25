@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -77,6 +78,15 @@ INSTRUCTIONS = (
     "pass structured arguments as JSON objects/arrays (never JSON strings). State persists after compaction: reuse search_id / "
     "cv_pinning / coverage / list_stored_jobs; retry a failed operation at most once with a different approach, "
     "then report an honest blocker.\n"
+    "V0.5.6 WORKFLOW (MANDATORY): search_jobs/browser_extract_cards/submit_job_observations are PRELIMINARY only. "
+    "Pin explicit cv_id+role_domain on the first search_jobs and every NEW browser context; an existing search_id inherits its stored CV/domain and rejects conflicts "
+    "(needs_cv_selection/cv_pin_conflict/domain_pin_conflict; NEVER silent Engineering Geology fallback). "
+    "Before presenting ANY Ready to Apply / Promising — Verification Required job, or applying user weights, call evaluate_jobs(search_id=..., job_ids=[...]) and persist the Evidence Matrix; "
+    "user weights go to constraints.preferences.user_ranking_weights as a SECONDARY order only and never override Hard Block/Candidate Match/Opportunity. "
+    "FINAL GATE: evaluate_jobs(search_id=..., job_ids=[shortlist], completion_check=True) MUST return research_completion.status='complete'. "
+    "Report six sections: Ready to Apply | Promising — Verification Required | Already Applied | Talent Pools | Future Career Targets | Not Recommended + source coverage. "
+    "For browser_extract_cards follow next_action: read current card pages (offset/next_offset until has_more=false) BEFORE the next site page, and save every promising finding via submit_job_observations. "
+    "Browser cards: footer/nav links are excluded, Rigzone URL numeric ID outranks German prose labels, Workday labelled 'remote type On Site'=onsite; German m/w/d is stripped at search-relevance level without deleting genuine MWD cards. "
     "V0.5.5 ACCURACY: pagination always returns records first (diagnostics are trimmed/omitted with explicit markers; empty or non-advancing pages are impossible); search responses expose overall_total vs scope_total. "
     "Opportunity Value exposes opportunity_confirmed, opportunity_potential and opportunity_confidence plus practical_group: recommended | promising_verification_required | not_recommended; "
     "promising is NEVER ready to apply and needs clarification. Partial/short JDs return match_status=preliminary_match with preliminary_match_range and candidate_match=null (never false precision); "
@@ -1135,12 +1145,26 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         pinned_purpose = (
             cv_mod.normalize_domain(selected_cvs[0].get("purpose")) if selected_cvs else None
         )
-        inferred_domains = sorted(cv_mod.infer_role_domains(params.query))
-        pinned_domain = requested_domain or (inferred_domains[0] if inferred_domains else pinned_purpose)
+        # A pinned CV/context never gets its role_domain re-inferred from query
+        # text (v0.5.6: prevented a Data CV/context being silently labelled geology).
+        pinned_track = cv_mod.domain_track(pinned_purpose) if pinned_purpose else None
+        requested_track = cv_mod.domain_track(requested_domain) if requested_domain else None
+        pinned_domain = (
+            (requested_track or pinned_track or requested_domain)
+            if effective_cv_id or pinned_track
+            else None
+        )
         if params.cv_id is None and pinned_cv_id:
             params.cv_id = pinned_cv_id
-        if params.role_domain is None:
+        if params.role_domain is None and pinned_domain:
             params.role_domain = pinned_domain
+        pinned_sha = None
+        if pinned_cv_id:
+            cur_sha = await conn.execute("SELECT sha256 FROM cvs WHERE id=?", (pinned_cv_id,))
+            r_sha = await cur_sha.fetchone()
+            pinned_sha = (r_sha["sha256"] if r_sha else None) or hashlib.sha256(
+                cv_text.encode("utf-8")
+            ).hexdigest()
         cv_pinning = {
             "cv_id": pinned_cv_id,
             "filename": selected_cvs[0]["filename"] if selected_cvs else None,
@@ -1150,6 +1174,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "match_reason": cv_pick_reason,
             "mode": "explicit" if effective_cv_id else "auto_domain",
             "pinned_for_search_id": True,
+            "cv_sha256": pinned_sha,
             "note": "CV and role domain stay fixed for this search_id; use a separate search_id/authored profile for an adjacent role",
         }
 
@@ -1378,10 +1403,15 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         run_id = search_id
         old_search_job_ids: set[str] = set()
         existing_run_before = False
+        requested_new_run_id: str | None = None
         if run_id:
             cur = await conn.execute("SELECT id, stats FROM searches WHERE id=?", (run_id,))
             srow = await cur.fetchone()
             if srow is None:
+                # v0.5.6: an explicitly supplied NEW search_id is persisted as-is
+                # (deterministic context); only syntactically invalid IDs fall back.
+                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,63}", str(run_id)):
+                    requested_new_run_id = str(run_id)
                 run_id = None
             else:
                 existing_run_before = True
@@ -1390,7 +1420,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 )
                 old_search_job_ids = {str(r[0]) for r in await idcur.fetchall()}
         if run_id is None:
-            run_id = db.new_id("sch")
+            run_id = requested_new_run_id or db.new_id("sch")
             stats = {
                 "providers": {r["provider"]: r for r in (source_reports or [])},
                 "coverage": [{
@@ -1744,9 +1774,14 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "applicant_configured": bool(settings.applicant.get("full_name")),
             "workflow_next_step": (
                 "1) list_cvs() & read matching CV via list_cvs(cv_id=..., include_text=true); "
-                "2) run search_jobs(context_window=...) for built-in sources; "
-                "3) run browser pass on applicable browser sources & save via submit_job_observations(search_id=...); "
-                "4) verify finalists with fetch_job_description (batches of 2-3)."
+                "2) pin cv_id/role_domain on the first search_jobs and every NEW browser context; "
+                "existing search_id contexts keep their pinned cv_id/role_domain (never silently re-pick); "
+                "3) run search_jobs + browser pass and save findings via submit_job_observations; "
+                "4) verify finalists with fetch_job_description (batches of 2-3); "
+                "5) MANDATORY: evaluate shortlisted jobs with evaluate_jobs(search_id=..., job_ids=[...], "
+                "assessments=... for semantic Evidence Matrix); user weights are secondary ranking only; "
+                "6) final gate: evaluate_jobs(search_id=..., job_ids=[shortlist], completion_check=True) "
+                "must return status='complete' before presenting Ready to Apply/Promising."
             ),
         }
 
@@ -1872,6 +1907,323 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         if not isinstance(policy, dict) or policy.get("profile") not in {"compact", "balanced", "wide"}:
             return None
         return _resolve_response_policy(policy["profile"], policy.get("context_window"), policy.get("page_limit"))
+
+    async def _resolve_cv_pin(
+        conn,
+        *,
+        cv_id: str | None = None,
+        role_domain: str | None = None,
+        query_text: str = "",
+        require_explicit: bool = False,
+    ) -> tuple[str | None, str | None, dict[str, Any] | None]:
+        """Resolve/validate (cv_id, canonical role_domain) for a new context.
+
+        Never silently falls back to Engineering Geology when the direction is
+        ambiguous. Explicit cv_id+role_domain must agree on the same canonical track.
+        Returns (cv_id, role_domain, error_payload).
+        """
+        from . import cvmanager as cv_mod
+
+        async def _active_cv_choices() -> list[dict[str, Any]]:
+            cur = await conn.execute(
+                "SELECT id, filename, purpose FROM cvs WHERE COALESCE(doc_type,'cv')='cv' "
+                "AND COALESCE(is_active,1)=1 ORDER BY filename"
+            )
+            out = []
+            for r in await cur.fetchall():
+                track = cv_mod.domain_track(cv_mod.normalize_domain(r["purpose"]))
+                if track in cv_mod.CANONICAL_CV_TRACKS:
+                    out.append({
+                        "cv_id": r["id"], "filename": r["filename"],
+                        "purpose": r["purpose"], "purpose_norm": cv_mod.normalize_domain(r["purpose"]),
+                        "role_domain": track,
+                    })
+            return out
+
+        req_domain = cv_mod.normalize_domain(role_domain)
+        req_track = cv_mod.domain_track(req_domain) if req_domain else None
+        if req_domain and not req_track:
+            return None, None, _error_payload(
+                "unknown_role_domain",
+                f"unknown role_domain {role_domain!r}; expected engineering_geology or data_engineering",
+                next_action="pass role_domain='engineering_geology' or 'data_engineering'",
+            )
+        choices = await _active_cv_choices()
+        if cv_id:
+            doc = await db.get_cv(conn, cv_id)
+            if not doc:
+                return None, None, _error_payload(
+                    "unknown_cv_id", f"unknown cv_id {cv_id}",
+                    next_action="call list_cvs() and pass one of the two active canonical CVs",
+                )
+            if (doc.get("doc_type") or "cv") != "cv":
+                return None, None, _error_payload(
+                    "not_a_cv", f"document {doc['filename']} is '{doc.get('doc_type')}', not a CV",
+                    next_action="choose a confirmed doc_type='cv' document via list_cvs()",
+                )
+            if int(doc.get("is_active") if doc.get("is_active") is not None else 1) != 1:
+                return None, None, _error_payload(
+                    "inactive_cv_id",
+                    f"CV {doc['filename']} is archived/inactive and cannot be used for new work",
+                    next_action="call list_cvs() and use one of the two active canonical CVs",
+                )
+            doc_track = cv_mod.domain_track(cv_mod.normalize_domain(doc.get("purpose")))
+            if req_track and doc_track and req_track != doc_track:
+                return None, None, _error_payload(
+                    "cv_domain_conflict",
+                    f"cv_id {cv_id} belongs to {doc_track}, but role_domain={role_domain!r} is {req_track}; "
+                    "refusing to mix CVs",
+                    next_action="pass a matching cv_id and role_domain (or start a separate context for the other track)",
+                    cv_id=cv_id, cv_track=doc_track, requested_role_domain=req_domain,
+                    requested_track=req_track,
+                )
+            resolved_domain = req_domain if req_track and (doc_track in (None, req_track)) else doc_track
+            return cv_id, resolved_domain, None
+        if req_domain:
+            matches = [c for c in choices if c["role_domain"] == req_track]
+            # Prefer the exact canonical track purpose over a legacy mapped purpose.
+            exact = [c for c in matches if c.get("purpose_norm") == req_track]
+            match = (exact or matches or [None])[0]
+            if not match:
+                return None, None, _error_payload(
+                    "no_cv_for_domain",
+                    f"no active canonical CV found for role_domain {role_domain!r}",
+                    next_action="call list_cvs() and sync/index the canonical CVs",
+                    cv_choices=choices,
+                )
+            return match["cv_id"], req_track, None
+        if not choices and not require_explicit:
+            # Legacy/test profiles without any active canonical CV keep the old
+            # empty-CV path; real profiles have the two canonical CVs above.
+            return None, None, None
+        if len(choices) == 1 and not require_explicit:
+            return choices[0]["cv_id"], choices[0]["role_domain"], None
+        if require_explicit:
+            missing = ["cv_id", "role_domain"]
+            return None, None, _error_payload(
+                "needs_cv_selection",
+                "a NEW browser-observation context requires explicit cv_id and role_domain; "
+                "refusing implicit Engineering Geology fallback",
+                next_action=(
+                    "call list_cvs(), choose the correct active canonical CV, then pass "
+                    "cv_id=... and role_domain='engineering_geology'|'data_engineering' together with search_id"
+                ),
+                missing_fields=missing, cv_choices=choices,
+            )
+        inferred = sorted({
+            t for t in (cv_mod.domain_track(d) for d in cv_mod.infer_role_domains(query_text)) if t
+        })
+        if len(inferred) == 1:
+            match = next((c for c in choices if c["role_domain"] == inferred[0]), None)
+            if match:
+                return match["cv_id"], inferred[0], None
+            return None, None, _error_payload(
+                "no_cv_for_domain", f"no active canonical CV found for inferred domain {inferred[0]}",
+                next_action="call list_cvs() and sync/index the two canonical CVs",
+                cv_choices=choices,
+            )
+        return None, None, _error_payload(
+            "needs_cv_selection",
+            ("ambiguous direction: query text matches multiple CV tracks" if inferred else
+             "direction could not be inferred from the query text"),
+            next_action=(
+                "call list_cvs() and pass cv_id=... and role_domain='engineering_geology'|'data_engineering' "
+                "explicitly (no silent Engineering Geology fallback)"
+            ),
+            inferred_tracks=inferred, cv_choices=choices,
+        )
+
+    async def _research_completion(
+        conn,
+        search_id: str,
+        focus_job_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Check whether saved search candidates have a CURRENT evidence-based evaluation.
+
+        A current evaluation means match_evaluations has a row for the pinned CV,
+        current normalized job description, current applicant-profile version and
+        current evidence engine, AND its persisted payload still contains the
+        Evidence Matrix rows. This is a workflow gate, not a new scoring system.
+        """
+        from . import evidence_match as ev_mod
+
+        cur = await conn.execute("SELECT params, stats FROM searches WHERE id=?", (search_id,))
+        srow = await cur.fetchone()
+        if not srow:
+            return {
+                "search_id": search_id, "status": "unknown_search_id",
+                "next_action": "use a valid search_id returned by search_jobs/submit_job_observations",
+            }
+        try:
+            sp = json.loads(srow["params"] or "{}")
+            ss = json.loads(srow["stats"] or "{}")
+        except (TypeError, ValueError):
+            sp, ss = {}, {}
+        sp = sp if isinstance(sp, dict) else {}
+        pin = ss.get("cv_pinning") or {}
+        cv_id = pin.get("cv_id") or sp.get("cv_id")
+        role_domain = pin.get("role_domain") or sp.get("role_domain")
+        cur = await conn.execute(
+            "SELECT job_id FROM search_results WHERE search_id=? ORDER BY rank", (search_id,),
+        )
+        stored_ids = [str(r["job_id"]) for r in await cur.fetchall()]
+        stored_set = set(stored_ids)
+        outside: list[str] = []
+        if focus_job_ids:
+            target_ids = list(dict.fromkeys(str(j) for j in focus_job_ids if j))
+            outside = [j for j in target_ids if j not in stored_set]
+        else:
+            target_ids = stored_ids
+        base: dict[str, Any] = {
+            "search_id": search_id,
+            "cv_id": cv_id,
+            "role_domain": role_domain,
+            "scope": "focus_job_ids" if focus_job_ids else "all_search_jobs",
+            "stored_jobs": len(stored_ids),
+            "focus_total": len(target_ids),
+            "outside_search_job_ids": outside[:20],
+            "evaluated_current": 0,
+            "insufficient_evidence_total": 0,
+            "unevaluated_total": 0,
+            "stale_or_wrong_cv_total": 0,
+            "missing_evidence_total": 0,
+            "insufficient_evidence_job_ids": [],
+            "unevaluated_job_ids": [],
+            "stale_or_wrong_cv_job_ids": [],
+            "missing_evidence_job_ids": [],
+            "already_applied_jobs": 0,
+        }
+        if not cv_id:
+            base.update({
+                "status": "needs_cv_pin",
+                "next_action": "pin cv_id/role_domain on search_jobs or pass explicit cv_id when creating the context",
+            })
+            return base
+        if not target_ids:
+            base.update({
+                "status": "empty", "note": "no saved jobs in this scope",
+                "next_action": "save promising browser findings with submit_job_observations(search_id=..., cv_id=..., role_domain=...)",
+            })
+            return base
+        cv_doc = await db.get_cv(conn, cv_id)
+        if not cv_doc or (cv_doc.get("doc_type") or "cv") != "cv" or int(cv_doc.get("is_active") if cv_doc.get("is_active") is not None else 1) != 1:
+            base.update({
+                "status": "invalid_cv",
+                "next_action": "call list_cvs() and use one of the two active canonical CVs",
+            })
+            return base
+        cv_text = cv_doc.get("full_text") or ""
+        profile = ev_mod.build_competence_profile(
+            settings.applicant,
+            {"id": cv_doc.get("id"), "filename": cv_doc.get("filename")},
+            cv_text,
+            profile_id=settings.profile_id,
+        )
+        cv_sha = profile["cv_sha256"]
+        pv = str(profile["profile_version"] or "")
+        marks = ",".join("?" * len(target_ids))
+        cur = await conn.execute(
+            f"SELECT id, description FROM jobs WHERE id IN ({marks})", target_ids,  # noqa: S608
+        )
+        jobs_map = {str(r["id"]): (r["description"] or "") for r in await cur.fetchall()}
+        cur = await conn.execute(
+            f"""SELECT job_id, desc_sha256, cv_sha256, profile_version, engine_version, payload
+                FROM match_evaluations WHERE job_id IN ({marks})
+                ORDER BY updated_at DESC""",  # noqa: S608
+            target_ids,
+        )
+        evals_by_job: dict[str, list[dict[str, Any]]] = {}
+        for r in await cur.fetchall():
+            evals_by_job.setdefault(str(r["job_id"]), []).append(dict(r))
+        cur = await conn.execute(
+            f"SELECT DISTINCT job_id, status FROM applications WHERE job_id IN ({marks})",  # noqa: S608
+            target_ids,
+        )
+        applied: set[str] = set()
+        for r in await cur.fetchall():
+            if str(r["status"] or "").lower() not in ("withdrawn", "rejected", "closed"):
+                applied.add(str(r["job_id"]))
+        unevaluated: list[str] = []
+        stale: list[str] = []
+        missing_evidence: list[str] = []
+        insufficient_evidence: list[str] = []
+        evaluated_current = 0
+        for jid in target_ids:
+            desc = jobs_map.get(jid)
+            rows = evals_by_job.get(jid) or []
+            if desc is None:
+                stale.append(jid)
+                continue
+            desc_sha = ev_mod._sha(ev_mod.norm_text(desc))
+            current = None
+            for er in rows:
+                if (
+                    er.get("desc_sha256") == desc_sha
+                    and er.get("cv_sha256") == cv_sha
+                    and str(er.get("profile_version") or "") == pv
+                    and er.get("engine_version") == ev_mod.ENGINE_VERSION
+                ):
+                    current = er
+                    break
+            if current is None:
+                if rows:
+                    stale.append(jid)
+                else:
+                    unevaluated.append(jid)
+                continue
+            try:
+                payload = json.loads(current.get("payload") or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            scoring = payload.get("scoring") or {}
+            mstatus = scoring.get("match_status") or payload.get("match_status")
+            matrix_rows = list(payload.get("rows") or []) + list(payload.get("conditions") or [])
+            if not matrix_rows:
+                # An objectively unavailable/short JD is a VALID evaluated result when
+                # insufficient_evidence + reasons were persisted; never block forever.
+                if mstatus == "insufficient_evidence" and (
+                    scoring.get("insufficient_reasons")
+                    or scoring.get("missing_information")
+                    or payload.get("desc_info")
+                ):
+                    evaluated_current += 1
+                    insufficient_evidence.append(jid)
+                    continue
+                missing_evidence.append(jid)
+                continue
+            evaluated_current += 1
+        base.update({
+            "evaluated_current": evaluated_current,
+            "insufficient_evidence_total": len(insufficient_evidence),
+            "insufficient_evidence_job_ids": insufficient_evidence[:20],
+            "unevaluated_total": len(unevaluated),
+            "stale_or_wrong_cv_total": len(stale),
+            "missing_evidence_total": len(missing_evidence),
+            "unevaluated_job_ids": unevaluated[:20],
+            "stale_or_wrong_cv_job_ids": stale[:20],
+            "missing_evidence_job_ids": missing_evidence[:20],
+            "already_applied_jobs": len(applied & set(target_ids)),
+            "scope_jobs": len(target_ids),
+        })
+        if unevaluated or stale or missing_evidence:
+            need = (unevaluated + stale + missing_evidence)[:10]
+            base.update({
+                "status": "needs_evaluation",
+                "next_action": (
+                    "call evaluate_jobs(search_id=%r, job_ids=%r) for these jobs (read full JDs first) "
+                    "and persist the Evidence Matrix; do NOT present them as Ready to Apply or "
+                    "Promising-verified until research_completion.status == 'complete'"
+                    % (search_id, need)
+                ),
+                "note": (
+                    "All jobs presented as Ready to Apply or Promising — Verification Required must have a "
+                    "current evidence-based evaluation for the pinned CV. Unevaluated jobs may be filtered out "
+                    "as clearly irrelevant, but any shortlisted job must be evaluated."
+                ),
+            })
+        else:
+            base.update({"status": "complete", "next_action": None})
+        return base
 
     async def _page_results(
         search_id: str,
@@ -2495,13 +2847,19 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         # not repeated on every query/tool call.
         if not search_id:
             await _auto_sync_cvs("search_jobs")
+        from .cvmanager import domain_track as _domain_track
         from .cvmanager import normalize_domain as _norm_domain
 
+        pin_query = query or (
+            ((settings.search_profiles.get(profile) or {}).get("query") or "") if profile else ""
+        )
+        existing_search_row = None
         # Pin/verify CV & role domain when merging into an existing search_id.
         if search_id:
             async with db.connect(settings.db_path) as pconn:
                 cur = await pconn.execute("SELECT params, stats FROM searches WHERE id=?", (search_id,))
                 srow = await cur.fetchone()
+            existing_search_row = srow
             if srow:
                 try:
                     saved_params = json.loads(srow["params"] or "{}")
@@ -2516,17 +2874,50 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         "cv_pin_conflict",
                         f"search_id {search_id} is pinned to CV {pinned_cv}; refusing to mix evaluations with {cv_id}",
                         next_action="continue this search_id with the pinned CV, or start a NEW search_id for an adjacent role/profile",
-                        pinned_cv_id=pinned_cv, pinned_role_domain=pinned_domain, search_id=search_id,
+                        pinned_cv_id=pinned_cv, pinned_role_domain=pinned_domain,
+                        requested_cv_id=cv_id, search_id=search_id,
                     )
-                if role_domain and pinned_domain and _norm_domain(role_domain) != _norm_domain(pinned_domain):
+                if (
+                    role_domain and pinned_domain
+                    and _domain_track(_norm_domain(role_domain)) != _domain_track(_norm_domain(pinned_domain))
+                ):
                     return _error_payload(
                         "domain_pin_conflict",
                         f"search_id {search_id} is pinned to role_domain={pinned_domain}; refusing {role_domain}",
                         next_action="start a NEW search_id for a different role domain; do not mix rankings",
-                        pinned_cv_id=pinned_cv, pinned_role_domain=pinned_domain, search_id=search_id,
+                        pinned_cv_id=pinned_cv, pinned_role_domain=pinned_domain,
+                        requested_role_domain=role_domain, search_id=search_id,
                     )
                 cv_id = cv_id or pinned_cv
                 role_domain = role_domain or pinned_domain
+            else:
+                # A brand-new context: may use the caller's explicit search_id but
+                # must have an unambiguous, validated CV pin (never a silent fallback).
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,63}", str(search_id)):
+                    return _error_payload(
+                        "invalid_search_id",
+                        f"search_id {search_id!r} is not a valid context identifier",
+                        next_action="use 3-64 letters/digits/_/- characters, e.g. intl_data_20261225",
+                    )
+                async with db.connect(settings.db_path) as rconn:
+                    resolved_cv, resolved_domain, pin_err = await _resolve_cv_pin(
+                        rconn, cv_id=cv_id, role_domain=role_domain,
+                        query_text=pin_query, require_explicit=False,
+                    )
+                if pin_err:
+                    if isinstance(pin_err, dict):
+                        pin_err.setdefault("search_id", search_id)
+                    return pin_err
+                cv_id, role_domain = resolved_cv, resolved_domain
+        else:
+            async with db.connect(settings.db_path) as rconn:
+                resolved_cv, resolved_domain, pin_err = await _resolve_cv_pin(
+                    rconn, cv_id=cv_id, role_domain=role_domain,
+                    query_text=pin_query, require_explicit=False,
+                )
+            if pin_err:
+                return pin_err
+            cv_id, role_domain = resolved_cv, resolved_domain
 
         if cv_id:
             async with db.connect(settings.db_path) as vconn:
@@ -2576,7 +2967,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         if cv_id:
             params_kwargs["cv_id"] = cv_id
         if role_domain:
-            params_kwargs["role_domain"] = _norm_domain(role_domain) or role_domain
+            resolved_domain = _norm_domain(role_domain) or role_domain
+            if _domain_track(resolved_domain):
+                resolved_domain = _domain_track(resolved_domain)
+            params_kwargs["role_domain"] = resolved_domain
         params = SearchParams(**{k: v for k, v in params_kwargs.items() if v is not None})
         if not params.query:
             return {"error": "query or profile is required"}
@@ -2647,6 +3041,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "discovered_via": extra.get("discovered_via"),
                     "provenance": extra.get("provenance"),
                     "external_identity": extra.get("external_identity"),
+                    "verification_status": extra.get("verification_status"),
+                    "attractiveness_reasons": extra.get("attractiveness_reasons"),
                     "first_seen": job.get("first_seen"),
                     "last_seen": job.get("last_seen"),
                 })
@@ -3414,6 +3810,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         observation_type: str = "search_cards",
         task_id: str | None = None,
         search_id: str | None = None,
+        cv_id: str | None = None,
+        role_domain: str | None = None,
         query: str | None = None,
         location_policy: str = "auto",
         source_statuses: dict[str, str] | None = None,
@@ -3516,6 +3914,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 extra_obs["salary_source"] = salary_source
             if obs.requisition_id:
                 extra_obs["requisition_id"] = obs.requisition_id.strip()
+            if obs.verification_status:
+                extra_obs["verification_status"] = obs.verification_status
+            if obs.attractiveness_reasons:
+                extra_obs["attractiveness_reasons"] = list(obs.attractiveness_reasons)
             if obs.work_mode:
                 extra_obs["work_mode"] = obs.work_mode
                 extra_obs["work_mode_source"] = "observed_payload"
@@ -3636,19 +4038,87 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         eff_query = query or ((valid_cards[0].title if valid_cards else None) or "browser observation")
         pinned_cv = None
         pinned_domain = None
+        from .cvmanager import domain_track as _domain_track
+        from .cvmanager import normalize_domain as _norm_domain
         if search_id:
             async with db.connect(settings.db_path) as pconn:
                 cur = await pconn.execute("SELECT params, stats FROM searches WHERE id=?", (search_id,))
                 srow = await cur.fetchone()
-            if srow:
-                try:
-                    sp = json.loads(srow["params"] or "{}")
-                    ss = json.loads(srow["stats"] or "{}")
-                except (TypeError, ValueError):
-                    sp, ss = {}, {}
-                pin = ss.get("cv_pinning") or {}
-                pinned_cv = pin.get("cv_id") or sp.get("cv_id")
-                pinned_domain = pin.get("role_domain") or sp.get("role_domain")
+                if srow:
+                    try:
+                        sp = json.loads(srow["params"] or "{}")
+                        ss = json.loads(srow["stats"] or "{}")
+                    except (TypeError, ValueError):
+                        sp, ss = {}, {}
+                    pin = ss.get("cv_pinning") or {}
+                    pinned_cv = pin.get("cv_id") or sp.get("cv_id")
+                    pinned_domain = pin.get("role_domain") or sp.get("role_domain")
+                    if cv_id and pinned_cv and cv_id != pinned_cv:
+                        return _error_payload(
+                            "cv_pin_conflict",
+                            f"search_id {search_id} is pinned to CV {pinned_cv}; refusing observations with {cv_id}",
+                            next_action="use the pinned CV for this search_id, or start a NEW search_id for the other CV track",
+                            pinned_cv_id=pinned_cv, pinned_role_domain=pinned_domain,
+                            requested_cv_id=cv_id, search_id=search_id,
+                        )
+                    if (
+                        role_domain and pinned_domain
+                        and _domain_track(_norm_domain(role_domain)) != _domain_track(_norm_domain(pinned_domain))
+                    ):
+                        return _error_payload(
+                            "domain_pin_conflict",
+                            f"search_id {search_id} is pinned to role_domain={pinned_domain}; refusing {role_domain}",
+                            next_action="use the pinned role_domain or start a NEW search_id for the other CV track",
+                            pinned_cv_id=pinned_cv, pinned_role_domain=pinned_domain,
+                            requested_role_domain=role_domain, search_id=search_id,
+                        )
+                    if cv_id and not pinned_cv:
+                        pinned_cv = cv_id
+                    if role_domain and not pinned_domain:
+                        pinned_domain = _domain_track(_norm_domain(role_domain)) or role_domain
+                if srow is None:
+                    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,63}", str(search_id)):
+                        return _error_payload(
+                            "invalid_search_id",
+                            f"search_id {search_id!r} is not a valid context identifier",
+                            next_action="use 3-64 letters/digits/_/- characters",
+                        )
+                    missing = [k for k, v in (("cv_id", cv_id), ("role_domain", role_domain)) if not v]
+                    if missing:
+                        async with db.connect(settings.db_path) as cconn:
+                            _, _, err = await _resolve_cv_pin(cconn, require_explicit=True)
+                        choices = (err or {}).get("cv_choices") or []
+                        return _error_payload(
+                            "needs_cv_selection",
+                            "a NEW browser-observation context requires explicit cv_id and role_domain; "
+                            "refusing implicit Engineering Geology fallback",
+                            next_action=(
+                                "call list_cvs(), then pass cv_id=... and role_domain='engineering_geology'|"
+                                "'data_engineering' together with search_id"
+                            ),
+                            missing_fields=missing, cv_choices=choices, search_id=search_id,
+                        )
+                    async with db.connect(settings.db_path) as cconn:
+                        resolved_cv, resolved_domain, err = await _resolve_cv_pin(
+                            cconn, cv_id=cv_id, role_domain=role_domain,
+                            query_text=eff_query, require_explicit=True,
+                        )
+                    if err:
+                        if isinstance(err, dict):
+                            err.setdefault("search_id", search_id)
+                        return err
+                    pinned_cv, pinned_domain = resolved_cv, resolved_domain
+        else:
+            async with db.connect(settings.db_path) as cconn:
+                resolved_cv, resolved_domain, err = await _resolve_cv_pin(
+                    cconn, cv_id=cv_id, role_domain=role_domain,
+                    query_text=eff_query, require_explicit=False,
+                )
+            if err:
+                return err
+            pinned_cv, pinned_domain = resolved_cv, resolved_domain
+        if pinned_domain:
+            pinned_domain = _domain_track(_norm_domain(pinned_domain)) or pinned_domain
         params = SearchParams(
             query=eff_query,
             location=settings.default_location,
@@ -4109,6 +4579,51 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         # A new application stage starts here: verify the two Drive CVs first.
         await _auto_sync_cvs("start_application")
         async with db.connect(settings.db_path) as conn:
+            existing_app = await db.application_for_job(conn, job_id)
+            if not cv_id and not (existing_app and existing_app.get("status") not in ("withdrawn", "failed")):
+                # Inherit the pinned CV of the search context(s) containing this job.
+                # If the job sits in contexts for BOTH CV tracks, require an explicit
+                # choice instead of silently picking one for application.
+                cur_ctx = await conn.execute(
+                    """SELECT s.id AS search_id, s.params, s.stats
+                       FROM search_results sr JOIN searches s ON s.id = sr.search_id
+                       WHERE sr.job_id = ? ORDER BY s.created_at DESC""",
+                    (job_id,),
+                )
+                pinned: dict[str, list[str]] = {}
+                for row_ctx in await cur_ctx.fetchall():
+                    try:
+                        sp = json.loads(row_ctx["params"] or "{}")
+                        ss = json.loads(row_ctx["stats"] or "{}")
+                    except (TypeError, ValueError):
+                        sp, ss = {}, {}
+                    pcv = (ss.get("cv_pinning") or {}).get("cv_id") or sp.get("cv_id")
+                    if pcv:
+                        pinned.setdefault(pcv, []).append(row_ctx["search_id"])
+                if len(pinned) == 1:
+                    cv_id = next(iter(pinned))
+                elif len(pinned) > 1:
+                    choices = []
+                    cur_cvs = await conn.execute(
+                        "SELECT id, filename, purpose FROM cvs WHERE COALESCE(doc_type,'cv')='cv' "
+                        "AND COALESCE(is_active,1)=1"
+                    )
+                    cv_rows = {r["id"]: dict(r) for r in await cur_cvs.fetchall()}
+                    for pcv, sids in pinned.items():
+                        doc_row = cv_rows.get(pcv) or {}
+                        choices.append({
+                            "cv_id": pcv, "filename": doc_row.get("filename"),
+                            "search_ids": sids,
+                        })
+                    return {
+                        "ok": False,
+                        "code": "needs_cv_selection",
+                        "error": "this job belongs to search contexts pinned to different CVs; "
+                                 "refusing to silently choose a CV for application preparation",
+                        "next_action": "pass cv_id explicitly for the chosen professional direction; "
+                                       "one canonical job row is reused (no duplicate application)",
+                        "cv_choices": choices,
+                    }
             result = await tracker_mod.start_application(
                 conn, settings, job_id, cv_id, notes, user_confirmed=user_confirmed
             )
@@ -4734,8 +5249,23 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         include_matrix: bool = False,
         compact: bool = True,
         offset: int = 0,
+        completion_check: bool = False,
     ) -> dict:
         """Evidence-based Candidate Match + hard-gate screening and ranking.
+
+        MANDATORY WORKFLOW GATE: search_jobs/browser_extract_cards/submit_job_observations
+        produce PRELIMINARY search results only. Before presenting any vacancy as
+        Ready to Apply or Promising — Verification Required (or applying user
+        ranking weights), call this tool with the shortlisted job_ids and search_id.
+        User weights (constraints.preferences.user_ranking_weights for
+        qualification/financial/career/rotation/visa) are applied only as an
+        optional SECONDARY ordering over these evidence-based results; they never
+        replace Candidate Match/Opportunity Value and never override a Hard Block.
+        Pass completion_check=True with search_id and the shortlisted job_ids to
+        verify that every shortlisted job has a CURRENT evaluation for the pinned
+        CV/description with a persisted Evidence Matrix; it evaluates nothing and
+        returns research_completion.status = complete|needs_evaluation plus the
+        exact next_action. Findings left only in the chat report are not evidence.
 
         Compact default returns <=6 KB pages of concise final Candidate Match
         records (id/title/company/location, candidate_match score with
@@ -4801,6 +5331,23 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         without assessments reuses the latest cached semantic result for the same
         job text/CV/profile/engine."""
         from . import evaluation
+
+        if completion_check:
+            if not search_id:
+                return _error_payload(
+                    "search_id_required",
+                    "completion_check requires search_id",
+                    next_action="call evaluate_jobs(search_id=..., job_ids=[shortlisted...], completion_check=True)",
+                )
+            async with db.connect(settings.db_path) as cconn:
+                completion = await _research_completion(
+                    cconn, search_id, list(job_ids) if job_ids else None,
+                )
+            return {
+                "ok": completion.get("status") == "complete",
+                "research_completion": completion,
+                "next_action": completion.get("next_action"),
+            }
 
         if cursor:
             cursor_data = _decode_cursor(cursor)
@@ -5066,7 +5613,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "Strategic 80-89 only with Opportunity Value >= threshold, compensable gaps and acceptable confidence."
                 ),
                 "evidence_validation": True,
-                "match_engine_version": "evidence-match-v0.5.5",
+                "match_engine_version": "evidence-match-v0.5.6",
             }
             cv_info = {
                 "cv_id": chosen_cv_id, "filename": cv_filename,
@@ -5141,6 +5688,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "rules": rules,
                 "verdicts": verdicts,
             }
+            user_weights = constraints.get("user_ranking_weights")
+            if user_weights is not None:
+                snapshot["user_ranking"] = evaluation.compute_user_ranking(
+                    [item["card"] for item in evaluated], user_weights,
+                )
             if search_id:
                 channel = await _channel_stats(conn, search_id)
                 source_coverage_full, coverage_summary = _aggregate_source_coverage(
@@ -5149,6 +5701,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 snapshot["coverage_summary"] = coverage_summary
                 snapshot["source_coverage"] = source_coverage_full
                 snapshot["unique_jobs_by_channel"] = channel
+                snapshot["research_completion"] = await _research_completion(
+                    conn, search_id, clean_ids,
+                )
             snap_id = await db.save_response_snapshot(conn, "evaluation", snapshot)
             await conn.commit()
         return _budgeted_result(
@@ -5277,6 +5832,22 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "include_description=true) for full descriptions."
                 ),
             }
+            if snapshot.get("research_completion"):
+                rc = snapshot["research_completion"]
+                out["research_completion"] = {
+                    k: rc.get(k) for k in (
+                        "status", "evaluated_current", "focus_total", "scope_jobs",
+                        "unevaluated_total", "stale_or_wrong_cv_total",
+                        "missing_evidence_total", "next_action",
+                    ) if k in rc
+                }
+            if snapshot.get("user_ranking"):
+                ur = snapshot["user_ranking"]
+                out["user_ranking"] = {
+                    "weights": ur.get("weights"),
+                    "order": (ur.get("order") or [])[:6],
+                    "note": ur.get("note"),
+                }
             compact_diag: dict[str, Any] = {}
             if snapshot.get("search_id"):
                 compact_diag = {
@@ -5353,7 +5924,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         "diagnostics_hint", "source_summary", "diagnostics_omitted",
                         "diagnostics_compacted", "truncated_job_ids", "assessment_validation",
                         "unique_jobs_by_channel", "coverage_summary", "source_coverage",
-                        "detail_hint", "recommendation_counts", "match_thresholds",
+                        "detail_hint", "user_ranking", "research_completion",
+                        "recommendation_counts", "match_thresholds",
                         "constraints_used", "counts",
                     ):
                         if key in out:
@@ -5495,6 +6067,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             return c
 
         eval_diag_full: dict[str, Any] = {
+            "research_completion": snapshot.get("research_completion"),
+            "user_ranking": snapshot.get("user_ranking"),
             "practical_groups": snapshot.get("practical_groups") or {},
             "recommendations": snapshot.get("recommendations") or [],
             "priority_clarification": snapshot.get("priority_clarification") or [],
@@ -5604,6 +6178,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             }
 
         out = _build(snap_id)
+        if snapshot.get("research_completion"):
+            out["research_completion"] = snapshot["research_completion"]
+        if snapshot.get("user_ranking"):
+            out["user_ranking"] = snapshot["user_ranking"]
 
         def _render(visible: list[tuple[str, dict[str, Any]]], cut: bool) -> int:
             page_groups: dict[str, list[dict[str, Any]]] = {

@@ -68,7 +68,8 @@ def query_terms(query: str) -> list[str]:
 
 _GERMAN_GENDER_MARKER = re.compile(r"\b(?:m|w|d|f|x)(?:\s*/\s*(?:m|w|d|f|x)){2}\b")
 _TERM_EXPANSIONS = {
-    "mwd": ("measurement while drilling", "measurement-while-drilling"),
+    "mwd": ("measurement while drilling", "measurement-while-drilling", "mlwd",
+            "measurement logging while drilling"),
     "lwd": ("logging while drilling", "logging-while-drilling"),
     "fifo": ("fly in fly out", "fly-in-fly-out"),
     "cpt": ("cone penetration test", "cone penetration testing"),

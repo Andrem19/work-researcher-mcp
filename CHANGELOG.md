@@ -2,6 +2,13 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.5.6] - 2026-12-25
+- **Mandatory evaluate_jobs gate:** `evaluate_jobs` is required before Ready to Apply / Promising recommendations; `completion_check=True` reports per-shortlist current-evidence status (`research_completion.status`), accepts `insufficient_evidence` with recorded reasons, and prevents silent skipping (Skill + work-researcher Stop-hook reminder). User weights are accepted as `constraints.preferences.user_ranking_weights` and used only as secondary ordering.
+- **CV/role_domain pinning:** deterministic caller-supplied search IDs; new browser contexts require explicit `cv_id`+`role_domain` (`needs_cv_selection`/`cv_pin_conflict`/`domain_pin_conflict`); no silent Engineering Geology fallback; contexts inherit pins across search/submit/evaluate/descriptions/application preparation; interdisciplinary jobs can be evaluated separately per CV; repaired `sch_3a7486d68cae` with audit history.
+- **Completeness & reuse:** `browser_extract_cards` `next_action` separates card pages from site pages; complete 23-card read verified; observation `verification_status`/`attractiveness_reasons` persisted; recovered report-only promising vacancies; resume/cache reuse verified.
+- **Extraction fixes:** Airswift real cards (footer/nav excluded, location/contract/date/URL ID; no invented employer); Rigzone ID precedence (URL numeric beats prose labels, German `Stellenreferenznummer` parsed as requisition); Workday labelled work-mode values only (no title-word inference) incl. saved Fugro On Site/Hybrid/Remote/Multiple Locations; MWD vs German m/w/d page-query relevance keeps genuine MWD/MLWD cards and drops m/w/d-only adverts.
+- **Release:** version 0.5.6, engine `evidence-match-v0.5.6`, 34 tools, 279 Windows/WSL tests, Agent Workspace v3.8.0; no real applications submitted (`AWAITING_USER_SELECTION`).
+
 ## [0.5.5] - 2026-12-25
 
 ### Changed
