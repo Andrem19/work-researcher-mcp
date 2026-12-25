@@ -4178,9 +4178,9 @@ async def assess_job(
         "categories": cat_groups,
         "cv_experience_years": round(_total_years(profile)["commercial_years"] + _total_years(profile)["independent_years"], 1),
         "reason": " | ".join(reason_bits)[:600] if reason_bits else "No explicit requirements extracted — review advert",
-        "evidence_matrix": full_matrix if include_matrix else compact,
+        "evidence_matrix": compact_matrix(rows, 6),
         "matrix_total": len(full_matrix),
-        "matrix_returned": len(full_matrix) if include_matrix else len(compact),
+        "matrix_returned": min(len(full_matrix), 6),
         "matrix_full_stored": True,
         "engine_version": ENGINE_VERSION,
     }

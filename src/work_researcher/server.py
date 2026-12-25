@@ -3887,16 +3887,58 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         def _compact_card(card: dict[str, Any], level: int = 1) -> dict[str, Any]:
             c = dict(card)
             c.pop("rank_points_components", None)
+            req = dict(c.get("requirements") or {}) if isinstance(c.get("requirements"), dict) else {}
+            m = dict(c.get("match") or {}) if isinstance(c.get("match"), dict) else {}
             if level >= 1:
                 c["gates"] = [
                     {k: g.get(k) for k in ("gate", "status", "reason", "source", "checked_at") if k in g}
                     for g in (c.get("gates") or []) if isinstance(g, dict)
                 ]
+                # Keep matrix details bounded in paged card responses; full matrix
+                # remains available via include_matrix=True/details and SQLite cache.
+                req["evidence_matrix"] = (req.get("evidence_matrix") or [])[:4]
+                m["evidence_matrix"] = (m.get("evidence_matrix") or [])[:6]
+                for list_key in ("matches", "missing", "compensable", "unknown_conditions", "matches_desirable"):
+                    if isinstance(m.get(list_key), list):
+                        m[list_key] = m[list_key][:3]
+                if isinstance(req.get("categories"), dict):
+                    req["categories"] = {k: (v[:3] if isinstance(v, list) else v) for k, v in req["categories"].items()}
             if level >= 2:
-                for k in ("posted_by_reason", "salary_evidence", "location_reason"):
+                for k in ("posted_by_reason", "salary_evidence", "location_reason", "travel_evidence"):
                     v = c.get(k)
                     if isinstance(v, str) and len(v) > 160:
                         c[k] = v[:160] + "…"
+                req.pop("evidence_matrix", None)
+                m["evidence_matrix"] = (m.get("evidence_matrix") or [])[:2]
+                for k in ("compensable", "reason", "opportunity_factors", "confidence_factors"):
+                    v = m.get(k)
+                    if isinstance(v, list) and len(v) > 2:
+                        m[k] = v[:2]
+            if level >= 3:
+                keep = (
+                    "job_id", "title", "company", "location_text", "work_mode", "salary_raw",
+                    "url", "apply_url", "source", "cv_id", "cv_filename", "candidate_match",
+                    "opportunity_value", "match_confidence", "match_category", "recommendation_tier",
+                    "recommended", "hard_block", "ranking_score", "recommendation_reason", "group",
+                )
+                small = {k: c.get(k) for k in keep}
+                small["gates"] = c.get("gates") or []
+                small["match"] = {
+                    k: m.get(k) for k in (
+                        "match_status", "candidate_match_exact", "potential_match", "confidence",
+                        "confidence_reason", "matches", "missing", "unknown_conditions", "hard_block",
+                        "hard_block_reasons", "semantic_used", "evidence_matrix",
+                    ) if k in m
+                }
+                small["requirements"] = {
+                    "status": req.get("status"), "reason": req.get("reason"),
+                    "categories": req.get("categories"),
+                }
+                c = small
+            if req:
+                c["requirements"] = req
+            if m:
+                c["match"] = m
             return c
 
         def _build(snapshot_id_val: str | None) -> dict[str, Any]:
@@ -3985,11 +4027,13 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 visible = trial
                 continue
             if not visible:
-                compact = _compact_card(pair[1], 1)
-                wire2 = _render([(pair[0], compact)], True)
-                if wire2 > RESULT_BUDGET_BYTES:
-                    compact = _compact_card(pair[1], 2)
+                compact = pair[1]
+                wire2 = wire
+                for level in (1, 2, 3):
+                    compact = _compact_card(pair[1], level)
                     wire2 = _render([(pair[0], compact)], True)
+                    if wire2 <= RESULT_BUDGET_BYTES:
+                        break
                 if wire2 <= RESULT_BUDGET_BYTES:
                     visible = [(pair[0], compact)]
                 cut = True
@@ -3999,11 +4043,13 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         if len(visible) < len(flat) - offset:
             cut = True
         final_wire = _render(visible, cut)
-        while final_wire > RESULT_BUDGET_BYTES and visible:
-            gname, card = visible[0]
-            more = _compact_card(card, 2)
-            if more == card:
+        for level in (2, 3):
+            if final_wire <= RESULT_BUDGET_BYTES or not visible:
                 break
+            gname, card = visible[0]
+            more = _compact_card(card, level)
+            if more == card:
+                continue
             visible = [(gname, more)]
             cut = True
             final_wire = _render(visible, cut)

@@ -35,9 +35,15 @@ All notable changes to Work Researcher MCP are documented here.
   sparse 100% cap, thresholds, Hard Block, low confidence queue, quote validation,
   alternatives, duplicates, reconciliation, cache binding, MCP summary fields and history
   preservation). Full suite 213 passed on Windows and WSL Linux.
-- Local expert-reference calibration/control harness:
-  `scripts/evaluate_calibration_v052.py`; 36 real jobs, locked reference and metrics under
-  `data/backups/calibration_v052/` (not committed).
+- Local expert-reference calibration/control harness under
+  `data/backups/calibration_v052/evaluate_calibration.py` (gitignored); 36 real jobs, locked
+  reference and metrics under `data/backups/calibration_v052/`.
+
+### Fixed
+- **Compact paged evaluation responses:** `evaluate_jobs` no longer embeds a duplicate full
+  evidence matrix in both requirement and match objects; paging compacts matrices/lists at
+  levels 1–3 and guarantees at least one card fits under the 40 KB response budget instead of
+  returning `returned: 0` for a large card.
 
 ### Changed
 - `evaluate_jobs` accepts `assessments` and `include_matrix`; responses expose
