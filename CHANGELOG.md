@@ -2,6 +2,13 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.5.7] - 2026-12-25
+- **Evaluation accuracy & prose filtering:** Full-JD vacancies with low Candidate Match (<55%, `potential_match < 75%`) or confirmed uncompensable core gaps (e.g. NES Fircroft MWD Specialist 22.7%, 5+ yrs required) stay `not_recommended` instead of being promoted to `promising_verification_required` on low confidence. Third-person client/company marketing prose (`"Their leading technologies..."`, `"Our client is a leading..."`) is excluded as `company_description` and never leaks into `unknown_conditions`.
+- **Compact `evaluate_jobs` pagination:** Continuation pages (`offset > 0`) omit repeated static page-0 metadata (`detail_hint`, `match_thresholds`, `constraints_used`, `coverage_summary`, `unique_jobs_by_channel`, `user_ranking`) and tighten compact record strings so 4-6+ records fit per 6 KB page instead of 1-2.
+- **`browser_extract_cards` fixes:** Rejects `»`/`>>`/Last/Previous buttons as `next_url` and picks the smallest positive pagination step (`startrow=25` over `startrow=375` on SuccessFactors/Halliburton); adds single 1.5s SPA settle retry when `offset=0` returns 0 cards (fixes NES Fircroft hydration); extracts numeric `source_job_id` on `nesfircroft.com`; adds Coveo `<atomic-result>` fallback for SLB.
+- **`submit_job_observations` ergonomics:** `ObservationIn` accepts `employer` / `employer_name` as aliases for `company` (rejecting conflicting values).
+- **Skill v0.5.7:** Enforces finishing `has_more=true` pages via `next_action`, dual-track searches (both CVs + two `search_id`s), zero `ReadSession` shortcuts on fresh searches, zero report-only promising vacancies, and clear separation of `match_confidence` vs `opportunity_confidence`.
+
 ## [0.5.6] - 2026-12-25
 - **Mandatory evaluate_jobs gate:** `evaluate_jobs` is required before Ready to Apply / Promising recommendations; `completion_check=True` reports per-shortlist current-evidence status (`research_completion.status`), accepts `insufficient_evidence` with recorded reasons, and prevents silent skipping (Skill + work-researcher Stop-hook reminder). User weights are accepted as `constraints.preferences.user_ranking_weights` and used only as secondary ordering.
 - **CV/role_domain pinning:** deterministic caller-supplied search IDs; new browser contexts require explicit `cv_id`+`role_domain` (`needs_cv_selection`/`cv_pin_conflict`/`domain_pin_conflict`); no silent Engineering Geology fallback; contexts inherit pins across search/submit/evaluate/descriptions/application preparation; interdisciplinary jobs can be evaluated separately per CV; repaired `sch_3a7486d68cae` with audit history.

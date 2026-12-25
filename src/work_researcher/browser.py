@@ -1200,7 +1200,7 @@ _EXTRACT_CARDS_JS = r"""
       }
       // Path-based IDs only for known job boards/ATS; a generic site's
       // /jobs/778899 path is NOT assumed to be a source job ID (unknown stays unknown).
-      const knownPathHost = /(?:^|\.)(?:reed\.co\.uk|linkedin\.com|myworkdayjobs\.com|smartrecruiters\.com|cv-library\.co\.uk|totaljobs\.com|rigzone\.com|lever\.co|ashbyhq\.com|greenhouse\.io|eploy\.net|halliburton\.com|bakerhughes\.com|slb\.com|airswift\.com|successfactors\.[a-z.]+)$/.test(host);
+      const knownPathHost = /(?:^|\.)(?:reed\.co\.uk|linkedin\.com|myworkdayjobs\.com|smartrecruiters\.com|cv-library\.co\.uk|totaljobs\.com|rigzone\.com|lever\.co|ashbyhq\.com|greenhouse\.io|eploy\.net|halliburton\.com|bakerhughes\.com|slb\.com|airswift\.com|nesfircroft\.com|successfactors\.[a-z.]+)$/.test(host);
       if (knownPathHost) {
         const segs = u.pathname.split('/').filter(Boolean);
         for (let i = segs.length - 1; i >= 0; i--) {
@@ -1217,8 +1217,8 @@ _EXTRACT_CARDS_JS = r"""
           if (mnum && !sourceId && /(?:rigzone|totaljobs|cv-library|halliburton|bakerhughes|reed|linkedin)\./.test(host)) {
             sourceId = clean(mnum[1], 60);
           }
-          // Airswift job cards: /jobs/<slug>-<numeric-id>
-          if (/(?:^|\.)airswift\.com$/.test(host) && !sourceId) {
+          // Airswift / NES Fircroft job cards: /jobs/<slug>-<numeric-id> or /job/<slug>-<numeric-id>
+          if (/(?:^|\.)(?:airswift|nesfircroft)\.com$/.test(host) && !sourceId) {
             const mtail = s.match(/-(\d{4,})$/);
             if (mtail) sourceId = clean(mtail[1], 60);
           }
@@ -1642,6 +1642,44 @@ _EXTRACT_CARDS_JS = r"""
       } catch (e) {}
     }
   }
+  if (cards.length === 0) {
+    // Coveo Atomic web components (e.g. careers.slb.com): cards live in atomic-result.result
+    for (const {root, shadowPath} of roots) {
+      let ars = [];
+      try { ars = Array.from(root.querySelectorAll('atomic-result')); } catch (e) { ars = []; }
+      for (const el of ars) {
+        const r = el && el.result;
+        if (!r || typeof r !== 'object') continue;
+        const raw = r.raw || {};
+        const title = clean(r.title || raw.title || '', 160);
+        const href = canonical(r.clickUri || r.uri || '');
+        if (!title || !/^https?:/i.test(href)) continue;
+        if (jobHrefs.has(href)) continue;
+        jobHrefs.add(href);
+        const locParts = [];
+        for (const v of [raw.city, raw.state, raw.country, raw.location]) {
+          if (Array.isArray(v)) {
+            const s = v.map(x => clean(x, 60)).filter(Boolean).join(', ');
+            if (s && !locParts.includes(s)) locParts.push(s);
+          } else if (v) {
+            const s = clean(v, 60);
+            if (s && !locParts.includes(s)) locParts.push(s);
+          }
+        }
+        const ids = parseIds(el, el, href, '');
+        const obj = {
+          title, company: clean(raw.company || raw.employer || '', 100) || null,
+          location: clean(locParts.join(', '), 100) || null, href,
+          snippet: clean(r.excerpt || raw.description || '', 220),
+          posted_at: clean(raw.date || raw.posteddate || '', 80) || null,
+          salary_raw: null, source_job_id: ids.source_job_id, requisition_id: ids.requisition_id,
+          work_mode: null, contract_type: null, frame: frameId,
+        };
+        if (shadowPath.length) obj.shadow_path = shadowPath.slice();
+        cards.push(obj);
+      }
+    }
+  }
   let next = null;
   for (const {root, shadowPath} of roots) {
     let nodes = [];
@@ -1661,7 +1699,11 @@ _EXTRACT_CARDS_JS = r"""
       const dt = ((el.getAttribute('data-testid') || '') + ' '
         + (el.getAttribute('data-qa') || '') + ' '
         + (el.getAttribute('data-automation-id') || '')).toLowerCase();
-      const textNext = /^(next|next\s+page|next\s*[›»>]|›|»|>)$/i.test(label)
+      const navMeta = `${label} ${aria} ${titleAttr} ${cls} ${dt}`;
+      // Never mistake First / Previous / Last ("»", ">>", "Last Page") for Next.
+      if (/\b(?:last|first|prev|previous)\b/i.test(navMeta) && !/\bnext\b/i.test(navMeta)) continue;
+      if (/^(?:»|>>|«|<<)$/.test(label) && !/\bnext\b/i.test(aria + ' ' + titleAttr + ' ' + rel.join(' '))) continue;
+      const textNext = /^(next|next\s+page|next\s*[›»>]|›|>)$/i.test(label)
         || /^(?:next|next\s+page|go\s+to\s+next\s+page)$/i.test(titleAttr)
         || /next\s+page/i.test(aria);
       let href = null;
@@ -1669,7 +1711,7 @@ _EXTRACT_CARDS_JS = r"""
         href = canonical(el.getAttribute('href'));
         if (!/^https?:/i.test(href)) href = null;
       }
-      // Pagination context allows a numeric page link ("2") or a page= param
+      // Pagination context allows a numeric page link ("2") or a page/startrow param
       // with class pagination__next / pager-next to be recognised.
       let inPager = false;
       try {
@@ -1679,16 +1721,22 @@ _EXTRACT_CARDS_JS = r"""
           + '[data-qa*="pagination" i]');
       } catch (e) { inPager = false; }
       let pageParamNext = false;
+      let pageParamDelta = null;
       if (href) {
         try {
           const u = new URL(href);
           const cur = new URL(location.href);
-          const pk = ['page', 'p', 'pg', 'pageNumber', 'page_no'].find(k => u.searchParams.get(k));
+          const pk = ['page', 'p', 'pg', 'pageNumber', 'page_no', 'startrow', 'offset', 'from', 's']
+            .find(k => u.searchParams.get(k) !== null);
           if (pk) {
             const pv = parseInt(u.searchParams.get(pk), 10);
-            const cv = parseInt(cur.searchParams.get(pk) || '1', 10);
+            const defaultCur = ['startrow', 'offset', 'from', 's'].includes(pk) ? '0' : '1';
+            const cv = parseInt(cur.searchParams.get(pk) || defaultCur, 10);
             const samePath = u.pathname === cur.pathname;
-            if (Number.isFinite(pv) && Number.isFinite(cv) && pv > cv && samePath) pageParamNext = true;
+            if (Number.isFinite(pv) && Number.isFinite(cv) && pv > cv && samePath) {
+              pageParamNext = true;
+              pageParamDelta = pv - cv;
+            }
           }
         } catch (e) {}
       }
@@ -1710,12 +1758,18 @@ _EXTRACT_CARDS_JS = r"""
       if (inPager && pageParamNext) score += 5;
       if (href) score += 3;
       if (!disabled) score += 5;
-      if (!next || score > next.score) {
+      // Among numeric pager links (e.g. page 2 vs page 15 / startrow=25 vs startrow=375),
+      // strongly prefer the immediate next step (smallest positive delta).
+      const better = !next
+        || score > next.score
+        || (score === next.score && pageParamDelta !== null
+            && (next._delta === null || pageParamDelta < next._delta));
+      if (better) {
         let n = parseInt(el.getAttribute('data-wr-n') || '', 10);
         if (!Number.isFinite(n)) { n = nextRef++; el.setAttribute('data-wr-n', String(n)); }
         else if (n >= nextRef) nextRef = n + 1;
         next = {
-          score, type: href ? 'link' : 'button', next_url: href,
+          score, _delta: pageParamDelta, type: href ? 'link' : 'button', next_url: href,
           next_text: label || aria || null, disabled, ref: n,
           selector: selectorFor(el, root), shadow_path: shadowPath.slice(),
           frame: frameId,
@@ -1723,7 +1777,7 @@ _EXTRACT_CARDS_JS = r"""
       }
     }
   }
-  if (next) delete next.score;
+  if (next) { delete next.score; delete next._delta; }
   return {
     url: location.href, title: document.title || '',
     cards, pagination: next,
@@ -3201,55 +3255,70 @@ class BrowserSession:
         page = self._active()
         limit = max(1, min(int(limit), 100))
         offset = max(0, int(offset))
-        frames = self._page_frames(page)
         raw_cards: list[dict[str, Any]] = []
         pagination: dict[str, Any] | None = None
         inaccessible: list[dict[str, Any]] = []
         main_url = page.url
         main_title = ""
         shadow_roots_visited = 0
-        current_offset = self._next_ref
-        for idx, frame in enumerate(frames):
-            furl = str(getattr(frame, "url", "") or "")
-            fname = str(getattr(frame, "name", "") or "")
+
+        async def _scan_frames() -> None:
+            nonlocal pagination, main_url, main_title, shadow_roots_visited
+            frames = self._page_frames(page)
+            current_offset = self._next_ref
+            for idx, frame in enumerate(frames):
+                furl = str(getattr(frame, "url", "") or "")
+                fname = str(getattr(frame, "name", "") or "")
+                try:
+                    data = await frame.evaluate(
+                        _EXTRACT_CARDS_JS,
+                        {"offset": current_offset, "frame_id": idx},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    inaccessible.append({
+                        "frame_index": idx, "url": furl, "name": fname or None,
+                        "error": _shorten(str(exc), 200),
+                    })
+                    continue
+                if not isinstance(data, dict):
+                    inaccessible.append({
+                        "frame_index": idx, "url": furl, "name": fname or None,
+                        "error": "card extraction returned no data",
+                    })
+                    continue
+                nr = data.get("next_ref")
+                if isinstance(nr, int) and nr > self._next_ref:
+                    self._next_ref = nr
+                if idx == 0:
+                    main_url = str(data.get("url") or main_url)
+                    main_title = str(data.get("title") or main_title)
+                try:
+                    shadow_roots_visited += int(data.get("shadow_roots_visited") or 0)
+                except (TypeError, ValueError):
+                    pass
+                for c in data.get("cards") or []:
+                    if isinstance(c, dict):
+                        item = dict(c)
+                        item["frame"] = int(item.get("frame", idx))
+                        raw_cards.append(item)
+                p = data.get("pagination")
+                if isinstance(p, dict):
+                    if isinstance(p.get("ref"), int):
+                        self._ref_frames[p["ref"]] = frame
+                    if pagination is None or (idx == 0 and pagination.get("frame") != 0):
+                        pagination = dict(p)
+
+        await _scan_frames()
+        # Brief single settle retry for JS SPAs (NES Fircroft, Coveo, Workday, Oracle)
+        # that hydrate job cards ~1-2s after load.
+        if not raw_cards and offset == 0 and str(main_url or "").startswith(("http://", "https://")):
             try:
-                data = await frame.evaluate(
-                    _EXTRACT_CARDS_JS,
-                    {"offset": current_offset, "frame_id": idx},
-                )
-            except Exception as exc:  # noqa: BLE001
-                inaccessible.append({
-                    "frame_index": idx, "url": furl, "name": fname or None,
-                    "error": _shorten(str(exc), 200),
-                })
-                continue
-            if not isinstance(data, dict):
-                inaccessible.append({
-                    "frame_index": idx, "url": furl, "name": fname or None,
-                    "error": "card extraction returned no data",
-                })
-                continue
-            nr = data.get("next_ref")
-            if isinstance(nr, int) and nr > self._next_ref:
-                self._next_ref = nr
-            if idx == 0:
-                main_url = str(data.get("url") or main_url)
-                main_title = str(data.get("title") or main_title)
-            try:
-                shadow_roots_visited += int(data.get("shadow_roots_visited") or 0)
-            except (TypeError, ValueError):
+                await page.wait_for_timeout(1500)
+                inaccessible.clear()
+                shadow_roots_visited = 0
+                await _scan_frames()
+            except Exception:  # noqa: BLE001
                 pass
-            for c in data.get("cards") or []:
-                if isinstance(c, dict):
-                    item = dict(c)
-                    item["frame"] = int(item.get("frame", idx))
-                    raw_cards.append(item)
-            p = data.get("pagination")
-            if isinstance(p, dict):
-                if isinstance(p.get("ref"), int):
-                    self._ref_frames[p["ref"]] = frame
-                if pagination is None or (idx == 0 and pagination.get("frame") != 0):
-                    pagination = dict(p)
 
         def _pagination_out(p: dict[str, Any] | None) -> dict[str, Any]:
             if not isinstance(p, dict):

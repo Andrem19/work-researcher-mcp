@@ -168,6 +168,7 @@ class ObservationIn(BaseModel):
                         f"conflicting values for {target!r} and alias {alias!r}"
                     )
 
+        _merge("company", "employer", "employer_name")
         _merge("location_text", "location", "locationText", "job_location")
         _merge("salary_raw", "salary", "salaryText")
         _merge("description", "text")

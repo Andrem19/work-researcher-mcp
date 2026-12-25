@@ -546,17 +546,17 @@ def _compact_evaluation_record(card: dict[str, Any], group: str) -> dict[str, An
         "status": match_state,
         "group": group,
         "practical_group": card.get("practical_group"),
-        "practical_group_reason": _clip_text(card.get("practical_group_reason"), 220),
+        "practical_group_reason": _clip_text(card.get("practical_group_reason"), 140),
         "match_confidence": card.get("match_confidence") or m.get("confidence"),
         "hard_block": hard,
         "hard_block_reasons": [
-            _clip_text(str(x), 120) for x in (hb_reasons[:2] if isinstance(hb_reasons, list) else [hb_reasons])
+            _clip_text(str(x), 90) for x in (hb_reasons[:2] if isinstance(hb_reasons, list) else [hb_reasons])
         ],
         "unknown_conditions": [
-            _clip_text(str(x), 120) for x in (unknown[:3] if isinstance(unknown, list) else [unknown])
+            _clip_text(str(x), 90) for x in (unknown[:2] if isinstance(unknown, list) else [unknown])
         ],
         "recommended": bool(card.get("recommended")),
-        "rationale": _clip_text(rationale, 200),
+        "rationale": _clip_text(rationale, 150),
     }
     for key in (
         "cv_id", "is_new_in_search", "seen_before", "history_status",
@@ -5613,7 +5613,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "Strategic 80-89 only with Opportunity Value >= threshold, compensable gaps and acceptable confidence."
                 ),
                 "evidence_validation": True,
-                "match_engine_version": "evidence-match-v0.5.6",
+                "match_engine_version": "evidence-match-v0.5.7",
             }
             cv_info = {
                 "cv_id": chosen_cv_id, "filename": cv_filename,
@@ -5832,35 +5832,45 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "include_description=true) for full descriptions."
                 ),
             }
-            if snapshot.get("research_completion"):
-                rc = snapshot["research_completion"]
-                out["research_completion"] = {
-                    k: rc.get(k) for k in (
-                        "status", "evaluated_current", "focus_total", "scope_jobs",
-                        "unevaluated_total", "stale_or_wrong_cv_total",
-                        "missing_evidence_total", "next_action",
-                    ) if k in rc
-                }
-            if snapshot.get("user_ranking"):
-                ur = snapshot["user_ranking"]
-                out["user_ranking"] = {
-                    "weights": ur.get("weights"),
-                    "order": (ur.get("order") or [])[:6],
-                    "note": ur.get("note"),
-                }
+            if offset == 0:
+                if snapshot.get("research_completion"):
+                    rc = snapshot["research_completion"]
+                    out["research_completion"] = {
+                        k: rc.get(k) for k in (
+                            "status", "evaluated_current", "focus_total", "scope_jobs",
+                            "unevaluated_total", "stale_or_wrong_cv_total",
+                            "missing_evidence_total", "next_action",
+                        ) if k in rc
+                    }
+                if snapshot.get("user_ranking"):
+                    ur = snapshot["user_ranking"]
+                    out["user_ranking"] = {
+                        "weights": ur.get("weights"),
+                        "order": (ur.get("order") or [])[:6],
+                        "note": ur.get("note"),
+                    }
+            else:
+                # Continuation pages (offset > 0) omit repeated static page-0 metadata
+                # so 4-6+ compact evaluation cards fit per 6 KB page.
+                for repeat_key in (
+                    "detail_hint", "match_thresholds", "constraints_used",
+                    "recommendation_counts",
+                ):
+                    out.pop(repeat_key, None)
             compact_diag: dict[str, Any] = {}
-            if snapshot.get("search_id"):
+            if offset == 0 and snapshot.get("search_id"):
                 compact_diag = {
                     "source_coverage": _lean_source_coverage(snapshot.get("source_coverage") or []),
                     "coverage_summary": snapshot.get("coverage_summary"),
                     "unique_jobs_by_channel": snapshot.get("unique_jobs_by_channel"),
                 }
-            for diag_key, diag_val in (
-                ("assessment_validation", snapshot.get("assessment_validation")),
-                ("truncated_job_ids", snapshot.get("truncated_job_ids")),
-            ):
-                if diag_val:
-                    compact_diag[diag_key] = diag_val
+            if offset == 0:
+                for diag_key, diag_val in (
+                    ("assessment_validation", snapshot.get("assessment_validation")),
+                    ("truncated_job_ids", snapshot.get("truncated_job_ids")),
+                ):
+                    if diag_val:
+                        compact_diag[diag_key] = diag_val
 
             def _render_compact(visible_records: list[tuple[str, dict[str, Any]]], cut: bool) -> int:
                 page_groups: dict[str, list[dict[str, Any]]] = {

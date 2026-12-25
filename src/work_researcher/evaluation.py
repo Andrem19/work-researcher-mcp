@@ -3005,13 +3005,27 @@ async def evaluate_job(
     )
     low_conf = match.get("confidence") == "low"
     potential_value = int(opp_potential)
+    cm_val = match.get("candidate_match")
+    pot_match = match.get("potential_match")
+    has_uncompensable = bool(match.get("uncompensable_gaps"))
+    low_conf_plausible = bool(
+        low_conf
+        and not has_uncompensable
+        and (
+            incomplete_desc
+            or cm_val is None
+            or float(cm_val) >= 55.0
+            or (pot_match is not None and float(pot_match) >= 75.0)
+        )
+    )
     verification_required = bool(
         not match.get("hard_block")
         and not failed
+        and not has_uncompensable
         and (
             match_status in ("insufficient_evidence", "preliminary_match")
             or (
-                (incomplete_desc or low_conf)
+                (incomplete_desc or low_conf_plausible)
                 and category in ("low", "insufficient_evidence", "preliminary_match")
                 and potential_value >= 75
             )

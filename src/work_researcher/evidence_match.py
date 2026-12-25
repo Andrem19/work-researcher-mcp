@@ -17,7 +17,7 @@ import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
-ENGINE_VERSION = "evidence-match-v0.5.6"
+ENGINE_VERSION = "evidence-match-v0.5.7"
 PROFILE_PARSER_VERSION = "1"
 
 STATUSES = (
@@ -1911,6 +1911,9 @@ _COMPANY_DESC_RE = re.compile(
     r"our\s+(?:mission|vision|values|culture|story|history)|company\s+overview|"
     r"equal\s+opportunit(?:y|ies)(?:\s+employer)?|diversity\s+(?:and|&)\s+inclusion|"
     r"disability\s+confident|we\s+are\s+an?\s+(?:equal|global|leading)|"
+    r"our\s+client\s+is\s+(?:a|an|one\s+of)\b|"
+    r"they\s+are\s+(?:a|an)\s+(?:global|leading|premier|world[- ]leading)\b|"
+    r"their\s+(?:leading|innovative|global|world[- ]class)\s+(?:technolog(?:y|ies)|solutions?|services?)\b|"
     r"life\s+at\s+[A-Z]|about\s+the\s+employer)\b",
     re.I,
 )
