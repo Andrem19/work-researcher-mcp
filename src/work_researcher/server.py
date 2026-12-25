@@ -3515,32 +3515,52 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         limit: int = 12,
         cursor: str | None = None,
         include_details: bool = False,
+        assessments: dict | None = None,
+        include_matrix: bool = False,
     ) -> dict:
-        """Strict hard-gate screening + flexible match/opportunity ranking.
+        """Evidence-based Candidate Match + hard-gate screening and ranking.
 
-        Every applicable gate returns verified_match / verified_fail / unknown with
-        reason, source URL and check date. Only jobs with ALL applicable gates
-        verified_match may appear in `suitable_now`; any verified_fail goes to
-        `excluded`; remaining jobs go to `needs_clarification` with concrete
-        questions. Each card also carries `candidate_match` (weighted estimate
-        0-100), `opportunity_value` (0-100), `match_confidence`,
-        `match_category` (excellent/strong/strategic/low/hard_block), requirement
-        categories (critical/substantial/desirable/unknown), matches, missing
-        compensable gaps and short recommendation reason. `recommendations` is
-        the ranked admissible list: Hard Blocks excluded; >=90% Strong/Excellent;
-        80-89% admitted only when Opportunity Value meets the configurable
-        threshold (default 85); <80% not in the main ranking. This is an expert
-        estimate, not a statistical probability. Responses are compact JSON
-        bounded by `resultBudget`; page with `next_cursor`.
+        Every card carries a Requirement Evidence Matrix built by the calling
+        model (DeepSeek semantic pass) and/or the MCP deterministic extractor.
+        For promising jobs, read the FULL stored job description, extract the
+        essential/preferred requirements and call this tool with
+        `assessments={job_id: {"requirements": [ ... ]}}`. Each requirement row:
+        `original_text` (VERBATIM quote from the job description or title),
+        `normalized`, `category` A/B/C/D, `status` one of VERIFIED_MATCH,
+        TRANSFERABLE_MATCH, PARTIAL_MATCH, LEARNABLE_GAP, CONFIRMED_GAP,
+        UNKNOWN, HARD_BLOCK, `evidence_quote` (VERBATIM from the chosen CV or
+        Permanent Profile for any matched/transferable/partial claim),
+        `evidence_source` cv|profile, `rationale`, `compensable` (bool/text).
+        Use `not_a_requirement=true` with a verbatim quote/rationale to dismiss
+        a duty/bullet that is not a prerequisite. Set `contradictions` for
+        conflicts discovered. MCP validates every quote, downgrades unsupported
+        claims to UNKNOWN, adds requirements omitted by the semantic pass from
+        its deterministic completeness check, deduplicates alternatives (one
+        requirement, not all options cumulative) and computes the score itself:
+        weight B(core)=5, C(supporting)=3, D(desirable)=1; multipliers
+        VERIFIED=1.0, TRANSFERABLE=0.75, PARTIAL=0.5, LEARNABLE=0.25,
+        CONFIRMED_GAP/UNKNOWN=0; UNKNOWN stays in the denominator;
+        potential_match is a separate upper bound, never the confirmed score.
+        Category A eligibility is a separate gate: confirmed critical
+        incompatibility is a Hard Block (excluded regardless of match score);
+        unknown critical stays conditional. Insufficient/incomplete descriptions
+        return match_status=insufficient_evidence (candidate_match=null), not an
+        arbitrary high score. Confidence (high/medium/low) is computed
+        independently from description completeness, source reliability,
+        evidence coverage, unknown critical conditions, contradictions and
+        validation downgrades; low-confidence cards never enter the final
+        recommendation ranking and appear in `priority_clarification`.
+        Thresholds: Excellent 95-100, Strong 90-94, Strategic 80-89 only with
+        Opportunity Value >= configurable threshold (default 85), compensable
+        gaps and non-low confidence; Below 80 not recommended; Hard Block
+        excluded. `recommendations` is the final ranked list; details/matrix can
+        be requested with include_matrix=true. Responses stay compact; page
+        with next_cursor.
 
         `constraints` may separate `mandatory`, `preferences` and technical
-        `defaults`; only user-given conditions become hard gates (no automatic
-        25/50-mile caps or 3-month start window). Salary ranges straddling a
-        strict threshold become unknown; aggregator estimates never prove match
-        or fail. Permanent field travel is separated from possible trips and
-        paid expenses are checked separately. Conflicting stored/description
-        facts add a `data_conflict` gate requiring live primary-source recheck.
-        Duplicate job_ids are counted once (`evaluated`/`unique_evaluated`)."""
+        `defaults`; only user-given conditions become hard gates. Pass
+        `assessments` keyed by job_id for up to `limit` jobs. Duplicate job_ids
+        are counted once."""
         from . import evaluation
 
         if cursor:
@@ -3672,6 +3692,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 cv_text = chosen_doc.get("full_text") or ""
                 cv_source = f"auto_domain:{reason}"
 
+            assessment_map = assessments if isinstance(assessments, dict) else {}
             evaluated: list[dict[str, Any]] = []
             errors: list[dict[str, Any]] = []
             for jid in clean_ids:
@@ -3683,6 +3704,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 evaluated.append(await evaluation.evaluate_job(
                     conn, settings, job, raw_constraints_input, cv_text,
                     cv_id=chosen_cv_id, cv_filename=cv_filename, search_context=ctx,
+                    semantic_assessment=assessment_map.get(jid),
+                    include_matrix=include_matrix,
                 ))
             groups = evaluation.rank_and_group(evaluated)
             recommended_cards = evaluation.build_recommendations(groups)
@@ -3696,26 +3719,72 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             recommendations_summary = []
             for c in recommended_cards[:20]:
                 m = c.get("match") or {}
+                rec_salary = c.get("salary_raw")
                 recommendations_summary.append({
                     "rank": c.get("recommendation_rank"),
                     "job_id": c.get("job_id"),
                     "title": c.get("title"),
                     "company": c.get("company"),
+                    "employer": c.get("company"),
                     "location_text": c.get("location_text"),
+                    "work_mode": c.get("work_mode"),
+                    "salary": rec_salary,
+                    "salary_source": c.get("salary_source"),
+                    "salary_annual_min": c.get("salary_annual_min"),
+                    "salary_annual_max": c.get("salary_annual_max"),
                     "candidate_match": c.get("candidate_match"),
+                    "candidate_match_exact": m.get("candidate_match_exact"),
+                    "potential_match": m.get("potential_match"),
+                    "match_status": m.get("match_status"),
                     "opportunity_value": c.get("opportunity_value"),
                     "match_confidence": c.get("match_confidence"),
                     "match_category": c.get("match_category"),
                     "recommendation_tier": c.get("recommendation_tier"),
                     "ranking_score": c.get("ranking_score"),
                     "recommended": c.get("recommended"),
+                    "category": c.get("match_category"),
+                    "confidence": c.get("match_confidence"),
+                    "chosen_cv": c.get("cv_filename"),
+                    "cv_id": c.get("cv_id"),
                     "reason": c.get("recommendation_reason"),
-                    "matches": (m.get("matches") or [])[:3],
-                    "missing": (m.get("missing") or [])[:3],
-                    "compensable": (m.get("compensable") or [])[:2],
-                    "unknown_conditions": (m.get("unknown_conditions") or [])[:3],
+                    "ranking_reason": c.get("recommendation_reason"),
+                    "matches": (m.get("matches") or [])[:4],
+                    "key_confirmed_matches": (m.get("matches") or [])[:4],
+                    "missing": (m.get("missing") or [])[:4],
+                    "substantive_gaps": (m.get("missing") or [])[:4],
+                    "compensable": (m.get("compensable") or [])[:3],
+                    "compensability": (m.get("compensable") or [])[:3],
+                    "unknown_conditions": (m.get("unknown_conditions") or [])[:4],
+                    "unknowns": (m.get("unknown_conditions") or [])[:4],
+                    "direct_url": c.get("url"),
+                    "url": c.get("url"),
+                    "semantic_used": m.get("semantic_used"),
                     "group": c.get("group"),
                 })
+            priority_cards = []
+            for g in groups.values():
+                for c in g:
+                    m = c.get("match") or {}
+                    if m.get("priority_clarification"):
+                        priority_cards.append(c)
+            priority_cards.sort(key=lambda c: (
+                -int((c.get("match") or {}).get("potential_match") or 0),
+                -int(c.get("candidate_match") or 0),
+                c.get("job_id") or "",
+            ))
+            priority_clarification = [
+                {
+                    "job_id": c.get("job_id"), "title": c.get("title"), "company": c.get("company"),
+                    "candidate_match": c.get("candidate_match"),
+                    "potential_match": (c.get("match") or {}).get("potential_match"),
+                    "match_confidence": c.get("match_confidence"),
+                    "match_status": (c.get("match") or {}).get("match_status"),
+                    "url": c.get("url"),
+                    "missing_information": (c.get("match") or {}).get("insufficient_reasons") or (c.get("match") or {}).get("unknown_conditions") or [],
+                    "next_step": "fetch/refresh full job description and clarify missing facts before ranking; do not treat potential match as confirmed",
+                }
+                for c in priority_cards[:20]
+            ]
             recommendation_counts: dict[str, int] = {}
             for card in [c for g in groups.values() for c in g]:
                 tier = str(card.get("recommendation_tier") or card.get("match_category") or "unknown")
@@ -3730,10 +3799,15 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "excluded": "at least one verified_fail with reason",
                 "unknown_stays_unknown": True,
                 "match_scoring": (
-                    "Candidate Match (0-100) is a weighted estimate, not a probability; "
-                    "Hard Block excludes critical incompatibilities; 80-89% + Opportunity Value "
-                    ">= threshold is a Strategic Opportunity; low match is not recommended."
+                    "Evidence-based Candidate Match: B core weight 5, C supporting 3, D desirable 1; "
+                    "VERIFIED=1.0, TRANSFERABLE=0.75, PARTIAL=0.5, LEARNABLE=0.25, CONFIRMED_GAP/UNKNOWN=0; "
+                    "UNKNOWN stays in denominator; potential_match is a separate upper bound. Category A is "
+                    "a separate Hard Block gate. Incomplete description => insufficient_evidence. Low confidence "
+                    "never enters the final ranking (priority_clarification queue). Excellent 95-100, Strong 90-94, "
+                    "Strategic 80-89 only with Opportunity Value >= threshold, compensable gaps and acceptable confidence."
                 ),
+                "evidence_validation": True,
+                "match_engine_version": "evidence-match-v0.5.2",
             }
             cv_info = {
                 "cv_id": chosen_cv_id, "filename": cv_filename,
@@ -3771,6 +3845,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "counts": counts,
                 "groups": groups,
                 "recommendations": recommendations_summary,
+                "priority_clarification": priority_clarification,
+                "assessment_validation": {
+                    "provided_job_ids": sorted(assessment_map.keys()),
+                    "ignored_job_ids": sorted(k for k in assessment_map if k not in set(clean_ids)),
+                },
                 "recommendation_counts": recommendation_counts,
                 "match_thresholds": match_thresholds,
                 "rules": rules,
@@ -3844,8 +3923,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "evaluationRun": {"id": snapshot_id_val, "reused": bool(reused)},
                 "groups": {"suitable_now": [], "needs_clarification": [], "excluded": []},
                 "recommendations": snapshot.get("recommendations") or [],
+                "priority_clarification": snapshot.get("priority_clarification") or [],
                 "recommendation_counts": snapshot.get("recommendation_counts") or {},
                 "match_thresholds": snapshot.get("match_thresholds") or {},
+                "assessment_validation": snapshot.get("assessment_validation") or {},
                 "verdicts": snapshot.get("verdicts") or [],
                 "rules": snapshot.get("rules") or {},
                 "details_available": True,

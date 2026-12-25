@@ -2,6 +2,54 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.5.2] - 2026-12-25
+
+### Added
+- **Evidence-based Candidate Match (`evidence_match.py`):** Requirement Evidence Matrix
+  validation (verbatim job/CV/profile quotes, unsupported VERIFIED claims downgraded,
+  HARD_BLOCK only for critical A, duplicate dedup, alternatives as one requirement,
+  deterministic completeness reconciliation with source labels), deterministic scoring
+  (B=5/C=3/D=1; 1.0/0.75/0.5/0.25/0), separate potential upper bound, independent
+  confidence, low-confidence priority clarification queue, incomplete-description
+  `insufficient_evidence`, and per-job cache bound to job/description/CV/profile/engine/
+  semantic hashes in existing SQLite.
+- **Competence profile** from the chosen CV and confirmed Permanent Profile cached in SQLite:
+  commercial vs academic vs adjacent/practical vs independent/freelance vs willingness;
+  in-progress degrees never counted as awarded; no equality/diversity fields used.
+- **Two-stage workflow support:** Stage 1 compact filtering; Stage 2 semantic matrix
+  submission for top ~15–25 per direction via `evaluate_jobs(assessments=..., include_matrix=...)`;
+  final `recommendations` carry title/employer, location/work mode, salary/source,
+  Candidate Match, Opportunity Value, confidence, category, chosen CV, confirmed matches,
+  gaps/compensability, unknowns, ranking reason and direct URL.
+- **Opportunity Value v2:** neutral unknown-salary base with cap below strategic threshold,
+  separate offshore/international/rotation, travel/relocation, training/progression,
+  remote/graduate and explicit benefits factors; international/offshore rotational roles no
+  longer failed by daily commute limits from Blackpool; stale wrong stored work-mode metadata
+  ignored for mode but conflict still surfaces a recheck gate.
+- **Critical eligibility coverage:** active SC/DV clearance vs obtainable SC/DBS/BOSIET/OGUK/
+  CSCS; WA/Australian licence mismatch; Singapore/country citizenship/location restrictions;
+  advanced/upper-intermediate language requirements and language alternatives; strict
+  Engineering degree without alternatives; flexible related/portfolio/equivalent-experience
+  degree routes; seniority/architecture scope gaps for Principal/Senior data roles.
+- Tests: `tests/test_v052_evidence_match.py` (16 tests covering formula, unknown denominator,
+  sparse 100% cap, thresholds, Hard Block, low confidence queue, quote validation,
+  alternatives, duplicates, reconciliation, cache binding, MCP summary fields and history
+  preservation). Full suite 213 passed on Windows and WSL Linux.
+- Local expert-reference calibration/control harness:
+  `scripts/evaluate_calibration_v052.py`; 36 real jobs, locked reference and metrics under
+  `data/backups/calibration_v052/` (not committed).
+
+### Changed
+- `evaluate_jobs` accepts `assessments` and `include_matrix`; responses expose
+  `priority_clarification`, `assessment_validation`, improved compact summary and matrix
+  evidence; requirements gate now blocks only on critical/core requirements (desirable gaps
+  lower score/confidence, not gate).
+- Version 0.5.2 across pyproject, package `__version__`, `importlib.metadata`, CLI
+  (`--version`, `doctor`), MCP `get_status`, Skill and Agent Workspace release pins.
+- Python environment synchronized: locked `.venv/Scripts/work-researcher.exe` released by
+  stopping only the Work Researcher MCP process tree; `uv sync --extra dev` now installs
+  `work-researcher-mcp==0.5.2`.
+
 ## [0.5.1] - 2026-12-25
 
 ### Fixed

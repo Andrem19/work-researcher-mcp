@@ -32,6 +32,7 @@ async def cmd_serve(args) -> int:
 
 
 async def cmd_doctor(args) -> int:
+    from . import __version__
     from . import persistence as db
     from .config import ensure_dirs, load_settings
     from .cv_sync import configured_documents
@@ -40,6 +41,7 @@ async def cmd_doctor(args) -> int:
     ensure_dirs(settings)
     await db.init_db(settings.db_path)
     report: dict = {
+        "version": __version__,
         "active_profile": settings.profile_id,
         "profile_name": settings.profile_name,
         "database": str(settings.db_path),
@@ -279,8 +281,11 @@ async def cmd_use_profile(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from . import __version__
+
     p = argparse.ArgumentParser(prog="work-researcher",
                                 description="UK job search & application MCP")
+    p.add_argument("--version", action="version", version=f"work-researcher {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
     sp = sub.add_parser("serve", help="Run the MCP server")

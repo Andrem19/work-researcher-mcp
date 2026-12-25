@@ -1,4 +1,4 @@
-# Workflow and lessons learned (v0.5.1)
+# Workflow and lessons learned (v0.5.2)
 
 One compact path from a request to a verified, honest answer:
 
@@ -21,6 +21,15 @@ get_status / manage_profiles list
 
 ## Invariants moved into the MCP (not model memory)
 
+- **Evidence-based Candidate Match (v0.5.2):** the agent does semantic requirement
+  extraction/matching for top candidates and submits `assessments` to `evaluate_jobs`; MCP
+  validates every quote, reconciles omitted critical/core requirements, deduplicates and
+  computes B=5/C=3/D=1 weighted score with multipliers 1.0/0.75/0.5/0.25/0, UNKNOWN in the
+  denominator, separate `potential_match`, independent confidence (unknown critical → low
+  confidence/priority queue), separate Hard Block gate and insufficient_evidence for
+  incomplete descriptions. Cache is bound to job/description/CV/profile/engine/semantic hashes;
+  criteria changes reuse matrix but recompute opportunity/gates; each search rechecks live
+  status/history.
 - **Argument compatibility (v0.5.1):** MCP normalizes JSON-string objects/arrays
   before validation only when the declared schema expects that type and the
   parsed shape matches; scalar strings are never guessed and invalid values

@@ -16,6 +16,7 @@ import re
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from . import evidence_match as evidence_mod
 from . import geo
 from . import persistence as db
 from . import requirements as req_mod
@@ -89,13 +90,56 @@ def _clip(text: str | None, limit: int = 260) -> str:
 
 
 def clean_description(text: str | None) -> str:
-    """Strip aggregator nav junk while preserving real JD prose."""
+    """Strip aggregator/LinkedIn nav junk while preserving real JD prose."""
     raw = (text or "").strip()
     if not raw:
         return ""
     marker = raw.lower().find("back to last search")
     if marker >= 0:
         raw = raw[marker + len("back to last search"):]
+    low = raw.lower()
+    linkedin_like = any(k in low for k in (
+        "promoted by hirer", "responses managed off linkedin", "clicked apply",
+        "use ai to assess how you fit", "easy apply", "requirements added by the job poster",
+    ))
+    if linkedin_like:
+        m = re.search(r"[Aa]bout\s+(?:[Tt]he\s+)?(?:[Jj]ob|[Rr]ole)(?![a-z])", raw)
+        if m and m.start() < 7000:
+            raw = raw[m.start():]
+        # Drop LinkedIn related-jobs / insights chrome after the real posting.
+        tails = [
+            r"set alert for similar jobs", r"unlock hiring insights",
+            r"similar jobs\s+[A-Z]",
+        ]
+        cut_at = None
+        for pat in tails:
+            mm = re.search(pat, raw, re.I)
+            if mm and (cut_at is None or mm.start() < cut_at):
+                cut_at = mm.start()
+        mc = re.search(r"about the company.{0,220}?followers", raw, re.I | re.S)
+        if mc and (cut_at is None or mc.start() < cut_at):
+            cut_at = mc.start()
+        if cut_at is not None and cut_at > 300:
+            raw = raw[:cut_at]
+        raw = re.sub(r"\s*(?:…|\.\.\.)\s*more\s*$", "", raw, flags=re.I)
+        raw = re.sub(r"\s*(?:…|\.\.\.)\s*more\b", " ", raw, flags=re.I)
+        # LinkedIn job-poster skill requirements are part of the advert; make them a sentence.
+        raw = re.sub(
+            r"requirements added by the job poster\s*[•·\-:]\s*",
+            ". Requirements added by the job poster: ", raw, flags=re.I,
+        )
+    # Aggregator keyword/equal-opportunity/cookie trailers are not part of the role advert.
+    kw = re.search(r"Keywords\s*:", raw)
+    if kw and kw.start() > 300:
+        raw = raw[:kw.start()]
+    for tail_pat in (
+        r"Your\s+choice\s+regarding\s+cookies", r"We\s+use\s+cookies",
+        r"Share\s+Hide\s+Add\s+skills", r"Add\s+skills\s+to\s+your\s+profile",
+        r"Similar\s+Jobs\s+Easy",
+    ):
+        tm = re.search(tail_pat, raw, re.I)
+        if tm and tm.start() > 300:
+            raw = raw[:tm.start()]
     raw = re.sub(r"\bApply for this job\b", " ", raw, flags=re.I)
     raw = re.sub(r"\bAdd to favourites\b", " ", raw, flags=re.I)
     return clean(raw)
@@ -628,6 +672,35 @@ async def _gate_location(
         extra = json.loads(job.get("extra") or "{}")
     except (TypeError, ValueError):
         extra = {}
+    # Offshore/international rotational roles are not daily commutes from Blackpool.
+    loc_policy = str(constraints.get("location_policy") or "auto").lower()
+    desc_low = (job.get("description") or "").lower()
+    loc_title = f"{job.get('title') or ''} {job.get('location_text') or ''}".lower()
+    offshore_context = bool(re.search(
+        r"\b(?:offshore|worldwide|international|seabed|survey\s+vessels?|rotational|rotation|"
+        r"three\s+weeks\s+on|sea\s+days?|offshore\s+days?|fly[-\s]?in[-\s]?fly[-\s]?out|"
+        r"globally\s+mobile|onboard\s+multi[-\s]?role)\b", loc_title + " " + desc_low, re.I,
+    ))
+    mobile_work = bool(re.search(
+        r"\b(?:full[-\s]?time\s+offshore|work\s+(?:primarily\s+)?offshore|offshore\s+role|"
+        r"travel\s+offshore|offshore\s+work|offshore\s+seabed|while\s+onboard|rotational\s+basis|"
+        r"rotational\s+work|locations\s+around\s+the\s+world|worldwide\s+offshore|"
+        r"offshore\s+survey\s+vessels?|globally\s+mobile|sea\s+days?|offshore\s+days?)\b",
+        loc_title + " " + desc_low, re.I,
+    ))
+    if (
+        offshore_context and mobile_work
+        and loc_policy not in ("commute_only", "local_only", "onsite_only")
+        and not re.search(r"\boffice[-\s]?based\b", loc_title + " " + desc_low[:300], re.I)
+        and not (field_travel and constraints.get("field_min_salary") is not None)
+    ):
+        return _gate(
+            "location_commute", MATCH,
+            "Offshore/international rotational or mobile field role — daily commute limit from home does not apply; confirm travel/rotation terms",
+            source=source_url, checked_at=checked_at,
+            facts={"work_mode": work_mode or "field", "international_rotational": True,
+                   "note": "Daily commute limits are not applied to rotational/offshore/mobile roles"},
+        )
     home_location = (
         constraints.get("home_location")
         or (settings.applicant.get("home_location") if settings else None)
@@ -1545,7 +1618,7 @@ def _salary_opportunity_points(annual: float | None) -> float:
         (85000, 97), (100000, 100),
     ]
     if not annual:
-        return 38.0
+        return 45.0
     if annual <= table[0][0]:
         return float(table[0][1])
     if annual >= table[-1][0]:
@@ -1565,12 +1638,17 @@ def _opportunity_value(
     is_full: bool,
     constraints: dict[str, Any] | None = None,
 ) -> tuple[int, list[str], str]:
-    """Opportunity Value 0..100 using only explicit/verified job facts."""
+    """Opportunity Value 0..100 using only explicit job facts.
+
+    Salary-unknown is a neutral base (45), never zero and never high (capped
+    below the strategic opportunity threshold). Confirmed benefits/conditions
+    are scored separately so career attractiveness is not inflated by brand
+    alone or missed when pay is undisclosed.
+    """
     desc = describe or ""
     low = desc.lower()
     factors: list[str] = []
     score = 0.0
-
     src = salary.get("source")
     amin = salary.get("annual_min")
     amax = salary.get("annual_max")
@@ -1580,28 +1658,37 @@ def _opportunity_value(
         score += pts
         factors.append(
             f"advertised salary £{int(amin):,}"
-            + (f"–£{int(amax):,}" if amax and amax != amin else "")
+            + (f"-£{int(amax):,}" if amax and amax != amin else "")
             + f" ({int(round(pts))}/100)"
         )
     elif src == "aggregator_estimate" and amin:
         pts = min(55.0, _salary_opportunity_points(float(amin)) * 0.65)
         score += pts
-        factors.append("only aggregator salary estimate — not treated as confirmed")
+        factors.append("only aggregator salary estimate - not treated as confirmed")
     else:
-        score += 38.0
-        factors.append("salary not stated — opportunity not inflated")
+        score += 45.0
+        factors.append("salary not stated - neutral base (neither zero nor high)")
 
     benefit_groups = [
         (r"offshore uplift|offshore allowance|offshore premium", "offshore uplift", 5.0),
-        (r"door-to-door|travel allowance|paid travel|expenses paid|paid subsistence|paid accommodation", "paid travel/expenses", 4.0),
+        (r"door-to-door|travel allowance|paid travel|expenses paid|paid subsistence|paid accommodation|travel allowances", "paid travel/expenses", 4.0),
         (r"relocation (?:assistance|package|support)|visa sponsorship|sponsorship (?:available|provided)|relocation support", "relocation/visa support", 4.0),
-        (r"\bbonus\b|discretionary bonus|performance bonus|equity|share scheme|stock options", "bonus/equity", 3.0),
-        (r"pension|healthcare|health insurance|private medical|bupa|life assurance", "pension/health benefits", 2.0),
-        (r"training (?:provided|programme|program|opportunities|and development)|structured training|"
-         r"chartership support|professional development|mentoring|progression|career development|"
-         r"development opportunities|funded training|certifications?", "training/progression", 7.0),
-        (r"\boffshore\b|\brotation\b|\brotational\b|\binternational\b|\bworldwide\b|\boverseas\b|\bexpat\b", "offshore/international/rotation exposure", 5.0),
-        (r"\bgraduate scheme\b|graduate programme|graduate program|early careers", "graduate/structured programme", 3.0),
+        (r"\b(?:annual|yearly|performance|discretionary|company|joining|signing)\s+bonus\b|"
+         r"\bbonus\s+(?:scheme|package|potential|opportunity)\b|"
+         r"\b(?:company|share|equity)\s+(?:scheme|plan|award|package|compensation)\b|stock options", "bonus/equity", 3.0),
+        (r"pension|healthcare|health insurance|private medical|bupa|life assurance|life insurance", "pension/health benefits", 2.0),
+        (r"training (?:will be )?(?:provided|programme|program|opportunities|and development|and career)|"
+         r"full training|structured training|boskalis academy|chartership support|professional development|"
+         r"mentoring|mentor|funded training|certifications?|gain hands-on experience|explore new technologies", "training/development", 4.0),
+        (r"progression|career opportunities|career development|career progression|development opportunities|"
+         r"excellent career|long-term career|progression opportunities|clear career path", "career progression/opportunities", 4.0),
+        (r"\boffshore\b|\bworldwide\b|\binternational\b|\boverseas\b|\bexpat\b|locations around the world|"
+         r"global projects|multi-role survey vessels", "international/offshore career exposure", 7.0),
+        (r"\brotation\b|\brotational\b|three weeks on|weeks on|sea days?|offshore days?|12-hour shifts|"
+         r"extended periods|survey vessels?|project-dependent offshore", "rotation/offshore working pattern", 3.0),
+        (r"\bgraduate scheme\b|graduate programme|graduate program|graduate developer|early careers|"
+         r"graduate role|recent graduates", "graduate/structured programme", 3.0),
+        (r"\b(?:30|33|25|28)\s+days?\s+(?:bookable\s+)?(?:annual\s+)?leave\b|\bholiday entitlements?\b", "annual leave", 2.0),
     ]
     for pattern, label, pts in benefit_groups:
         if re.search(pattern, low):
@@ -1613,18 +1700,22 @@ def _opportunity_value(
     elif work_mode == "hybrid":
         score += 3.0
         factors.append("hybrid (+3)")
-    if location_status == "ok":
+    if location_status in ("ok", "verified_match", MATCH):
         score += 3.0
-        factors.append("location/commute verified (+3)")
-    elif location_status == "caution":
+        factors.append("location/offshore travel basis verified (+3)")
+    elif location_status in ("caution", UNKNOWN):
         score += 1.0
-        factors.append("field/travel role with caution (+1)")
+        factors.append("location/work-mode needs confirmation (+1)")
     if constraints and (constraints.get("preferences") or {}).get("prefer_remote") and work_mode == "remote":
         score += 2.0
         factors.append("matches remote preference (+2)")
+    # Unknown salary must not look high; cap below the Strategic Opportunity threshold.
+    if not (src == "advertised" and amin):
+        score = min(score, 80.0 if src != "aggregator_estimate" else 75.0)
+        factors.append("salary not confirmed - opportunity capped below strategic threshold")
     if not is_full:
         score = min(score, 55.0)
-        factors.append("incomplete description — opportunity capped")
+        factors.append("incomplete description - opportunity capped")
     score = round(max(0.0, min(100.0, score)), 1)
     if not is_full:
         conf = "low"
@@ -1634,37 +1725,7 @@ def _opportunity_value(
         conf = "medium"
     else:
         conf = "medium" if is_full else "low"
-    return int(round(score)), factors[:8], conf
-
-
-def _match_category(
-    candidate_match: int,
-    opportunity_value: int,
-    hard_block: bool,
-    thresholds: dict[str, Any],
-) -> tuple[str, str, bool, str]:
-    excellent = int(thresholds.get("excellent_match", 95))
-    strong = int(thresholds.get("strong_match", 90))
-    strat_min = int(thresholds.get("strategic_min_match", 80))
-    strat_opp = int(thresholds.get("strategic_min_opportunity", 85))
-    low = int(thresholds.get("low_match_threshold", 80))
-    if hard_block:
-        return "hard_block", "hard_block", False, "Hard Block: критическое обязательное требование не выполнено"
-    if candidate_match >= excellent:
-        return "excellent", "excellent_match", True, f"Excellent Match {candidate_match}% — рекомендуемая вакансия"
-    if candidate_match >= strong:
-        return "strong", "strong_match", True, f"Strong Match {candidate_match}% — рекомендуется к подаче"
-    if candidate_match >= strat_min and opportunity_value >= strat_opp:
-        return (
-            "strategic", "strategic_opportunity", True,
-            f"Strategic Opportunity: соответствие {candidate_match}% компенсируется привлекательностью {opportunity_value}%",
-        )
-    if candidate_match < low:
-        return "low", "low_match", False, f"Low Match {candidate_match}% (<{low}%) — ниже основного порога"
-    return (
-        "low", "below_strategic_threshold", False,
-        f"Соответствие {candidate_match}%, но Opportunity Value {opportunity_value}% ниже порога {strat_opp}%",
-    )
+    return int(round(score)), factors[:10], conf
 
 
 def build_recommendations(groups: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -1708,6 +1769,8 @@ async def evaluate_job(
     cv_id: str | None = None,
     cv_filename: str | None = None,
     search_context: dict[str, Any] | None = None,
+    semantic_assessment: dict[str, Any] | list | None = None,
+    include_matrix: bool = False,
 ) -> dict[str, Any]:
     """Evaluate one job with strict hard gates; return compact card + group."""
     constraints, cmeta = normalize_constraints(constraints)
@@ -1727,12 +1790,30 @@ async def evaluate_job(
     # --- recomputed work mode / travel nature / office days / salary --------
     stored_wm = extra.get("work_mode")
     stored_wm_source = extra.get("work_mode_source")
-    classified_wm = geo.classify_work_mode(job.get("title"), desc) or None
-    explicit_wm = (
-        stored_wm if stored_wm in ("remote", "hybrid", "on_site", "field")
-        and stored_wm_source == "observed_payload" else None
+    wm_title = f"{job.get('title') or ''} {job.get('location_text') or ''}".strip()
+    classified_wm = geo.classify_work_mode(wm_title, desc) or None
+    # Recompute from the live/text fields; ignore clearly stale derived metadata
+    # (e.g. an old "on_site" label when the advert states mode not stated, or
+    # "hybrid" when the role location explicitly says Remote and no office days exist).
+    loc_low = f"{job.get('title') or ''} {job.get('location_text') or ''}".lower()
+    has_onsite_evidence = bool(re.search(r"\b(?:on[-\s]?site|office[-\s]?based|in[-\s]?person|\d+\s*days?\s*(?:a|per)\s*week\s*(?:in|at)\s*(?:the\s+)?office)\b", f"{loc_low} {desc[:2500].lower()}"))
+    stale_on_site = stored_wm == "on_site" and not has_onsite_evidence
+    stale_hybrid_remote = (
+        stored_wm == "hybrid" and classified_wm == "remote"
+        and bool(re.search(r"\bremote\b", loc_low))
+        and geo.extract_office_days(desc) is None
+        and not re.search(r"\bhybrid\s+(?:role|working\s+arrangement|schedule)\b", desc[:2500], re.I)
     )
+    stored_usable = (
+        stored_wm in ("remote", "hybrid", "on_site", "field")
+        and stored_wm_source == "observed_payload"
+        and not stale_on_site and not stale_hybrid_remote
+    )
+    explicit_wm = stored_wm if stored_usable else None
     data_conflicts: list[dict[str, Any]] = []
+    # Record any conflicting stored vs recomputed work mode (source may be stale/missing);
+    # the live description/location wins for the working mode, but the conflict still
+    # requires a primary-source recheck gate.
     if stored_wm in ("remote", "hybrid", "on_site", "field") and classified_wm and stored_wm != classified_wm:
         data_conflicts.append({
             "kind": "work_mode",
@@ -1835,9 +1916,24 @@ async def evaluate_job(
             facts={"prior_attempts": len(prior_other)},
         ))
 
-    # --- 3. requirements (categories A/B/C/D + Candidate Match) -------------
-    req_gate, req_obj, match = _assess_requirements_v2(
-        desc, cv_text, is_full, source_url, checked_at, entry_facts,
+    # --- 3. requirements (evidence matrix + Candidate Match) ----------------
+    req_gate, req_obj, match = await evidence_mod.assess_job(
+        conn,
+        job_id=jid,
+        title=job.get("title") or "",
+        desc=desc,
+        source_url=source_url,
+        source=job.get("source"),
+        is_full=is_full,
+        cv_text=cv_text,
+        cv_id=cv_id or "cv",
+        cv_filename=cv_filename or "unknown.docx",
+        applicant=(settings.applicant if settings is not None else None),
+        profile_id=str(getattr(settings, "profile_id", None) or "default") if settings is not None else "default",
+        semantic_assessment=semantic_assessment,
+        data_conflicts=data_conflicts,
+        include_matrix=include_matrix,
+        location_text=str(job.get("location_text") or ""),
     )
     gates.append(req_gate)
 
@@ -2013,7 +2109,7 @@ async def evaluate_job(
             ))
 
     # --- 9. training ad guard ------------------------------------------------
-    if extra.get("training_offer") or _TRAINING_RE.search(desc):
+    if _TRAINING_RE.search(desc):
         gates.append(_gate(
             "not_training_ad", FAIL, "Paid training/course advert rather than a real job",
             source=source_url, checked_at=checked_at,
@@ -2043,11 +2139,10 @@ async def evaluate_job(
         loc_gate.get("status") if loc_gate else None,
         is_full, cmeta,
     )
-    category, tier, recommended, rec_reason = _match_category(
-        int(match.get("candidate_match") or 0), opp_value,
-        bool(match.get("hard_block")), thresholds,
+    category, tier, recommended, rec_reason = evidence_mod.categorize(match, opp_value, thresholds)
+    ranking_score = round(
+        0.5 * float(match.get("candidate_match") or 0) + 0.5 * opp_value, 1
     )
-    ranking_score = round(0.5 * float(match.get("candidate_match") or 0) + 0.5 * opp_value, 1)
     match.update({
         "opportunity_value": opp_value,
         "opportunity_confidence": opp_conf,
@@ -2058,6 +2153,10 @@ async def evaluate_job(
         "ranking_score": ranking_score,
         "recommendation_reason": rec_reason,
     })
+    if category in ("low", "insufficient_evidence") and match.get("confidence") == "low" and not match.get("hard_block"):
+        match["priority_clarification"] = True
+    if category == "insufficient_evidence":
+        match["recommended"] = False
     related_opportunities = None
     agency_ref = _agency_reference(desc)
     if agency_ref and job.get("company"):
@@ -2222,12 +2321,17 @@ async def evaluate_job(
         "requirements_status": req_obj["status"],
         "requirements": req_obj,
         "candidate_match": match.get("candidate_match"),
+        "candidate_match_exact": match.get("candidate_match_exact"),
+        "potential_match": match.get("potential_match"),
+        "match_status": match.get("match_status"),
+        "match_engine_version": match.get("match_engine_version"),
         "opportunity_value": opp_value,
         "match_confidence": match.get("confidence"),
         "match_category": category,
         "recommendation_tier": tier,
         "recommended": recommended,
         "hard_block": bool(match.get("hard_block")),
+        "priority_clarification": bool(match.get("priority_clarification")),
         "ranking_score": ranking_score,
         "recommendation_reason": rec_reason,
         "match": match,

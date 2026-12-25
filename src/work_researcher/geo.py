@@ -21,7 +21,7 @@ import httpx
 
 from .config import Settings
 
-UA = "work-researcher-mcp/0.5.1 (job-search agent; contact via config)"
+UA = "work-researcher-mcp/0.5.2 (job-search agent; contact via config)"
 
 # Strong remote markers (not bare "work from home" buried in benefits).
 FULL_REMOTE_PAT = re.compile(
@@ -102,6 +102,12 @@ def classify_work_mode(title: str | None, description: str | None) -> str | None
     """Classify work mode accurately without treating benefits-section WFH as remote."""
     t = title or ""
     d = description or ""
+    # "Salary, hybrid days, visa terms not stated" is an unknown, not a hybrid policy.
+    d = re.sub(
+        r"\b(?:hybrid(?:\s+(?:days|working|work))?|remote(?:\s+working)?|work(?:ing)?\s+from\s+home|wfh)\b"
+        r"[^.]{0,60}?\b(?:not\s+stated|not\s+specified|unknown|tbd)\b",
+        " ", d, flags=re.I,
+    )
     text = f"{t} {d}".strip()
     if not text:
         return None
@@ -119,6 +125,12 @@ def classify_work_mode(title: str | None, description: str | None) -> str | None
 
     if STRONG_FIELD_PAT.search(text):
         return "field"
+    # An explicit Remote title/location outranks generic company hybrid policy prose.
+    if has_title_remote and not OFFICE_DAYS_RE.search(d) and not re.search(
+        r"\b(?:hybrid\s+(?:role|working\s+arrangement|schedule)|requires?\s+(?:attending|presence)|"
+        r"\d+\s*days?\s+(?:a|per)\s+week\s+(?:in|at)\s+(?:the\s+)?office)\b", d, re.I,
+    ):
+        return "remote"
     if has_hybrid:
         return "hybrid"
     if has_full_remote or has_title_remote:

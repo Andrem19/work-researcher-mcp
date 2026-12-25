@@ -1,4 +1,4 @@
-# Work Researcher MCP v0.5.1
+# Work Researcher MCP v0.5.2
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -169,6 +169,45 @@ drive_file_id = "1pLauXGAd-Z9SGsacZisp0BXj6qhpaYnJ"
   warning; never delete working files or corrupt the index. A local file that
   is missing/corrupt while Drive is unreachable is marked unavailable and the
   MCP refuses to start/record an application with an unverified CV.
+
+## v0.5.2: evidence-based Candidate Match and production acceptance
+
+- **Requirement Evidence Matrix (hybrid MCP + DeepSeek):** for promising jobs the agent submits
+  structured semantic requirement rows via `evaluate_jobs(assessments={job_id: ...})`; MCP
+  validates every job/CV/profile quote (unsupported VERIFIED claims downgraded), reconciles
+  omitted critical/core requirements via a deterministic completeness check, deduplicates, and
+  computes Candidate Match deterministically: B(core)=5, C(supporting)=3, D(desirable)=1;
+  VERIFIED=1.0, TRANSFERABLE=0.75, PARTIAL=0.5, LEARNABLE=0.25, GAP/UNKNOWN=0; UNKNOWN stays in
+  the denominator. Category A is a separate Hard Block gate; `potential_match` is a separate
+  upper bound never used as the confirmed score. Incomplete description returns
+  `insufficient_evidence` (`candidate_match: null`).
+- **Independent confidence:** computed from description completeness/source reliability,
+  evidence coverage, unknown critical/core items, contradictions and validation downgrades.
+  Low-confidence cards never enter the final ranking and appear in `priority_clarification`.
+- **Competence profile & cache:** structured competencies parsed from the chosen CV and confirmed
+  Permanent Profile (commercial vs academic vs adjacent/freelance vs willingness; in-progress
+  degree not obtained) cached in existing SQLite. Match cache key binds job ID + description
+  hash + CV hash + Permanent Profile version + engine version + semantic hash; criteria changes
+  reuse the matrix but recompute opportunity/gates; each search still rechecks live
+  status/history.
+- **Opportunity Value:** unknown salary is a neutral base (capped below strategic threshold,
+  never zero/high); explicit offshore/international/rotation, paid travel/relocation,
+  training/progression and remote/graduate factors are scored separately; international
+  offshore rotational roles are not failed by Blackpool daily-commute limits.
+- **Examples fixed via root causes:** SLB strict Engineering degree no longer passes on Geology;
+  Halliburton/Sophos flexible degree/portfolio alternatives verified per advert; MJ Quinn's
+  poster-added 1+ years JavaScript requirement detected alongside the Python-or-JavaScript
+  alternative; Harnham Principal seniority/truncated advert returns low/insufficient instead of
+  85%; Gardline offshore attractiveness raised; Zendesk mandatory language alternative detected
+  as Hard Block; DV/SC active clearance, WA licence and country work-authorization restrictions
+  handled as critical eligibility; obtainable BOSIET/OGSC/DBS/CSCS routes are learnable, not
+  Hard Blocks.
+- **Calibration/control set:** 36 real stored vacancies (20 calibration incl. all named problem
+  jobs + 16 independent control) with independent expert reference locked before implementation;
+  full comparison saved locally under `data/backups/calibration_v052/` (not committed).
+- **Environment:** PYTHON metadata and console executable synchronized to 0.5.2 (`importlib.metadata`,
+  CLI `--version`, `doctor`, MCP `get_status`). Tests: 213 passed on Windows/WSL (197 prior + 16
+  evidence-match tests).
 
 ## v0.5.1: evaluation, browser and status-metadata improvements
 

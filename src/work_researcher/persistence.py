@@ -189,6 +189,30 @@ CREATE TABLE IF NOT EXISTS job_source_urls (
     last_seen TEXT NOT NULL,
     PRIMARY KEY (content_hash, source, source_url_key)
 );
+CREATE TABLE IF NOT EXISTS competency_profiles (
+    cache_key TEXT PRIMARY KEY,
+    profile_id TEXT,
+    cv_id TEXT,
+    cv_sha256 TEXT,
+    profile_version TEXT,
+    parser_version TEXT,
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS match_evaluations (
+    evaluation_key TEXT PRIMARY KEY,
+    job_id TEXT,
+    desc_sha256 TEXT,
+    cv_sha256 TEXT,
+    profile_version TEXT,
+    engine_version TEXT,
+    semantic_hash TEXT,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_match_eval_job ON match_evaluations(job_id);
+CREATE INDEX IF NOT EXISTS idx_match_eval_updated ON match_evaluations(updated_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_posted ON jobs(posted_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_hash ON jobs(content_hash);
 CREATE INDEX IF NOT EXISTS idx_apps_job ON applications(job_id);

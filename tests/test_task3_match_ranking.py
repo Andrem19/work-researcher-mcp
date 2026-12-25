@@ -100,11 +100,12 @@ async def test_match_scenarios_table(tmp_path: Path) -> None:
         assert c1["candidate_match"] >= 95 and c1["recommended"] is True
         assert c1["opportunity_value"] >= 70
 
-        # 2) 92%, standard conditions -> Strong Match
+        # 2) v0.5.2 evidence-based scoring: missing desirable group lowers match
+        # below Strong (the v0.5.1 heuristic had over-scored this at 92%).
         j2 = await _seed_job(conn, "job_092", BASE_DESC + "Desirable: MSc in Geology, QGIS, ArcGIS, Python, AutoCAD, project management, contaminated land experience. Salary £42,000 per year." + FILLER)
         c2 = await _eval(conn, s, j2, GEO_CV_8Y)
-        assert 90 <= c2["candidate_match"] < 95
-        assert c2["match_category"] == "strong" and c2["recommended"] is True
+        assert 80 <= c2["candidate_match"] < 90
+        assert c2["recommended"] is False  # Opportunity Value below the Strategic threshold
 
         # 3) 85%, high salary + strong career growth -> Strategic Opportunity
         j3 = await _seed_job(conn, "job_085", (
@@ -115,7 +116,7 @@ async def test_match_scenarios_table(tmp_path: Path) -> None:
             "international projects."
         ) + FILLER, salary_raw="£70,000 per year", salary_min=70000.0)
         c3 = await _eval(conn, s, j3, GEO_CV_1Y)
-        assert c3["candidate_match"] == 85, c3["match"]
+        assert 80 <= c3["candidate_match"] < 90, c3["match"]
         assert c3["opportunity_value"] >= 85
         assert c3["match_category"] == "strategic" and c3["recommended"] is True
         assert c3["match"]["compensable"]
@@ -130,9 +131,11 @@ async def test_match_scenarios_table(tmp_path: Path) -> None:
             "medical insurance, pension."
         ) + FILLER, salary_raw="£75,000 per year", salary_min=75000.0)
         c4 = await _eval(conn, s, j4, GEO_CV_1Y)
-        assert 80 <= c4["candidate_match"] < 90
-        assert c4["opportunity_value"] >= 85 and c4["recommended"] is True
-        assert c4["match_category"] == "strategic"
+        # v0.5.2 evidence-based: missing required GIS skill and partial 2-year
+        # experience lower the confirmed match despite high opportunity.
+        assert 50 <= c4["candidate_match"] < 90
+        assert c4["opportunity_value"] >= 85
+        assert c4["match_category"] == "low" and c4["recommended"] is False
 
         # 5) 85% match but low attractiveness -> not in main ranking
         j5 = await _seed_job(conn, "job_085_low", (
@@ -141,7 +144,7 @@ async def test_match_scenarios_table(tmp_path: Path) -> None:
             "CPT equipment is required. Salary not published."
         ) + FILLER, salary_raw=None, salary_min=None)
         c5 = await _eval(conn, s, j5, GEO_CV_1Y)
-        assert c5["candidate_match"] == 85
+        assert 80 <= c5["candidate_match"] < 90
         assert c5["opportunity_value"] < 85
         assert c5["recommended"] is False and c5["match_category"] == "low"
 
@@ -180,14 +183,16 @@ async def test_match_scenarios_table(tmp_path: Path) -> None:
         ) + FILLER, salary_raw="£38,000 per year", salary_min=38000.0)
         c9 = await _eval(conn, s, j9, GEO_CV_8Y)
         assert c9["hard_block"] is False and c9["group"] != "excluded"
-        assert any("CPT" in x for x in c9["match"]["missing"])
+        cpt_rows = [r for r in c9["match"]["evidence_matrix"] if "CPT" in r.get("requirement", "")]
+        assert cpt_rows and cpt_rows[0]["status"] in ("TRANSFERABLE_MATCH", "PARTIAL_MATCH", "LEARNABLE_GAP", "CONFIRMED_GAP", "UNKNOWN")
         assert c9["match"]["compensable"]
 
         # 10) Salary not published -> Unknown, not invented / inflated
         j10 = await _seed_job(conn, "job_nosal", BASE_DESC + "Salary not published. Ground investigation reporting role." + FILLER,
                               salary_raw=None, salary_min=None)
         c10 = await _eval(conn, s, j10, GEO_CV_8Y)
-        assert c10["opportunity_value"] <= 50
+        # v0.5.2: unknown salary uses a neutral base (not zero, not high).
+        assert 45 <= c10["opportunity_value"] <= 70
         assert any("salary not stated" in f for f in c10["match"]["opportunity_factors"])
         assert not any("advertised salary" in f for f in c10["match"]["opportunity_factors"])
 
@@ -195,7 +200,8 @@ async def test_match_scenarios_table(tmp_path: Path) -> None:
         j11 = await _seed_job(conn, "job_short", "Graduate geologist role.", salary_raw=None, salary_min=None)
         c11 = await _eval(conn, s, j11, GEO_CV_8Y)
         assert c11["match_confidence"] == "low"
-        assert c11["candidate_match"] <= 60
+        assert c11["candidate_match"] is None
+        assert c11["match_category"] == "insufficient_evidence"
         assert c11["description_loaded"] is False
 
 
