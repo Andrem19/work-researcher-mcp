@@ -2,6 +2,55 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.5.4] - 2026-12-25
+
+### Changed
+- **Candidate Match accuracy (hybrid semantic + MCP):** requirement classification into
+  eligibility / core competency / preferred / desirable / future duty / employer-trained
+  skill / employment condition / company description / service info; excludes posting/
+  requisition/title metadata, company prose, benefits-only and pure future-duty rows;
+  merges duplicate concepts across wordings; separates eligibility and conditions from
+  professional Candidate Match; unknown/confirmed-gap conditions (rotation, visa, flights,
+  benefits) never lower professional match; certificate timing distinguishes active/
+  before-application (possible Hard Block) from before-start/employer-provided/unknown
+  (never Hard Block); entry-level/graduate/trainee core learnable gaps and unresolved
+  general experience get partial credit while concrete named tool gaps still count;
+  semantic completeness review records omitted deterministic items without adding false
+  rows; re-evaluating without assessments reuses the latest cached semantic result.
+- **Opportunity Value & ranking:** confirmed vs potential attractiveness separated
+  (`opportunity_confirmed`, `opportunity_potential`); unknown salary uses a neutral base
+  and no longer has an artificial below-strategic cap; explicit career growth, training/
+  mentoring, early-career pathways, high-growth tech/data exposure, remote/hybrid,
+  offshore/rotation/international exposure, benefits, long-term pipeline and geology +
+  data/software domain synergy are scored; unconfirmed pay never looks maximal.
+- **Constraints path:** supported keys from `preferences` (min_salary, field_min_salary,
+  field_requires_expenses, etc.) are now honoured and reflected in `constraints_used`;
+  unsupported keys are listed in `constraints_split.ignored_preferences`; snapshot
+  pagination preserves constraints; non-GBP or unknown salary produces an honest unknown
+  gate, never an invented comparison; international/offshore rotational roles are exempt
+  from Blackpool daily commute limits.
+- **Schemas/work mode:** `work_mode="offshore"` accepted end-to-end in
+  browser_extract_cards/ObservationIn/submit_job_observations/DB/evaluation/filters;
+  separate `rotation_pattern` (rotation/FIFO/residential) distinguishes offshore, onshore
+  field, rotation and residential roles without collapsing offshore to field.
+- **Pagination/compact:** fixed zero-record pages caused by large coverage diagnostics
+  evicting all records (search/evaluate/list/observations); useful records are packed
+  first, diagnostics attach only when they fit, minimal-record fallback prevents stalled
+  cursors, and `list_stored_jobs` cursors now encode the full query scope.
+- **Browser tools:** `browser_extract_cards` now filters Reed account/search/category/nav
+  links structurally, climbs to real card metadata containers, extracts path-based IDs on
+  known boards, detects Reed/pager next controls, parses structured JSON-LD JobPosting and
+  handles LinkedIn/Rigzone/Workday/generic career links; `browser_inspect_form` verified
+  across Indeed, SmartRecruiters, Eploy, Workday, SuccessFactors and Ashby; `browser_set`
+  supports custom combobox options plus radio/checkbox values.
+- **Skill/instructions/release:** compact 14-step Skill v0.5.4 with ATS playbooks and
+  explicit tool-call/schema-error recovery guidance (direct object arguments; no wrapper
+  priming); Agent Workspace pins/lock/docs updated. 241 pytest tests pass on Windows and
+  WSL; saved-real-data production acceptance covers Geology/Geotechnical, Data/Software
+  and International Offshore/Oil & Gas/MWD/LWD with zero service rows, zero duplicates
+  and 100% reference Hard Block/category agreement (live search remains pending owner
+  permission).
+
 ## [0.5.3] - 2026-12-25
 
 ### Added

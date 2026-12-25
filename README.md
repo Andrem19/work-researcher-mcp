@@ -1,4 +1,4 @@
-# Work Researcher MCP v0.5.3
+# Work Researcher MCP v0.5.4
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -173,6 +173,26 @@ drive_file_id = "1pLauXGAd-Z9SGsacZisp0BXj6qhpaYnJ"
   warning; never delete working files or corrupt the index. A local file that
   is missing/corrupt while Drive is unreachable is marked unavailable and the
   MCP refuses to start/record an application with an unverified CV.
+
+## v0.5.4: Final stabilization — Candidate Match, Opportunity, pagination, browser & schemas
+
+- **Candidate Match:** nine-way requirement classification, clean deterministic fallback
+  (no service/requisition/company/duty noise or duplicate rows), semantic completeness
+  review, eligibility/conditions separation, certificate timing (before-application vs
+  before-start/employer-provided/unknown), entry-level partial credit, duplicate concept
+  merging, and cached semantic reuse on re-evaluation.
+- **Opportunity/constraints:** confirmed vs potential opportunity split, rebalanced
+  explicit growth/training/remote/domain-synergy factors, unknown-salary neutral base,
+  full preferences/constraints pass-through with ignored-key reporting, non-GBP salary
+  honesty, and offshore/rotation commute exemption.
+- **Stability:** fixed compact zero-record pagination, self-contained list cursors,
+  offshore work_mode/rotation_pattern schema, Reed/multi-board/JSON-LD card extraction,
+  custom combobox setting, ATS form inspection (Workday, SuccessFactors, Indeed, Eploy,
+  Ashby, SmartRecruiters), and compact 14-step Skill/ATS playbooks.
+- **Verification:** 241 tests pass on Windows/WSL; mock benchmark 66,437 bytes (-74.5% vs
+  v0.5.2 baseline) and 0 browser_eval calls (-100%); saved-real-data acceptance covers
+  three production tasks with zero service metadata rows/duplicate matrix rows. Live
+  production search/application acceptance remains pending explicit owner permission.
 
 ## v0.5.3: Stage 3 compact responses, batch browser tools and paginated pipelines
 

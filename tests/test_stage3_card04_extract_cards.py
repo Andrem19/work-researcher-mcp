@@ -180,6 +180,85 @@ async def test_extract_cards_dedup_metadata_shadow_pagination_and_filters(env) -
     assert "job" in desc and "shadow" in desc and "salary" in desc and "pagination" in desc
 
 
+async def test_extract_cards_reed_account_category_links_filtered_and_pagination(env) -> None:
+    _s, mcp, srv = env
+    await _call(mcp, "browser_open", {"url": srv.base_url + "/reed-jobs"})
+    data, raw = await _call(mcp, "browser_extract_cards", {})
+    _assert_bounded(data, raw)
+    assert data["ok"] is True
+    cards = data["cards"]
+    assert data["total_unfiltered"] == data["total"] == data["returned"] == 3
+    hrefs = [c["href"] for c in cards]
+    assert all("/account/" not in h for h in hrefs)
+    assert not any(h.endswith("-jobs") or "keywords=" in h for h in hrefs)
+    assert hrefs == [
+        "https://www.reed.co.uk/jobs/offshore-sub-agent/57670603",
+        "https://www.reed.co.uk/jobs/geotechnical-engineer-chartership-support/57632209",
+        "https://www.reed.co.uk/jobs/geotechnical-engineer/57678769",
+    ]
+    c1 = cards[0]
+    assert c1["title"] == "Offshore Sub Agent"
+    assert c1["company"] == "Sub Agent Geotech Ltd"
+    assert c1["location"] == "Aberdeen"
+    assert c1["salary"] == {"raw": "£350 - £400 per day", "currency": "GBP", "period": "day"}
+    assert c1["source_job_id"] == "57670603"
+    assert c1["posted_at"] == "3 days ago"
+    assert c1["source"] == "reed"
+    c2 = cards[1]
+    assert c2["company"] == "GroundWorks Consultancy"
+    assert c2["location"] == "London"
+    assert c2["salary"]["currency"] == "GBP" and c2["salary"]["period"] == "year"
+    c3 = cards[2]
+    assert c3["requisition_id"] == "REQ-9911"
+    assert c3["source_job_id"] == "57678769" or c3["source_job_id"] == "REQ-9911"
+    pag = data["pagination"]
+    assert pag["found"] is True
+    assert pag["next_url"] == srv.base_url + "/reed-jobs?page=2"
+    assert pag["disabled"] is False and isinstance(pag["ref"], int)
+
+
+async def test_extract_cards_multi_board_structures_and_jsonld(env) -> None:
+    _s, mcp, srv = env
+    await _call(mcp, "browser_open", {"url": srv.base_url + "/multi-board"})
+    data, raw = await _call(mcp, "browser_extract_cards", {})
+    _assert_bounded(data, raw)
+    assert data["total_unfiltered"] == data["total"] == 5
+    cards = data["cards"]
+    assert not any("/jobs/search" in c["href"] or c["href"].endswith("-jobs") for c in cards)
+    by_title = {c["title"]: c for c in cards}
+    li = by_title["Geoscience Data Engineer"]
+    assert li["source"] == "linkedin" and li["source_job_id"] in {"LI-7001", "4123456789"}
+    assert li["company"] == "Subsurface Analytics Ltd" and li["location"] == "United Kingdom"
+    assert li["salary"] == {"raw": "$120,000 per year", "currency": "USD", "period": "year"}
+    assert li["work_mode"] == "remote" and li["contract_type"] == "full_time"
+    rz = by_title["Offshore Geologist"]
+    assert rz["source"] == "rigzone.com" and rz["company"] == "Gulf Survey Services"
+    assert rz["salary"]["currency"] == "USD" and rz["salary"]["period"] == "day"
+    assert rz["work_mode"] == "offshore"
+    wd = by_title["Field Geologist - Land"]
+    assert wd["source"] == "fugro.wd3.myworkdayjobs.com"
+    assert wd["requisition_id"] == "R0031974"
+    assert wd["salary"]["currency"] == "USD" and wd["salary"]["period"] == "year"
+    ca = by_title["Geotechnical Engineer"]
+    assert ca["company"] == "North Atlas Geo" and ca["location"] == "Toronto, Canada"
+    assert ca["salary"]["currency"] == "CAD" and ca["salary"]["period"] == "year"
+    gov = by_title["Graduate Geologist"]
+    assert gov["source_job_id"] == "GOV-9001" and gov["location"] == "Edinburgh"
+    assert gov["salary"]["currency"] == "GBP"
+
+    # JSON-LD JobPosting extraction on a list page with no anchor cards.
+    await _call(mcp, "browser_open", {"url": srv.base_url + "/jobs-jsonld"})
+    ld, ld_raw = await _call(mcp, "browser_extract_cards", {})
+    _assert_bounded(ld, ld_raw)
+    assert ld["total"] == 2
+    ld_titles = {c["title"] for c in ld["cards"]}
+    assert ld_titles == {"Graduate Engineering Geologist", "Field Geologist"}
+    first = next(c for c in ld["cards"] if c["title"] == "Graduate Engineering Geologist")
+    assert first["company"] == "North Geo Ltd" and first["location"] == "Blackpool, Lancashire, GB"
+    assert first["salary"]["currency"] == "GBP" and first["salary"]["period"] == "year"
+    assert first["source_job_id"] == "88664422"
+
+
 async def test_extract_cards_complex_pagination_byte_cap_and_limit(env) -> None:
     _s, mcp, srv = env
     await _call(mcp, "browser_open", {"url": srv.base_url + "/complex-jobs"})

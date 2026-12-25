@@ -117,6 +117,7 @@ class ObservationIn(BaseModel):
     contract_type: str | None = None
     work_from_home: bool | None = None
     work_mode: str | None = None
+    rotation_pattern: str | None = None
     source_job_id: str | None = None
     observed_at: datetime | None = None
     discovered_via: str | None = None
@@ -148,6 +149,7 @@ class ObservationIn(BaseModel):
         _merge("salary_raw", "salary", "salaryText")
         _merge("description", "text")
         _merge("work_mode", "workMode", "work_type")
+        _merge("rotation_pattern", "rotationPattern", "work_pattern", "rotation")
         _merge("source_job_id", "sourceJobId", "external_id")
         # Known metadata emitted by browser extraction (derived/provenance only).
         for meta in ("canonical_url_key", "external_identity", "frame_url", "extraction"):
@@ -176,13 +178,38 @@ class ObservationIn(BaseModel):
             "on_site": "on_site", "onsite": "on_site", "office": "on_site",
             "office_based": "on_site", "in_person": "on_site",
             "field": "field", "field_based": "field", "onsite_field": "field",
+            "onshore_field": "field", "onshore": "field",
+            "offshore": "offshore", "offshore_field": "offshore",
+            "offshore_based": "offshore", "offshore_rotation": "offshore",
+            "offshore_rotational": "offshore", "offshore_work": "offshore",
             "unknown": "", "none": "", "": "",
         }
         if norm not in mapping:
             raise ValueError(
-                f"unsupported work_mode {value!r}; use remote|hybrid|on_site|field"
+                f"unsupported work_mode {value!r}; use remote|hybrid|on_site|field|offshore "
+                "(pass rotation/FIFO/residential separately in rotation_pattern)"
             )
         return mapping[norm] or None
+
+    @field_validator("rotation_pattern")
+    @classmethod
+    def _canonical_rotation_pattern(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        raw = str(value).strip().lower().replace(" ", "_").replace("-", "_")
+        mapping = {
+            "rotation": "rotation", "rotational": "rotation",
+            "rota": "rotation", "rotating": "rotation",
+            "fifo": "fifo", "fly_in_fly_out": "fifo", "fly_in_fly_out_rotation": "fifo",
+            "residential": "residential", "resident": "residential",
+            "local_resident": "residential", "no_rotation": "residential",
+            "unknown": "", "none": "", "": "",
+        }
+        if raw not in mapping:
+            raise ValueError(
+                f"unsupported rotation_pattern {value!r}; use rotation|fifo|residential"
+            )
+        return mapping[raw] or None
 
     @field_validator("salary_source")
     @classmethod

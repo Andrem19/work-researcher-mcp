@@ -21,7 +21,7 @@ import httpx
 
 from .config import Settings
 
-UA = "work-researcher-mcp/0.5.3 (job-search agent; contact via config)"
+UA = "work-researcher-mcp/0.5.4 (job-search agent; contact via config)"
 
 # Strong remote markers (not bare "work from home" buried in benefits).
 FULL_REMOTE_PAT = re.compile(
@@ -86,6 +86,72 @@ STRONG_FIELD_PAT = re.compile(
     r"\ba\s+field\s+role\b",
     re.I,
 )
+# Offshore-wind/renewables office roles mention "offshore" as a market, not
+# as the candidate's working arrangement. Strip those phrases before testing
+# for actual offshore work.
+_OFFSHORE_MARKET_RE = re.compile(
+    r"\boffshore\s+(?:wind|renewables?|transmission|cables?|substations?|"
+    r"foundations?|development|market|sector)\b",
+    re.I,
+)
+_OFFSHORE_TITLE_RE = re.compile(r"\boffshore\b", re.I)
+_OFFSHORE_WORK_RE = re.compile(
+    r"\b(?:work(?:ing)?\s+(?:primarily\s+|mainly\s+)?offshore|"
+    r"offshore\s+(?:work|rotation|rotations|rota|assignment|deployment|survey|"
+    r"site\s+investigation|investigation|drilling|operations|field|days?|weeks?|"
+    r"survey\s+vessels?|geotechnical\s+survey|environment)|"
+    r"offshore[^.]{0,50}rotational\s+schedule|"
+    r"(?:based|operating|employed)\s+offshore|"
+    r"onboard\s+(?:a\s+)?(?:vessel|rig|platform|ship)|"
+    r"survey\s+vessels?|drilling\s+rigs?|seabed|at\s+sea)\b",
+    re.I,
+)
+_ROTATION_RESIDENTIAL_RE = re.compile(
+    r"\b(?:residential|resident(?:ial)?\s+(?:role|position|basis|contract)|"
+    r"live\s+locally|local\s+resident|no\s+rotation|permanent\s+site\s+based)\b",
+    re.I,
+)
+_ROTATION_FIFO_RE = re.compile(
+    r"\b(?:fifo|fly[-\s]?in[-\s]?fly[-\s]?out|fly\s+in\s*/\s*fly\s+out)\b",
+    re.I,
+)
+_ROTATION_RE = re.compile(
+    r"\b(?:rotat(?:ion|ional)(?:\s+(?:basis|pattern|rota|schedule|work|working))?|"
+    r"(?:\d{1,2})\s*(?:weeks?|days?)\s+on(?:\s*[,/]?\s*\d{1,2}\s*(?:weeks?|days?)\s+off)?|"
+    r"\d{1,2}\s*/\s*\d{1,2}\s*(?:rota|rotation|days?|weeks?)|"
+    r"rota\s+(?:basis|pattern|schedule))\b",
+    re.I,
+)
+
+
+def classify_offshore_work(title: str | None, description: str | None) -> bool:
+    """True when the advert describes offshore working (not merely an offshore-wind market)."""
+    t = title or ""
+    d = description or ""
+    title_clean = _OFFSHORE_MARKET_RE.sub(" ", t)
+    text_clean = _OFFSHORE_MARKET_RE.sub(" ", f"{t} {d}")
+    if _OFFSHORE_WORK_RE.search(text_clean):
+        # A benign "offshore wind" title already had that phrase removed; a title
+        # that still says Offshore Geologist/Engineer/Technician is operational.
+        return True
+    return bool(_OFFSHORE_TITLE_RE.search(title_clean))
+
+
+def classify_rotation_pattern(title: str | None, description: str | None) -> str | None:
+    """Separate rotation/FIFO/residential work pattern from work_mode."""
+    text = f"{title or ''} {description or ''}"
+    if not text.strip():
+        return None
+    # "no rotation / residential" must not be classified as rotation.
+    if _ROTATION_FIFO_RE.search(text):
+        return "fifo"
+    if _ROTATION_RESIDENTIAL_RE.search(text):
+        return "residential"
+    if _ROTATION_RE.search(text):
+        return "rotation"
+    return None
+
+
 POSTCODE_RE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b", re.I)
 OUTCODE_RE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?)\b")
 
@@ -111,6 +177,9 @@ def classify_work_mode(title: str | None, description: str | None) -> str | None
     text = f"{t} {d}".strip()
     if not text:
         return None
+    # Offshore working is a distinct mode, not generic onshore "field".
+    if classify_offshore_work(t, d):
+        return "offshore"
 
     has_hybrid = bool(HYBRID_PAT.search(text) or OFFICE_WITH_REMOTE_PAT.search(text))
     has_field = bool(FIELD_PAT.search(text))
@@ -320,6 +389,19 @@ def evaluate_location(
             **base,
             "location_status": "ok",
             "reason": "remote — distance irrelevant",
+        }
+
+    if work_mode == "offshore":
+        if location_policy in ("commute_only", "local_only", "onsite_only"):
+            return {
+                **base,
+                "location_status": "unknown",
+                "reason": "offshore/rotational role but location_policy requires daily commuting — confirm acceptance",
+            }
+        return {
+            **base,
+            "location_status": "ok",
+            "reason": "offshore/rotational role — daily commute distance does not apply; confirm rotation/travel terms",
         }
 
     # Field roles beyond daily commute: check optional profile field thresholds

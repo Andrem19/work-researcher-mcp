@@ -225,6 +225,112 @@ JOBS_JSONLD_PAGE = """
 </script>
 """
 
+MULTI_BOARD_PAGE = """
+<h1>Multi-board search</h1>
+<nav>
+  <a href="https://www.linkedin.com/jobs/search/?keywords=geologist">Search LinkedIn jobs</a>
+  <a href="https://www.rigzone.com/oil/jobs/">Oil jobs home</a>
+  <a href="https://careers.example.com/">Careers home</a>
+  <a href="https://www.reed.co.uk/jobs/geologist-jobs">Geologist jobs</a>
+</nav>
+<main>
+  <article class="job-card" data-job-id="LI-7001" data-work-mode="remote" data-contract-type="full_time">
+    <h2><a href="https://www.linkedin.com/jobs/view/4123456789">Geoscience Data Engineer</a></h2>
+    <span class="company">Subsurface Analytics Ltd</span>
+    <span class="location">United Kingdom</span>
+    <span class="salary">$120,000 per year</span>
+    <span class="posted"><time datetime="2026-12-19">19 Dec 2026</time></span>
+    <p>Remote geoscience data platform role combining geology and software.</p>
+  </article>
+  <article class="job-result">
+    <h2><a href="https://www.rigzone.com/oil/jobs/postings/1297896_Offshore_Geologist/">Offshore Geologist</a></h2>
+    <span class="employer">Gulf Survey Services</span>
+    <span class="location">Aberdeen</span>
+    <span class="pay">$650 per day</span>
+    <p data-work-mode="offshore">Offshore rotational geologist role with survey vessel work.</p>
+  </article>
+  <div class="job-listing" data-requisition-id="R0031974">
+    <a href="https://fugro.wd3.myworkdayjobs.com/en-US/FugroCareers/job/Houston-TX/Field-Geologist_R0031974">Field Geologist - Land</a>
+    <span class="company">Fugro</span>
+    <span class="location">Houston, TX</span>
+    <span class="salary">USD 95,000 per year</span>
+  </div>
+  <div class="job-item">
+    <div class="title-wrap"><a href="https://careers.example.com/jobs/geotechnical-engineer/4001234">Geotechnical Engineer</a></div>
+    <div class="meta">
+      <span class="company">North Atlas Geo</span>
+      <span class="location">Toronto, Canada</span>
+      <span class="salary">CAD 95,000 per year</span>
+      <span class="posted">2026-12-18</span>
+    </div>
+    <p>Permanent geotechnical engineering role.</p>
+  </div>
+  <article class="job-card" data-job-id="GOV-9001">
+    <h3><a href="https://careers.example.org/careers/jobs/graduate-geologist">Graduate Geologist</a></h3>
+    <span class="company">Public Geoscience Agency</span>
+    <span class="location">Edinburgh</span>
+    <span class="salary">£33,000 per year</span>
+    <span class="job-id">Reference: GOV-9001</span>
+    <p>Hybrid graduate geologist role.</p>
+  </article>
+</main>
+"""
+
+REED_JOBS_PAGE = """
+<h1>Offshore Geotechnical Engineer jobs</h1>
+<header>
+  <nav>
+    <a href="https://www.reed.co.uk/account/jobs/shortlisted-jobs">You haven't saved any jobs yet</a>
+    <a href="https://www.reed.co.uk/account/jobs/applications">Jobs applied for</a>
+    <a href="https://www.reed.co.uk/account/jobs/job-alerts">Your searches and alerts</a>
+  </nav>
+</header>
+<aside>
+  <a href="https://www.reed.co.uk/jobs/site-engineer-jobs">Site Engineer jobs</a>
+  <a href="https://www.reed.co.uk/jobs/offshore-geotechnical-engineer-jobs-in-west-midlands-county?keywords=offshore+geotechnical+engineer&amp;locationName=West+Midlands">Offshore Geotechnical Engineer Jobs in West Midlands</a>
+  <a href="https://www.reed.co.uk/jobs/offshore-geotechnical-engineer-jobs?keywords=offshore+geotechnical+engineer">Offshore Geotechnical Engineer</a>
+</aside>
+<main id="results">
+  <div class="result-row">
+    <div class="title-wrap"><a href="https://www.reed.co.uk/jobs/offshore-sub-agent/57670603">Offshore Sub Agent</a></div>
+    <div class="meta">
+      <span class="company">Sub Agent Geotech Ltd</span>
+      <span class="location">Aberdeen</span>
+      <span class="salary">£350 - £400 per day</span>
+      <span class="posted">3 days ago</span>
+    </div>
+    <p>Offshore geotechnical survey support and seabed investigation.</p>
+  </div>
+  <div class="result-row">
+    <div class="title-wrap"><a href="https://www.reed.co.uk/jobs/geotechnical-engineer-chartership-support/57632209">Geotechnical Engineer (Chartership Support)</a></div>
+    <div class="meta">
+      <span class="company">GroundWorks Consultancy</span>
+      <span class="location">London</span>
+      <span class="salary">£42,000 per year</span>
+      <span class="posted">1 day ago</span>
+    </div>
+    <p>Hybrid ground investigation and factual reporting role with chartership support.</p>
+  </div>
+  <div class="result-row">
+    <div class="title-wrap"><a href="https://www.reed.co.uk/jobs/geotechnical-engineer/57678769?utm_source=reed">Geotechnical Engineer</a></div>
+    <div class="meta">
+      <span class="company">North Sea Geo Ltd</span>
+      <span class="location">Leeds</span>
+      <span class="salary">£38,000 per year</span>
+      <span class="requisition">Requisition ID: REQ-9911</span>
+      <span class="posted">2 days ago</span>
+    </div>
+    <p>On-site geotechnical engineering role with ground investigation.</p>
+  </div>
+</main>
+<nav aria-label="Pagination">
+  <ul>
+    <li><a href="/reed-jobs?page=1">1</a></li>
+    <li><a href="/reed-jobs?page=2" class="pagination__next" aria-label="Next page" title="Go to next page">›</a></li>
+  </ul>
+</nav>
+"""
+
 JOBS_CARDS_PAGE = """
 <h1>Job cards</h1>
 <nav><a href="/">Home</a></nav>
@@ -555,6 +661,52 @@ SUCCESSFACTORS_FORM = """
 """
 
 
+ASHBY_FORM = """
+<h1>Ashby — mock</h1>
+<form action="/submit" method="post" enctype="multipart/form-data">
+  <label for="ash_name">Full name</label>
+  <input id="ash_name" name="full_name" required>
+  <label for="ash_email">Email</label>
+  <input id="ash_email" name="email" type="email" aria-invalid="true"
+         aria-describedby="ash_email_err" value="invalid">
+  <div id="ash_email_err" role="alert" class="error">Please enter a valid email</div>
+  <label for="ash_country">Country</label>
+  <select id="ash_country" name="country">
+    <option value="">Select</option>
+    <option value="uk" selected>United Kingdom</option>
+    <option value="ie">Ireland</option>
+  </select>
+  <label for="ash_mode">Work arrangement</label>
+  <div id="ash_mode" role="combobox" aria-haspopup="listbox" aria-controls="ash_mode_opts"
+       aria-label="Work arrangement" tabindex="0">Hybrid</div>
+  <ul id="ash_mode_opts" role="listbox">
+    <li role="option" data-value="remote">Remote</li>
+    <li role="option" data-value="hybrid" aria-selected="true">Hybrid</li>
+    <li role="option" data-value="onsite" aria-disabled="true">On-site</li>
+  </ul>
+  <label><input type="checkbox" name="consent"> I consent to the privacy policy</label>
+  <label><input type="radio" name="travel" value="yes" checked> Willing to travel</label>
+  <label><input type="radio" name="travel" value="no"> Not willing to travel</label>
+  <label for="ash_cv">Upload CV</label>
+  <input id="ash_cv" type="file" name="cv_file" accept=".pdf,.docx" style="display:none">
+  <input type="password" name="password" aria-label="Password" value="SecretAshby123">
+  <input type="hidden" name="csrf" value="hidden-token">
+  <button type="submit">Submit application</button>
+</form>
+<script>
+document.querySelectorAll('#ash_mode_opts [role="option"]').forEach(function (opt) {
+  opt.addEventListener('click', function () {
+    document.querySelectorAll('#ash_mode_opts [role="option"]').forEach(function (o) {
+      o.setAttribute('aria-selected', o === opt ? 'true' : 'false');
+    });
+    var combo = document.getElementById('ash_mode');
+    combo.setAttribute('data-value', opt.getAttribute('data-value') || '');
+    combo.textContent = opt.textContent;
+  });
+});
+</script>
+"""
+
 NO_UPLOAD_PAGE = """
 <h1>Employer ATS — Manual only portal</h1>
 <input name="full_name" aria-label="Full name" placeholder="Full name">
@@ -848,6 +1000,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, _page("JSON-LD jobs", JOBS_JSONLD_PAGE))
         elif path == "/jobs-cards":
             self._send(200, _page("Job cards", JOBS_CARDS_PAGE))
+        elif path == "/reed-jobs":
+            self._send(200, _page("Reed jobs mock", REED_JOBS_PAGE))
+        elif path == "/multi-board":
+            self._send(200, _page("Multi-board mock", MULTI_BOARD_PAGE))
         elif path == "/jobs-empty":
             self._send(200, _page("No jobs", JOBS_EMPTY_PAGE))
         elif path == "/job-detail":
@@ -877,6 +1033,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, _page("Workday mock", WORKDAY_FORM))
         elif path == "/ats/successfactors":
             self._send(200, _page("SuccessFactors mock", SUCCESSFACTORS_FORM))
+        elif path == "/ats/ashby":
+            self._send(200, _page("Ashby mock", ASHBY_FORM))
         elif path == "/dynamic":
             self._send(200, _page("Dynamic ATS", DYNAMIC_FORM))
         elif path == "/iframe":

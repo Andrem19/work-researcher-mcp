@@ -230,6 +230,88 @@ async def test_inspect_form_light_shadow_dynamic_options_and_secrets(env) -> Non
     assert "shadow" in desc and "iframe" in desc and "options" in desc
 
 
+@pytest.mark.parametrize("path", [
+    "/ats/indeed-smart-apply", "/ats/smartrecruiters", "/ats/eploy",
+    "/ats/workday", "/ats/successfactors", "/ats/ashby",
+])
+async def test_inspect_form_across_real_ats_patterns(env, path: str) -> None:
+    _s, mcp, srv = env
+    opened = _payload(await mcp.call_tool("browser_open", {"url": srv.base_url + path}))
+    assert opened.get("ok") is True, opened
+    first, raw = await _call(mcp, "browser_inspect_form", {"limit": 20})
+    _assert_bounded(first, raw)
+    assert first["ok"] is True and first["url"].endswith(path)
+    assert first["controls_total"] == first["controls_total_all"] >= 10
+    token = first["state_token"]
+    controls: list[dict] = list(first["controls"])
+    data = first
+    offset = first["next_offset"]
+    pages = 1
+    while offset is not None:
+        page, page_raw = await _call(mcp, "browser_inspect_form", {
+            "limit": 20, "offset": offset,
+        })
+        _assert_bounded(page, page_raw)
+        assert page["state_token"] == token
+        controls.extend(page["controls"])
+        data = page
+        pages += 1
+        offset = page["next_offset"]
+        assert pages < 10
+    assert len(controls) == first["controls_total"]
+    assert len({c["ref"] for c in controls}) == len(controls)
+    assert any(c["kind"] == "file" for c in controls)
+    assert any(c["kind"] == "button" and c.get("purpose") == "submit" for c in controls)
+    assert any(c["kind"] in ("input", "select", "textarea", "combobox") for c in controls)
+    blob = json.dumps(controls, ensure_ascii=False)
+    assert "SecretAshby123" not in blob and "hidden-token" not in blob
+    for c in controls:
+        if c.get("name") in ("password", "csrf"):
+            assert c.get("value") is None
+    if path.endswith("/ashby"):
+        by_name = {c.get("name"): c for c in controls if c.get("name")}
+        assert by_name["full_name"]["required"] is True
+        assert "valid email" in (by_name["email"].get("error") or "").lower()
+        combo = next(c for c in controls if c["kind"] == "combobox")
+        opts = {o["value"]: o for o in combo["options"]}
+        assert opts["hybrid"]["selected"] is True and opts["onsite"]["disabled"] is True
+        assert by_name["consent"]["kind"] == "checkbox"
+        assert len([c for c in controls if c.get("name") == "travel"]) == 2
+        assert by_name["cv_file"]["hidden"] is True
+        assert any("valid email" in e["text"].lower() for e in data["validation_errors"]) or any(
+            "valid email" in (c.get("error") or "").lower() for c in controls
+        )
+        # Targeted reinspection by field_ref returns that control only.
+        ref = by_name["full_name"]["ref"]
+        targeted, t_raw = await _call(mcp, "browser_inspect_form", {"field_ref": str(ref)})
+        _assert_bounded(targeted, t_raw)
+        assert targeted["targeted"] is True and targeted["controls_total"] == 1
+        assert targeted["controls"][0]["name"] == "full_name"
+        # Custom combobox is settable by option value/label via browser_set.
+        combo_ref = combo["ref"]
+        set_out = _payload(await mcp.call_tool("browser_set", {
+            "n": combo_ref, "value": "remote",
+        }))
+        assert set_out.get("error") is None, set_out
+        after_combo, _ = await _call(mcp, "browser_inspect_form", {"field_ref": str(combo_ref)})
+        assert (after_combo["controls"][0]["value"] or "").lower() == "remote"
+        # Checkbox/radio set works with explicit value.
+        consent_ref = by_name["consent"]["ref"]
+        set_cb = _payload(await mcp.call_tool("browser_set", {
+            "n": consent_ref, "value": True,
+        }))
+        assert set_cb.get("error") is None, set_cb
+        after_cb, _ = await _call(mcp, "browser_inspect_form", {"field_ref": str(consent_ref)})
+        assert after_cb["controls"][0]["checked"] is True
+        no_travel = next(c for c in controls if c.get("name") == "travel" and c.get("value") == "no")
+        set_radio = _payload(await mcp.call_tool("browser_set", {
+            "n": no_travel["ref"], "value": True,
+        }))
+        assert set_radio.get("error") is None, set_radio
+        after_radio, _ = await _call(mcp, "browser_inspect_form", {"field_ref": str(no_travel["ref"])})
+        assert after_radio["controls"][0]["checked"] is True
+
+
 async def test_inspect_form_nested_iframe_shadow_and_targeted_filters(env) -> None:
     _s, mcp, srv = env
     await _call(mcp, "browser_open", {"url": srv.base_url + "/nested-iframe"})

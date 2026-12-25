@@ -12,19 +12,26 @@ STOPWORDS = {
     "by", "on", "senior", "junior", "graduate", "lead", "uk", "ltd", "limited",
 }
 
+_CUR_PREFIX = (
+    r"(?:(?:(?:US|CA|AU|NZ|SG|HK|C|A|S)\$|£|€|\$|\b(?:GBP|USD|EUR|CAD|AUD|NZD|SGD|HKD|"
+    r"CHF|NOK|SEK|DKK|AED|SAR|QAR|KWD|OMR|BHD|INR|JPY|CNY|ZAR|PLN)\b)\s*)?"
+)
 _SAL_PATTERNS = [
-    # £30,000 - £40,000 per annum | £300 - £400 per day
+    # £30,000 - £40,000 per annum | $300 - $400 per day | CAD 70,000 to CAD 90,000 a year
     (
         re.compile(
-            r"£?\s*([\d,]+(?:\.\d+)?)\s*(?:-|–|to)\s*£?\s*([\d,]+(?:\.\d+)?)\s*(?:/|per\s+|a\s+|an\s+)?(annum|year|yearly|month|monthly|week|weekly|day|daily|hour|hr|hourly)",
+            _CUR_PREFIX + r"([\d,]+(?:\.\d+)?)\s*(?:-|–|to)\s*" + _CUR_PREFIX
+            + r"([\d,]+(?:\.\d+)?)\s*(?:/|per\s+|a\s+|an\s+)?"
+            r"(annum|year|yearly|month|monthly|week|weekly|day|daily|hour|hr|hourly)",
             re.I,
         ),
         "range",
     ),
-    # £45,000 per annum | 45000/year
+    # £45,000 per annum | 45000/year | USD 90,000 a year
     (
         re.compile(
-            r"£?\s*([\d,]+(?:\.\d+)?)\s*(?:/|per\s+|a\s+|an\s+)?(annum|year|yearly|month|monthly|week|weekly|day|daily|hour|hr|hourly)\b",
+            _CUR_PREFIX + r"([\d,]+(?:\.\d+)?)\s*(?:/|per\s+|a\s+|an\s+)?"
+            r"(annum|year|yearly|month|monthly|week|weekly|day|daily|hour|hr|hourly)\b",
             re.I,
         ),
         "single",
@@ -68,16 +75,71 @@ def term_coverage(terms: list[str], text: str | None) -> float:
 
 
 _SHORTHAND_RANGE = re.compile(
-    r"£?\s*(\d[\d,]*(?:\.\d+)?)\s*([kK])?\s*(?:-|–|to)\s*£?\s*"
-    r"(\d[\d,]*(?:\.\d+)?)\s*([kK])(?:\s*(?:/|per\s+|a\s+|an\s+)?"
+    _CUR_PREFIX + r"(\d[\d,]*(?:\.\d+)?)\s*([kK])?\s*(?:-|–|to)\s*" + _CUR_PREFIX
+    + r"(\d[\d,]*(?:\.\d+)?)\s*([kK])(?:\s*(?:/|per\s+|a\s+|an\s+)?"
     r"(annum|year|yearly))?",
     re.I,
 )
 _SHORTHAND_SINGLE = re.compile(
-    r"£?\s*(\d[\d,]*(?:\.\d+)?)\s*([kK])(?:\s*(?:/|per\s+|a\s+|an\s+)?"
+    _CUR_PREFIX + r"(\d[\d,]*(?:\.\d+)?)\s*([kK])(?:\s*(?:/|per\s+|a\s+|an\s+)?"
     r"(annum|year|yearly))?",
     re.I,
 )
+
+_CURRENCY_RES = (
+    ("USD", re.compile(r"(?:US\$|\bUSD\b|\bUS\s+dollars?\b)", re.I)),
+    ("CAD", re.compile(r"(?:CA\$|C\$|\bCAD\b|\bCanadian\s+dollars?\b)", re.I)),
+    ("AUD", re.compile(r"(?:AU\$|A\$|\bAUD\b|\bAustralian\s+dollars?\b)", re.I)),
+    ("NZD", re.compile(r"(?:NZ\$|\bNZD\b|\bNew\s+Zealand\s+dollars?\b)", re.I)),
+    ("SGD", re.compile(r"(?:SG\$|S\$|\bSGD\b)", re.I)),
+    ("HKD", re.compile(r"(?:HK\$|\bHKD\b)", re.I)),
+    ("GBP", re.compile(r"(?:£|\bGBP\b|\bUK£\b|\bPounds?\s+sterling\b)", re.I)),
+    ("EUR", re.compile(r"(?:€|\bEUR\b|\bEuros?\b)", re.I)),
+    ("CHF", re.compile(r"(?:\bCHF\b|\bSwiss\s+francs?\b)", re.I)),
+    ("NOK", re.compile(r"\bNOK\b", re.I)),
+    ("SEK", re.compile(r"\bSEK\b", re.I)),
+    ("DKK", re.compile(r"\bDKK\b", re.I)),
+    ("AED", re.compile(r"\bAED\b|\bUAE\s+dirhams?\b", re.I)),
+    ("SAR", re.compile(r"\bSAR\b|\bSaudi\s+riyals?\b", re.I)),
+    ("QAR", re.compile(r"\bQAR\b", re.I)),
+    ("KWD", re.compile(r"\bKWD\b", re.I)),
+    ("OMR", re.compile(r"\bOMR\b", re.I)),
+    ("BHD", re.compile(r"\bBHD\b", re.I)),
+    ("INR", re.compile(r"(?:₹|\bINR\b)", re.I)),
+    ("JPY", re.compile(r"(?:¥|\bJPY\b)", re.I)),
+    ("CNY", re.compile(r"\bCNY\b|\bRMB\b", re.I)),
+    ("ZAR", re.compile(r"\bZAR\b", re.I)),
+    ("PLN", re.compile(r"(?:zł|\bPLN\b)", re.I)),
+    ("USD", re.compile(r"(?:US\$|\$|\bdollars?\b)", re.I)),
+)
+
+
+def detect_currency(text: str | None) -> str | None:
+    """Best-effort ISO-4217 currency code from an advert/salary string; None if absent."""
+    if not text:
+        return None
+    for code, rx in _CURRENCY_RES:
+        if rx.search(text):
+            return code
+    return None
+
+
+def currency_code(token: str | None) -> str | None:
+    if not token:
+        return None
+    t = token.strip()
+    mapping = {
+        "£": "GBP", "GBP": "GBP", "UK£": "GBP",
+        "€": "EUR", "EUR": "EUR",
+        "$": "USD", "US$": "USD", "USD": "USD", "C$": "CAD", "CA$": "CAD",
+        "CAD": "CAD", "A$": "AUD", "AU$": "AUD", "AUD": "AUD",
+        "NZ$": "NZD", "NZD": "NZD", "S$": "SGD", "SG$": "SGD", "SGD": "SGD",
+        "HK$": "HKD", "HKD": "HKD", "CHF": "CHF", "NOK": "NOK", "SEK": "SEK",
+        "DKK": "DKK", "AED": "AED", "SAR": "SAR", "QAR": "QAR", "KWD": "KWD",
+        "OMR": "OMR", "BHD": "BHD", "INR": "INR", "₹": "INR", "JPY": "JPY",
+        "¥": "JPY", "CNY": "CNY", "ZAR": "ZAR", "PLN": "PLN", "zł": "PLN",
+    }
+    return mapping.get(t.upper() if len(t) <= 3 else t) or mapping.get(t)
 
 
 def parse_salary(raw: str | None) -> tuple[float | None, float | None, str | None]:

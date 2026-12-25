@@ -21,7 +21,10 @@ from . import geo
 from . import persistence as db
 from . import requirements as req_mod
 from . import seller
-from .textutils import annualise, clean, is_salary_estimate_text, now_iso, parse_dt, parse_salary
+from .textutils import (
+    annualise, clean, currency_code, detect_currency, is_salary_estimate_text,
+    now_iso, parse_dt, parse_salary,
+)
 
 MATCH = "verified_match"
 FAIL = "verified_fail"
@@ -37,6 +40,16 @@ _MONTHS = {
 }
 
 _GBP_RE = re.compile(r"£\s*([0-9][0-9,]*(?:\.\d+)?)(?:\s*(?:-|–|to)\s*£?\s*([0-9][0-9,]*(?:\.\d+)?))?")
+_CUR_TOKEN = (
+    r"(?:(?:US|CA|AU|NZ|SG|HK|C|A|S)\$|£|€|\$|\b(?:GBP|USD|EUR|CAD|AUD|NZD|SGD|HKD|"
+    r"CHF|NOK|SEK|DKK|AED|SAR|QAR|KWD|OMR|BHD|INR|JPY|CNY|ZAR|PLN)\b)"
+)
+_SALARY_DESC_RE = re.compile(
+    rf"(?P<cur>{_CUR_TOKEN})\s*(?P<lo>[0-9][0-9,]*(?:\.\d+)?)\s*(?P<lok>[kK])?"
+    rf"(?:\s*(?:-|–|to)\s*(?:(?P<cur2>{_CUR_TOKEN})\s*)?"
+    r"(?P<hi>[0-9][0-9,]*(?:\.\d+)?)\s*(?P<hik>[kK])?)?",
+    re.I,
+)
 
 _CLOSED_RE = re.compile(
     r"\b(no longer accepting|can no longer apply|vacancy has been closed|"
@@ -184,6 +197,7 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
     provider_was_estimate = extra_source == "aggregator_estimate" or is_salary_estimate_text(raw)
     source = "unknown"
     evidence = ""
+    currency = detect_currency(raw) or currency_code(str(extra.get("salary_currency") or "")) or None
     if min_v is None and max_v is None and raw and re.search(r"\d", raw):
         p_min, p_max, p_period = parse_salary(raw)
         if p_min is not None:
@@ -204,11 +218,13 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
     # Look for a stated amount in the description. Ignore aggregator commentary
     # ranges ("middle half of advertised pay ... £32,000 to £50,000, from 51 adverts").
     desc_candidates: list[dict[str, Any]] = []
-    for m in _GBP_RE.finditer(desc):
-        lo = float(m.group(1).replace(",", ""))
-        if lo < 1000:
-            continue
-        hi = float(m.group(2).replace(",", "")) if m.group(2) else None
+    for m in _SALARY_DESC_RE.finditer(desc):
+        lo_raw = float(m.group("lo").replace(",", ""))
+        if m.group("lok"):
+            lo_raw *= 1000
+        hi_raw = float(m.group("hi").replace(",", "")) if m.group("hi") else None
+        if hi_raw is not None and m.group("hik"):
+            hi_raw *= 1000
         before = desc[max(0, m.start() - 70):m.start()].lower()
         after = desc[m.end():m.end() + 70].lower()
         ctx = f"{before} {after}"
@@ -217,23 +233,33 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
             "salary range:",
         )) or re.search(r"\bfrom\s+\d+\s+adverts?\b", after):
             continue
+        p = "year"
+        if re.search(r"per\s+day|a\s+day|daily|day\s+rate", ctx):
+            p = "day"
+        elif re.search(r"per\s+hour|an\s+hour|hourly|hour\s+rate", ctx):
+            p = "hour"
+        elif re.search(r"per\s+week|a\s+week|weekly|week\s+rate", ctx):
+            p = "week"
+        elif re.search(r"per\s+month|a\s+month|monthly|month\s+rate", ctx):
+            p = "month"
+        if lo_raw < (50 if p in ("day", "hour") else 300):
+            continue
         is_est = (
             is_salary_estimate_text(before)
             or is_salary_estimate_text(after[:30])
         )
-        stated = any(x in ctx for x in (
+        cur = currency_code(m.group("cur")) or currency_code(m.group("cur2"))
+        stated = bool(cur) or any(x in ctx for x in (
             "they state", "salary", "per annum", "a year", "per year",
             "paid", "pay", "£",
         ))
         if not stated:
             continue
-        p = "year"
-        if re.search(r"per\s+day|a\s+day|daily", ctx):
-            p = "day"
-        elif re.search(r"per\s+hour|an\s+hour|hourly", ctx):
-            p = "hour"
+        lo = lo_raw
+        hi = hi_raw
         desc_candidates.append({
             "lo": lo, "hi": hi, "period": p, "estimate": is_est,
+            "currency": cur,
             "snippet": _clip(desc[max(0, m.start() - 30):m.end() + 40], 120),
         })
     conflict = None
@@ -253,7 +279,9 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
                     "message": "Provider/aggregator estimate conflicts with an advertised amount stated in the description — re-check the live advert before relying on either figure",
                 }
             elif min_v is None:
-                min_v, max_v, period = est["lo"], est["hi"], est["period"]
+                chosen = est
+                min_v, max_v, period = chosen["lo"], chosen["hi"], chosen["period"]
+                currency = chosen.get("currency") or currency
                 evidence = f"description estimate text: {est['snippet']}"
             source = "aggregator_estimate"
             if not evidence:
@@ -263,9 +291,24 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
             chosen = non_est or est
             if source == "unknown":
                 min_v, max_v, period = chosen["lo"], chosen["hi"], chosen["period"]
+                currency = chosen.get("currency") or currency
                 source = "aggregator_estimate" if chosen["estimate"] else "advertised"
                 evidence = f"description text: {chosen['snippet']}"
-                raw = raw or f"£{int(chosen['lo']):,}" + (f" - £{int(chosen['hi']):,}" if chosen["hi"] else "")
+                raw = raw or f"{currency or ''}{int(chosen['lo']):,}" + (
+                    f" - {currency or ''}{int(chosen['hi']):,}" if chosen["hi"] else ""
+                )
+            elif source == "advertised" and chosen.get("currency") and currency and chosen["currency"] != currency:
+                conflict = {
+                    "kind": "salary_currency",
+                    "provider_currency": currency,
+                    "provider_value": min_v,
+                    "description_candidate": {
+                        "lo": chosen["lo"], "hi": chosen["hi"],
+                        "period": chosen["period"], "currency": chosen["currency"],
+                        "snippet": chosen["snippet"],
+                    },
+                    "message": f"Provider salary currency {currency} conflicts with description currency {chosen['currency']} — re-check the live advert before relying on either figure",
+                }
             # keep provider advertised salary; a description estimate cannot override it
 
     annual_min = annualise(min_v, period or "year") if min_v is not None else None
@@ -275,6 +318,7 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
         "min": min_v,
         "max": max_v,
         "period": period,
+        "currency": currency,
         "annual_min": int(annual_min) if annual_min else None,
         "annual_max": int(annual_max) if annual_max else None,
         "source": source,
@@ -403,20 +447,36 @@ _TECHNICAL_DEFAULT_KEYS = frozenset({
     "daily_commute_miles", "occasional_commute_miles", "max_start_months",
     "start_within_months", "max_office_days_far",
 })
-_PREFERENCE_EFFECTIVE_KEYS = frozenset({
-    "max_office_days_far", "home_location", "home_lat", "home_lon",
-    "relocate_areas", "willing_to_relocate", "location_policy",
+# Keys the evaluation/evidence/ranking layer actually consumes. Supplying any of
+# these through `preferences` must not silently disappear (v0.5.4 regression:
+# min_salary/field_min_salary/field_requires_expenses were dropped from
+# constraints_used while still visible in constraints_split.preferences).
+_SUPPORTED_CONSTRAINT_KEYS = frozenset({
+    "available_from", "daily_commute_miles", "direct_employer_only",
+    "entry_level", "exclude_agencies", "field_min_salary",
+    "field_requires_expenses", "field_strict_gt", "home_lat", "home_location",
+    "home_lon", "ignore_location", "location_policy", "max_commute_miles",
+    "max_office_days_far", "max_start_months", "min_salary",
+    "occasional_commute_miles", "prefer_remote", "relocate_areas",
+    "salary_strict_gt", "start_within_months", "willing_to_relocate",
+    # Threshold overrides accepted by evaluate_job.
+    "excellent_match", "strong_match", "strategic_min_match",
+    "strategic_min_opportunity", "low_match_threshold",
 })
+_PREFERENCE_EFFECTIVE_KEYS = _SUPPORTED_CONSTRAINT_KEYS
 
 
 def normalize_constraints(constraints: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Separate mandatory user constraints, soft preferences and defaults.
+    """Separate mandatory user constraints, preferences and defaults.
 
     Nested form:
       {"mandatory": {...}, "preferences": {...}, "defaults": {...}}
     Flat legacy keys remain accepted as explicit mandatory constraints.
     Technical defaults (commute caps / 3-month start window) are recorded but
     never imposed as hard limits when supplied only in the defaults layer.
+    Every supported preference key is passed through to the evaluator (so
+    constraints_used reflects it honestly); unsupported keys are reported in
+    meta['ignored'] / meta['ignored_preferences'] instead of being silently lost.
     """
     raw = dict(constraints or {})
     structured = any(
@@ -441,17 +501,44 @@ def normalize_constraints(constraints: dict[str, Any] | None) -> tuple[dict[str,
             defaults.update(v)
     # Remaining flat keys are explicit user constraints (backward compatible).
     explicit = raw
-    mandatory_all = {**mandatory, **explicit}
     pref_effective = {k: v for k, v in preferences.items() if k in _PREFERENCE_EFFECTIVE_KEYS}
-    default_effective = {k: v for k, v in defaults.items() if k not in _TECHNICAL_DEFAULT_KEYS}
+    default_effective = {
+        k: v for k, v in defaults.items()
+        if k not in _TECHNICAL_DEFAULT_KEYS and k in _SUPPORTED_CONSTRAINT_KEYS
+    }
     ignored_defaults = {k: v for k, v in defaults.items() if k in _TECHNICAL_DEFAULT_KEYS}
+    mandatory_supported = {k: v for k, v in mandatory.items() if k in _SUPPORTED_CONSTRAINT_KEYS}
+    explicit_supported = {k: v for k, v in explicit.items() if k in _SUPPORTED_CONSTRAINT_KEYS}
+    mandatory_all = {**mandatory_supported, **explicit_supported}
+    ignored: list[str] = sorted(set(mandatory) - set(_SUPPORTED_CONSTRAINT_KEYS))
+    ignored_preferences: list[str] = sorted(set(preferences) - set(_SUPPORTED_CONSTRAINT_KEYS))
+    ignored_defaults_unsupported: list[str] = sorted(
+        set(defaults) - set(_SUPPORTED_CONSTRAINT_KEYS) - set(_TECHNICAL_DEFAULT_KEYS)
+    )
     effective = {**default_effective, **pref_effective, **mandatory_all}
+    effective_from: dict[str, str] = {}
+    for k in defaults:
+        if k in default_effective:
+            effective_from[k] = "defaults"
+    for k in preferences:
+        if k in pref_effective:
+            effective_from[k] = "preferences"
+    for k in mandatory:
+        if k in mandatory_supported:
+            effective_from[k] = "mandatory"
+    for k in explicit:
+        if k in explicit_supported:
+            effective_from[k] = "explicit"
     meta = {
         "structured": structured,
         "mandatory": mandatory_all,
         "preferences": preferences,
         "defaults": defaults,
         "technical_defaults_ignored": ignored_defaults,
+        "effective_from": effective_from,
+        "ignored": ignored,
+        "ignored_preferences": ignored_preferences,
+        "ignored_defaults_unsupported": ignored_defaults_unsupported,
     }
     return effective, meta
 
@@ -599,6 +686,13 @@ def _travel_profile(title: str | None, desc: str | None, work_mode: str | None,
     title = title or ""
     text = desc or ""
     title_field = bool(_FIELD_TITLE_RE.search(title))
+    if work_mode == "offshore" or explicit_mode == "offshore":
+        return {
+            "field_travel": False,
+            "travel_basis": "offshore",
+            "travel_evidence": "offshore working arrangement — daily commute limits do not apply; confirm rotation/travel terms",
+            "title_field": title_field,
+        }
     strong_ev = None
     for m in _PERMANENT_TRAVEL_RE.finditer(text):
         sent = _sentence_around(text, m.start(), m.end(), 110)
@@ -682,23 +776,27 @@ async def _gate_location(
         r"globally\s+mobile|onboard\s+multi[-\s]?role)\b", loc_title + " " + desc_low, re.I,
     ))
     mobile_work = bool(re.search(
-        r"\b(?:full[-\s]?time\s+offshore|work\s+(?:primarily\s+)?offshore|offshore\s+role|"
+        r"\b(?:full[-\s]?time\s+offshore|work(?:ing)?\s+(?:in\s+(?:an?\s+)?)?(?:primarily\s+)?offshore(?:\s+environment)?|offshore\s+role|"
         r"travel\s+offshore|offshore\s+work|offshore\s+seabed|while\s+onboard|rotational\s+basis|"
         r"rotational\s+work|locations\s+around\s+the\s+world|worldwide\s+offshore|"
         r"offshore\s+survey\s+vessels?|globally\s+mobile|sea\s+days?|offshore\s+days?)\b",
         loc_title + " " + desc_low, re.I,
     ))
+    offshore_role = work_mode == "offshore" or (offshore_context and mobile_work)
     if (
-        offshore_context and mobile_work
+        offshore_role
         and loc_policy not in ("commute_only", "local_only", "onsite_only")
         and not re.search(r"\boffice[-\s]?based\b", loc_title + " " + desc_low[:300], re.I)
         and not (field_travel and constraints.get("field_min_salary") is not None)
     ):
         return _gate(
             "location_commute", MATCH,
-            "Offshore/international rotational or mobile field role — daily commute limit from home does not apply; confirm travel/rotation terms",
+            "Offshore/international rotational or mobile role — daily commute limit from home does not apply; confirm travel/rotation terms",
             source=source_url, checked_at=checked_at,
             facts={"work_mode": work_mode or "field", "international_rotational": True,
+                   "rotation_pattern": geo.classify_rotation_pattern(
+                       job.get("title") or "", job.get("description") or ""
+                   ),
                    "note": "Daily commute limits are not applied to rotational/offshore/mobile roles"},
         )
     home_location = (
@@ -1612,9 +1710,11 @@ def _assess_requirements_v2(
 
 
 def _salary_opportunity_points(annual: float | None) -> float:
+    # Confirmed GBP salary remains the largest single confirmed factor, but
+    # modest early-career pay no longer dominates the whole opportunity score.
     table = [
-        (18000, 32), (25000, 42), (30000, 49), (35000, 56), (40000, 63),
-        (45000, 70), (50000, 77), (55000, 82), (60000, 87), (70000, 92),
+        (18000, 34), (25000, 47), (30000, 55), (35000, 62), (40000, 67),
+        (45000, 69), (50000, 76), (55000, 82), (60000, 88), (70000, 93),
         (85000, 97), (100000, 100),
     ]
     if not annual:
@@ -1637,6 +1737,7 @@ def _opportunity_value(
     location_status: str | None,
     is_full: bool,
     constraints: dict[str, Any] | None = None,
+    rotation_pattern: str | None = None,
 ) -> tuple[int, list[str], str]:
     """Opportunity Value 0..100 using only explicit job facts.
 
@@ -1652,7 +1753,10 @@ def _opportunity_value(
     src = salary.get("source")
     amin = salary.get("annual_min")
     amax = salary.get("annual_max")
-    if src == "advertised" and amin:
+    currency = salary.get("currency")
+    gbp_salary_confirmed = bool(src == "advertised" and amin and currency == "GBP")
+    foreign_salary_confirmed = bool(src == "advertised" and amin and currency and currency != "GBP")
+    if gbp_salary_confirmed:
         mid = (float(amin) + float(amax or amin)) / 2.0
         pts = _salary_opportunity_points(mid)
         score += pts
@@ -1661,13 +1765,23 @@ def _opportunity_value(
             + (f"-£{int(amax):,}" if amax and amax != amin else "")
             + f" ({int(round(pts))}/100)"
         )
+    elif foreign_salary_confirmed:
+        # Confirmed pay in a foreign currency is real evidence, but without an
+        # explicit FX conversion it cannot be scored on the GBP scale or treated
+        # as high; keep it below the Strategic opportunity cap.
+        score += 50.0
+        factors.append(
+            f"advertised salary in {currency} ({int(amin):,}"
+            + (f"-{int(amax):,}" if amax and amax != amin else "")
+            + ") — confirmed but not converted to GBP"
+        )
     elif src == "aggregator_estimate" and amin:
         pts = min(55.0, _salary_opportunity_points(float(amin)) * 0.65)
         score += pts
         factors.append("only aggregator salary estimate - not treated as confirmed")
     else:
         score += 45.0
-        factors.append("salary not stated - neutral base (neither zero nor high)")
+        factors.append("salary not stated/currency not confirmed - neutral base (neither zero nor high)")
 
     benefit_groups = [
         (r"offshore uplift|offshore allowance|offshore premium", "offshore uplift", 5.0),
@@ -1679,17 +1793,39 @@ def _opportunity_value(
         (r"pension|healthcare|health insurance|private medical|bupa|life assurance|life insurance", "pension/health benefits", 2.0),
         (r"training (?:will be )?(?:provided|programme|program|opportunities|and development|and career)|"
          r"full training|structured training|boskalis academy|chartership support|professional development|"
-         r"mentoring|mentor|funded training|certifications?|gain hands-on experience|explore new technologies", "training/development", 4.0),
-        (r"progression|career opportunities|career development|career progression|development opportunities|"
-         r"excellent career|long-term career|progression opportunities|clear career path", "career progression/opportunities", 4.0),
+         r"learning opportunities|learning at all levels|work closely with experienced engineers|"
+         r"mentoring|mentor|funded training|certifications?|gain hands-on experience|explore new technologies|"
+         r"develop your (?:technical )?skills|developing and demonstrating proficiency", "training/development", 6.0),
+        (r"progression|career opportunities|career development|career progression|career growth|growth and development|"
+         r"development opportunities|excellent career|long-term career|progression opportunities|clear career path|"
+         r"grow into|grow your career|help shape|shape how we|real ownership of solutions|"
+         r"considered for higher level|employee growth", "career progression/opportunities", 6.0),
         (r"\boffshore\b|\bworldwide\b|\binternational\b|\boverseas\b|\bexpat\b|locations around the world|"
-         r"global projects|multi-role survey vessels", "international/offshore career exposure", 7.0),
+         r"global projects|global (?:energy|industry|market|company|platform)|multi-role survey vessels",
+         "international/offshore career exposure", 7.0),
         (r"\brotation\b|\brotational\b|three weeks on|weeks on|sea days?|offshore days?|12-hour shifts|"
          r"extended periods|survey vessels?|project-dependent offshore", "rotation/offshore working pattern", 3.0),
         (r"\bgraduate scheme\b|graduate programme|graduate program|graduate developer|early careers|"
-         r"graduate role|recent graduates", "graduate/structured programme", 3.0),
+         r"early[-\s]career|graduate role|recent graduates|no previous professional experience|"
+         r"new graduates|kick[-\s]start your career", "early-career/graduate pathway", 8.0),
+        (r"\b(?:cloud|data\s+engineering|data\s+analytics|data\s+platforms?|software development|"
+         r"agentic\s+ai|generative\s+ai|\bai\b|machine learning|devops|aws|azure|gcp|"
+         r"modern technologies|emerging technologies)\b", "high-growth tech/data exposure", 7.0),
         (r"\b(?:30|33|25|28)\s+days?\s+(?:bookable\s+)?(?:annual\s+)?leave\b|\bholiday entitlements?\b", "annual leave", 2.0),
+        (r"flexible ways? of working|flexible working|flexible working patterns?", "flexible working", 2.0),
+        (r"long-term projects?|strong pipeline|long-term program(?:me)?s?|year-on-year expansion|growing team|fast-growing",
+         "long-term project pipeline/growth", 2.0),
     ]
+    # The candidate's rare combination of geology + data/software skills is a
+    # stated preference; count it only when the advert explicitly spans both.
+    if re.search(r"\b(?:geolog\w*|geoscience|geophysical|subsurface|reservoir|petrophysic\w*|drilling|well planning)\b", low) and re.search(
+        r"\b(?:software\s+(?:engineer|developer|development|platform|products?)|"
+        r"data\s+(?:engineer|engineering|platforms?|science|analytics)|cloud[-\s]native|saas|"
+        r"machine\s+learning|agentic\s+ai|digital\s+operations|subsurface\s+(?:software|interpretation)|"
+        r"reservoir\s+simulation|ai\s+analytics)\b", low
+    ):
+        score += 15.0
+        factors.append("geology + data/software domain synergy (+15)")
     for pattern, label, pts in benefit_groups:
         if re.search(pattern, low):
             score += pts
@@ -1700,6 +1836,17 @@ def _opportunity_value(
     elif work_mode == "hybrid":
         score += 3.0
         factors.append("hybrid (+3)")
+    elif work_mode == "offshore":
+        score += 4.0
+        factors.append("offshore working arrangement (+4)")
+    if rotation_pattern in ("rotation", "fifo") and not any(
+        "rotation/offshore" in f for f in factors
+    ):
+        score += 2.0
+        factors.append(f"{rotation_pattern.upper()} rotation pattern (+2)")
+    elif rotation_pattern == "residential" and not any("rotation/offshore" in f for f in factors):
+        score += 1.0
+        factors.append("residential local role (+1)")
     if location_status in ("ok", "verified_match", MATCH):
         score += 3.0
         factors.append("location/offshore travel basis verified (+3)")
@@ -1709,17 +1856,20 @@ def _opportunity_value(
     if constraints and (constraints.get("preferences") or {}).get("prefer_remote") and work_mode == "remote":
         score += 2.0
         factors.append("matches remote preference (+2)")
-    # Unknown salary must not look high; cap below the Strategic Opportunity threshold.
-    if not (src == "advertised" and amin):
-        score = min(score, 80.0 if src != "aggregator_estimate" else 75.0)
-        factors.append("salary not confirmed - opportunity capped below strategic threshold")
+    # Unknown/non-GBP salary: neutral base (45) and no artificial below-strategic
+    # cap — strong confirmed non-salary factors (growth, training, domain
+    # synergy) may still justify high opportunity. Cap at 92 so unconfirmed pay
+    # can never look like maximum opportunity; generic roles stay near the base.
+    if not gbp_salary_confirmed:
+        score = min(score, 92.0 if src != "aggregator_estimate" else 88.0)
+        factors.append("GBP salary not confirmed - scored only from confirmed non-salary factors")
     if not is_full:
         score = min(score, 55.0)
         factors.append("incomplete description - opportunity capped")
     score = round(max(0.0, min(100.0, score)), 1)
     if not is_full:
         conf = "low"
-    elif src == "advertised" and amin and len(factors) >= 2:
+    elif gbp_salary_confirmed and len(factors) >= 2:
         conf = "high"
     elif src == "advertised":
         conf = "medium"
@@ -1805,7 +1955,7 @@ async def evaluate_job(
         and not re.search(r"\bhybrid\s+(?:role|working\s+arrangement|schedule)\b", desc[:2500], re.I)
     )
     stored_usable = (
-        stored_wm in ("remote", "hybrid", "on_site", "field")
+        stored_wm in ("remote", "hybrid", "on_site", "field", "offshore")
         and stored_wm_source == "observed_payload"
         and not stale_on_site and not stale_hybrid_remote
     )
@@ -1814,7 +1964,7 @@ async def evaluate_job(
     # Record any conflicting stored vs recomputed work mode (source may be stale/missing);
     # the live description/location wins for the working mode, but the conflict still
     # requires a primary-source recheck gate.
-    if stored_wm in ("remote", "hybrid", "on_site", "field") and classified_wm and stored_wm != classified_wm:
+    if stored_wm in ("remote", "hybrid", "on_site", "field", "offshore") and classified_wm and stored_wm != classified_wm:
         data_conflicts.append({
             "kind": "work_mode",
             "stored": stored_wm,
@@ -1828,6 +1978,9 @@ async def evaluate_job(
         # Generic "ground investigation"/"fieldwork" wording in an office/hybrid
         # role must not turn it into a permanent field-travel role.
         work_mode = None
+    rotation_pattern = extra.get("rotation_pattern") or geo.classify_rotation_pattern(
+        job.get("title") or "", desc
+    )
     field_travel = bool(travel_info["field_travel"])
     office_days = geo.extract_office_days(desc)
     exp_info = _expenses_status(desc)
@@ -2000,6 +2153,7 @@ async def evaluate_job(
         strict_gt = bool(constraints.get("field_strict_gt", True))
         src = salary["source"]
         annual_min, annual_max = salary.get("annual_min"), salary.get("annual_max")
+        sal_currency = salary.get("currency")
         if src == "aggregator_estimate":
             status = UNKNOWN
             if annual_min:
@@ -2009,6 +2163,18 @@ async def evaluate_job(
                 )
             else:
                 reason = f"Only aggregator salary estimate available — it does not prove the required {'>' if strict_gt else '>='}£{threshold:,} employer salary"
+        elif src == "advertised" and annual_min is not None and sal_currency != "GBP":
+            status = UNKNOWN
+            if sal_currency:
+                reason = (
+                    f"Advertised salary is in {sal_currency} ({annual_min:,}), not GBP — compare/convert manually "
+                    f"against the required {'>' if strict_gt else '>='}£{threshold:,} threshold"
+                )
+            else:
+                reason = (
+                    f"Advertised salary currency is unspecified ({annual_min:,}) — confirm it is GBP and meets "
+                    f"{'>' if strict_gt else '>='}£{threshold:,}"
+                )
         elif src == "advertised" and annual_min is not None:
             res = _salary_threshold_result(annual_min, annual_max, threshold, strict_gt)
             status, reason = res["status"], res["reason"] + f" ({salary['evidence']})"
@@ -2044,11 +2210,24 @@ async def evaluate_job(
         strict_gt = bool(constraints.get("salary_strict_gt", False))
         src = salary["source"]
         annual_min, annual_max = salary.get("annual_min"), salary.get("annual_max")
+        sal_currency = salary.get("currency")
         if src == "aggregator_estimate":
             status = UNKNOWN
             reason = (f"Only aggregator salary estimate available (£{annual_min:,}) — it does not prove or disprove "
                       f"{'>' if strict_gt else '>='}£{threshold:,}") if annual_min else (
                 f"Only aggregator salary estimate available — it does not prove {'>' if strict_gt else '>='}£{threshold:,}")
+        elif src == "advertised" and annual_min is not None and sal_currency != "GBP":
+            status = UNKNOWN
+            if sal_currency:
+                reason = (
+                    f"Advertised salary is in {sal_currency} ({annual_min:,}), not GBP — compare/convert manually "
+                    f"against the required {'>' if strict_gt else '>='}£{threshold:,} threshold"
+                )
+            else:
+                reason = (
+                    f"Advertised salary currency is unspecified ({annual_min:,}) — confirm it is GBP and meets "
+                    f"{'>' if strict_gt else '>='}£{threshold:,}"
+                )
         elif src == "advertised" and annual_min is not None:
             res = _salary_threshold_result(annual_min, annual_max, threshold, strict_gt)
             status, reason = res["status"], res["reason"]
@@ -2137,14 +2316,24 @@ async def evaluate_job(
     opp_value, opp_factors, opp_conf = _opportunity_value(
         desc, salary, work_mode,
         loc_gate.get("status") if loc_gate else None,
-        is_full, cmeta,
+        is_full, cmeta, rotation_pattern,
     )
     category, tier, recommended, rec_reason = evidence_mod.categorize(match, opp_value, thresholds)
     ranking_score = round(
         0.5 * float(match.get("candidate_match") or 0) + 0.5 * opp_value, 1
     )
+    salary_confirmed_gbp = bool(
+        salary.get("source") == "advertised" and salary.get("annual_min")
+        and salary.get("currency") == "GBP"
+    )
+    opp_potential = min(
+        100,
+        opp_value + (0 if salary_confirmed_gbp else 12) + (0 if is_full else 5),
+    )
     match.update({
         "opportunity_value": opp_value,
+        "opportunity_confirmed": opp_value,
+        "opportunity_potential": opp_potential,
         "opportunity_confidence": opp_conf,
         "opportunity_factors": opp_factors,
         "match_category": category,
@@ -2304,6 +2493,7 @@ async def evaluate_job(
         "location_text": job.get("location_text"),
         "work_mode": work_mode,
         "work_mode_source": "observed_payload" if explicit_wm else ("classified" if classified_wm else None),
+        "rotation_pattern": rotation_pattern,
         "travel_basis": travel_info["travel_basis"],
         "travel_evidence": travel_info["travel_evidence"],
         "office_days_per_week": office_days,
@@ -2313,6 +2503,7 @@ async def evaluate_job(
         "salary_min": salary["min"],
         "salary_max": salary["max"],
         "salary_period": salary["period"],
+        "salary_currency": salary.get("currency"),
         "salary_annual_min": salary["annual_min"],
         "salary_annual_max": salary["annual_max"],
         "salary_source": salary["source"],
@@ -2326,6 +2517,10 @@ async def evaluate_job(
         "match_status": match.get("match_status"),
         "match_engine_version": match.get("match_engine_version"),
         "opportunity_value": opp_value,
+        "opportunity_confirmed": opp_value,
+        "opportunity_potential": match.get("opportunity_potential"),
+        "opportunity_confidence": opp_conf,
+        "opportunity_factors": opp_factors,
         "match_confidence": match.get("confidence"),
         "match_category": category,
         "recommendation_tier": tier,

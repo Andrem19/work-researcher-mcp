@@ -1,4 +1,4 @@
-"""Evidence-based Candidate Match engine (v0.5.2).
+"""Evidence-based Candidate Match engine (v0.5.4).
 
 Hybrid design: the calling agent (DeepSeek) performs semantic requirement
 extraction/matching and submits a structured Requirement Evidence Matrix;
@@ -17,7 +17,7 @@ import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
-ENGINE_VERSION = "evidence-match-v0.5.2"
+ENGINE_VERSION = "evidence-match-v0.5.4"
 PROFILE_PARSER_VERSION = "1"
 
 STATUSES = (
@@ -1113,6 +1113,7 @@ def _candidate_degree_subjects(profile: dict[str, Any]) -> list[str]:
 
 def _degree_requirement_parse(text: str) -> dict[str, Any]:
     low = norm_text(text).lower()
+    low = re.sub(r"^(?:education|qualifications?|requirements?|skills?)\s*[:：]\s*", "", low)
     has_bachelor = bool(re.search(r"\b(?:bachelor'?s?|bsc|beng)\b", low))
     has_master = bool(re.search(r"\b(?:master'?s?|msc|meng|ma|mba)\b", low))
     has_doctorate = bool(re.search(r"\b(?:phd|doctorate)\b", low))
@@ -1131,14 +1132,38 @@ def _degree_requirement_parse(text: str) -> dict[str, Any]:
         levels = {"doctorate"}
     else:
         levels = {"bachelor", "master"}
-    subject_text = low
+    subject_text = ""
     m = re.search(r"\b(?:degree|bachelor'?s?|master'?s?|bsc|msc|meng|beng|phd)\b[^.;]{0,35}?\bin\s+([^.;]{2,150})", low)
     if not m:
         m = re.search(r"\bdegree\s+level(?:\s+or\s+above)?\s+in\s+([^.;]{2,150})", low)
     if not m:
-        m = re.search(r"\bin\s+([^.;]{2,150})", low)
+        # Only accept a generic "in X" fallback when X looks like a degree
+        # subject; otherwise flattened bullet lists ("Located in or near...")
+        # would be swallowed as the degree subject.
+        m = re.search(
+            r"\bin\s+((?:geolog\w*|geoscience|earth\s+sciences?|geophysics?|geotechnical\w*|"
+            r"civil\s+engineering|environmental\s+science|computer\s+science|software\s+engineering|"
+            r"information\s+systems?|computing|informatics|mechanical\s+engineering|"
+            r"electrical\s+engineering|petroleum\s+engineering|chemical\s+engineering|"
+            r"data\s+(?:science|analytics|engineering)|stem|science|engineering|mathematics|maths|physics)[^.;]{0,100})",
+            low,
+        )
     if m:
         subject_text = m.group(1)
+    else:
+        # "BSc Geology" / "Education: Bachelors/3-5 yr Degree" — strip degree
+        # grammar and use a real subject only when one is present.
+        stripped = re.sub(
+            r"\b(?:bachelor'?s?|master'?s?|bsc|msc|meng|beng|phd|doctorate|degree|"
+            r"education|qualification|honours|honors)\b", " ", low,
+        )
+        stripped = re.sub(r"[\d/–—-]+\s*(?:yr|year)s?", " ", stripped)
+        stripped = re.sub(r"\s+", " ", stripped).strip(" .,;:-")
+        # Keep only a short, plausible subject phrase; reject flattened lists.
+        if len(stripped) <= 60 and not re.search(r"\b(?:located|proficient|ambitious|hold|full driving|package|salary)\b", stripped):
+            if stripped and not re.fullmatch(r"(?:or|and|in|level|above|equivalent|\s)+", stripped):
+                subject_text = stripped
+    subject_text = re.sub(r"^education\s*[:：]\s*", "", subject_text).strip()
     subject_text = subject_text.split(" or equivalent")[0]
     subject_text = re.split(
         r"\s+(?:is\s+(?:desirable|preferred|advantageous)|but\s+not\s+(?:required|essential)|"
@@ -1694,8 +1719,15 @@ def _split_sentences_preserve(line: str) -> list[str]:
         r"Collaborative|Attention)\b)",
         line,
     ))
+    # Protect dotted technology names (.NET, Node.js, Vue.js, ASP.NET) from
+    # sentence splitting before splitting on full stops.
+    protected = re.sub(
+        r"(?i)(?<![a-z0-9])(\.net|node\.js|vue\.js|next\.js|nuxt\.js|asp\.net|react\.js)",
+        lambda m: m.group(1).replace(".", "\x01"), line,
+    )
     # Works for flattened LinkedIn text where bullets have no whitespace after "."
-    parts = re.split(r"(?<=[.!?])\s*(?=[A-Z0-9\"'‘(])", line)
+    parts = re.split(r"(?<=[.!?])\s*(?=[A-Z0-9\"'‘(])", protected)
+    parts = [p.replace("\x01", ".") for p in parts]
     out: list[str] = []
     for p in parts:
         p = p.strip()
@@ -1777,6 +1809,324 @@ def _is_benefit_unit(unit: str) -> bool:
                  r"do\s+not\s+hesitate|get\s+in\s+touch|next\s+skills|other\s+roles|contact\s+[A-Z][a-z]+\s+[A-Z][a-z]+)\b", low):
         return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Requirement classification: separate real requirements from service info,
+# future duties, employment conditions, employer-trained skills and benefits.
+# ---------------------------------------------------------------------------
+_SERVICE_INFO_RE = re.compile(
+    r"(?:\brequisition\s*(?:#|no\.?|number)?\s*\d+\b|"
+    r"\b(?:job|position|vacancy)\s*(?:id|ref(?:erence)?|number|#)\s*[:#]?\s*[A-Z0-9-]+\b|"
+    r"\b(?:this\s+is\s+)?(?:the\s+)?entry(?:\s+level)?\s+position\s+(?:for|in)\b|"
+    r"\bthis\s+is\s+(?:an?|the)\s+entry(?:\s+level)?\s+(?:position|role)\b|"
+    r"\bexperience\s+level\s*[:\-]?\s*entry\b|"
+    r"^\s*(?:posted|date|employment\s+type|workplace\s+type|job\s+family|job\s+title|"
+    r"company|location|reference|job\s+reference|salary\s+range)\s*[:\-]|"
+    r"\b(?:full|part)[-\s]?time\s+(?:salaried\s+)?employee\s*\.?$|"
+    r"^\s*\d{1,2}\s+[A-Z][a-z]{2}\s+\d{4}\s*$|"
+    r"^\s*(?:posted|date)\s+[A-Z][a-z]{2}\s+\d{1,2},?\s+\d{4}\s*\.?$|"
+    r"^\s*(?:posted|date)\s+\d{4}-\d{2}-\d{2}\s*\.?$)",
+    re.I,
+)
+_COMPANY_DESC_RE = re.compile(
+    r"\b(?:about\s+(?:us|the\s+company|our\s+company|the\s+employer)|who\s+we\s+are|"
+    r"our\s+(?:mission|vision|values|culture|story|history)|company\s+overview|"
+    r"equal\s+opportunit(?:y|ies)(?:\s+employer)?|diversity\s+(?:and|&)\s+inclusion|"
+    r"disability\s+confident|we\s+are\s+an?\s+(?:equal|global|leading)|"
+    r"life\s+at\s+[A-Z]|about\s+the\s+employer)\b",
+    re.I,
+)
+_BENEFIT_CONDITION_RE = re.compile(
+    r"\b(?:competitive\s+salary|salary\s*(?:is\s+)?(?:competitive|negotiable|depending|up\s+to|from|range)?|"
+    r"benefits?\s*(?:package|include|offered|available)?|pension|annual\s+leave|paid\s+leave|"
+    r"holiday\s+entitlement|private\s+(?:medical|healthcare|health)|health\s+insurance|"
+    r"life\s+(?:assurance|insurance)|(?:annual|yearly|performance|discretionary|company|joining|signing)\s+bonus|"
+    r"bonus\s+(?:scheme|package|potential|opportunity)|share\s+(?:scheme|plan)|stock\s+options|"
+    r"relocation\s+(?:package|assistance|support)|visa\s+sponsorship|sponsorship\s+(?:available|provided)|"
+    r"accommodation\s+(?:provided|paid|covered)|company\s+car|car\s+allowance|"
+    r"wellbeing\s+programme|employee\s+discounts?|perks?|"
+    r"career\s+progression|development\s+opportunities|training\s+(?:will\s+be\s+)?(?:provided|programme|program|opportunities))\b",
+    re.I,
+)
+_WORK_CONDITION_RE = re.compile(
+    r"(?:\b(?:willing(?:ness)?|able|availability|available)\s+(?:for|to)\s+(?:work\s+)?"
+    r"(?:primarily\s+)?(?:offshore|on\s+rotat|rotational|in\s+(?:a\s+)?field|field[-\s]?based|"
+    r"away\s+from\s+home|shifts?|nights?|weekends?|travel|relocat)|"
+    r"\bwork(?:ing)?\s+(?:primarily\s+|full[-\s]?time\s+)?offshore\b|"
+    r"\b(?:offshore|rotational|fifo|residential)\s+(?:rotation|rota|schedule|pattern|basis|cycle|work(?:ing)?\s+pattern)\b|"
+    r"\b(?:rotational\s+basis|rotation\s+basis|rotational\s+schedule|3\s*weeks?\s+on|three\s+weeks?\s+on|"
+    r"two\s+weeks?\s+on|four\s+weeks?\s+on|28\s*/\s*28|14\s*/\s*14|12[-\s]?hour\s+shifts?|"
+    r"sea\s+days?|offshore\s+days?|project[-\s]dependent\s+offshore)\b|"
+    r"\b(?:fly[-\s]?in[-\s]?fly[-\s]?out|\bfifo\b|\bglobally\s+mobile|mobility\s+(?:required|essential)|"
+    r"must\s+be\s+(?:globally\s+)?mobile)\b|"
+    r"\bfield[-\s]?based\s+operational\s+environment\b|"
+    r"\b(?:willing|ability)\s+to\s+work\s+in\s+(?:a\s+)?field[-\s]?based\b|"
+    r"\b(?:shift\s+work|night\s+shifts?|weekend\s+work|on[-\s]?call\s+rotation|overnight\s+stays?|working\s+away)\b|"
+    r"\b(?:early[-\s]?career\s+(?:band|level|programme|program|scheme)|"
+    r"up\s+to\s+(?:five|5|five\s*\(5\)|\d+)\s+years?\s+(?:of\s+)?(?:professional\s+|relevant\s+)?experience|"
+    r"based\s+in\s+[A-Z][^.]{0,70}\b(?:work|office|role|hybrid|on[-\s]?site)\b))",
+    re.I,
+)
+_FUTURE_DUTY_RE = re.compile(
+    r"(?:^\s*(?:under\s+(?:strict|direct|general)\s+supervision\b|responsibilities\s+(?:are|include|will\s+include)\b|"
+    r"serves?\s+as\b|performs?\s+(?:assignments|duties|tasks|work)\b|maintains?\s+(?:equipment|inventory|database|records)\b|"
+    r"you\s+will\s+(?:be\s+responsible|learn|deliver|work|maintain|provide|support|assist|develop|write|build|perform|carry|ensure|help)\b|"
+    r"as\s+a\s+[^.]{0,80}\byou\s+will\s+(?:be\s+)?(?:responsible|deliver|work|maintain|provide|support|assist|develop|learn|write|build|perform|carry|ensure|help)\b|"
+    r"the\s+role\s+(?:will|involves)\b|day[-\s]to[-\s]day\s+(?:tasks|duties)\b)|"
+    r"\bthe\s+successful\s+(?:candidate|applicant|[A-Za-z ]{2,35})\s+will\s+"
+    r"(?:undertake|gain|prepare|carry|liaise|support|work|deliver|develop|complete|assist)\b|"
+    r"\bresponsibilities\s+are\s+to\s+learn\b|\bmaintains?\s+equipment\s+inventory\b|\bprepares?\s+job\s+tickets?\b|"
+    r"\bcompletes?\s+(?:administrative|required)\s+(?:tasks|paperwork|training)\b)",
+    re.I,
+)
+_EXPLICIT_REQUIREMENT_RE = re.compile(
+    r"\b(?:must|required|requires?|essential|mandatory|minimum|at\s+least|qualification|qualifications|"
+    r"degree|diploma|bachelor|master|bsc|msc|beng|meng|phd|licen[cs]e|clearance|right\s+to\s+work|"
+    r"fluent|fluency|proficien\w*|familiar(?:ity)?|working\s+knowledge|demonstrable|proven|"
+    r"ability\s+to|knowledge\s+of|understanding\s+of|experience\s+(?:in|with|of)|"
+    r"(?:previous|prior|relevant|demonstrable|proven)\s+experience|years?\s+(?:of\s+)?(?:relevant\s+|industry\s+|practical\s+)?(?:experience|tenure)|"
+    r"\b\d+\+?\s*years?\b|at\s+least\s+\d+\s+years?)\b",
+    re.I,
+)
+_TRAINING_PROVIDED_RE = re.compile(
+    r"\b(?:training\s+(?:will\s+be\s+)?provided|full\s+training|structured\s+training|"
+    r"training\s+programme|training\s+program|development\s+programme|development\s+program|"
+    r"advanced\s+technical\s+training|assigned\s+well\s+site\s+development\s+programs?|"
+    r"developing\s+and\s+demonstrating\s+proficiency|"
+    r"will\s+(?:provide\s+training|put\s+you\s+through|sponsor)|mentoring\s+provided|"
+    r"learn\s+the\s+job\s+role|learn\s+on\s+the\s+job|employer\s+(?:will\s+)?train|trainee\s+(?:role|position)|"
+    r"no\s+(?:previous\s+|prior\s+)?(?:industry\s+|professional\s+)?experience\s+(?:is\s+)?(?:required|needed|necessary))\b",
+    re.I,
+)
+_ENTRY_CONTEXT_RE = re.compile(
+    r"\b(?:graduate|entry[-\s]?level|junior|trainee|apprentice(?:ship)?|associate|early[-\s]?career|"
+    r"(?:field\s+(?:specialist|professional|engineer|technician|operator)|software\s+developer|"
+    r"data\s+engineer|geologist|geotechnical\s+engineer|analyst|consultant)\s+(?:i|1)\b|"
+    r"(?:level|grade)\s+(?:i|1)\b|"
+    r"no\s+(?:previous\s+|prior\s+)?(?:industry\s+|professional\s+)?experience\s+(?:is\s+)?(?:required|needed|necessary)|"
+    r"experience\s+(?:is\s+)?(?:not\s+(?:required|essential)|isn't\s+(?:required|essential))|"
+    r"training\s+(?:will\s+be\s+)?provided|full\s+training|development\s+programme|graduate\s+(?:scheme|programme|program)|"
+    r"advanced\s+technical\s+training|assigned\s+well\s+site\s+development\s+programs?)\b",
+    re.I,
+)
+_HIGH_SENIORITY_TITLE_RE = re.compile(
+    r"\b(?:senior|lead|principal|associate\s+director|director|head\s+of|"
+    r"mid[-\s]level|intermediate|chief|deputy\s+manager|engineering\s+manager|manager)\b",
+    re.I,
+)
+
+
+def _certificate_timing(text: str, status: str | None = None) -> str | None:
+    """Certificate validity timing: before application / before start / employer/trainable / unknown."""
+    low = norm_text(text).lower()
+    if not re.search(
+        r"\b(?:certificate|certification|certified|clearance|licence|license|bosiet|opito|"
+        r"medical|card|cscs|smsts|sssts|first\s+aid|cpr|ipaf|iwcf|iadc|h2s|confined\s+space)\b", low,
+    ):
+        return None
+    if re.search(
+        r"\b(?:(?:must\s+)?already\s+(?:hold|have|possess)|existing|active|current|valid)\b[^.]{0,50}"
+        r"\b(?:certificates?|certification|clearance|licence|license|bosiet|opito|medical|card|cscs|smsts|sssts|first\s+aid|cpr|ipaf|iwcf|iadc|h2s|confined\s+space)\b|"
+        r"\b(?:existing|active|current|valid)\b[^.]{0,30}\b(?:certificates?|clearance|licence)\b|"
+        r"\b(?:before\s+(?:applying|application)|at\s+application)\b",
+        low,
+    ):
+        return "before_application"
+    if re.search(r"\b(?:before\s+(?:start|starting|commencement|joining)|prior\s+to\s+(?:start|joining)|by\s+start\s+date)\b", low):
+        return "before_start"
+    if _TRAINING_PROVIDED_RE.search(text) or re.search(
+        r"\b(?:obtainable|willing\s+to\s+(?:obtain|undertake|work\s+towards)|"
+        r"sponsor(?:ed|ship)|employer\s+(?:will\s+)?(?:provide|fund|arrange))\b", low,
+    ):
+        return "employer_provided_or_trainable"
+    if status == "LEARNABLE_GAP":
+        return "trainable_or_obtainable"
+    return "unknown"
+
+
+def classify_requirement_item(
+    text: str,
+    *,
+    normalized: str | None = None,
+    category: str | None = None,
+    status: str | None = None,
+    section: str | None = None,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Classify an extracted item into one of the 9 requirement categories.
+
+    Returned keys: requirement_type, dimension (eligibility|professional|condition|excluded),
+    scored (bool), in_matrix (bool), reason, certificate_timing (optional).
+    """
+    raw = norm_text(text)
+    norm = norm_text(normalized or text)
+    low = raw.lower()
+    meta = {
+        "requirement_type": "core_competency",
+        "dimension": "professional",
+        "scored": True,
+        "in_matrix": True,
+        "reason": "professional competency/experience requirement",
+        "certificate_timing": _certificate_timing(raw, status),
+    }
+    def _set(rtype: str, dim: str, reason: str, **extra: Any) -> dict[str, Any]:
+        meta.update({"requirement_type": rtype, "dimension": dim, "reason": reason})
+        meta["scored"] = dim in ("eligibility", "professional")
+        meta["in_matrix"] = dim in ("eligibility", "professional")
+        meta.update(extra)
+        return meta
+
+    work_auth_restriction = bool(re.search(
+        r"\b(?:work\s+authori[sz]ation|will\s+not\s+(?:provide|offer)\s+(?:work\s+authori[sz]ation|sponsorship)|"
+        r"no\s+(?:visa\s+)?sponsorship|cannot\s+(?:provide|offer)\s+(?:visa\s+)?sponsorship|"
+        r"sponsorship\s+(?:is\s+)?not\s+(?:available|provided)|only\s+open\s+to|not\s+open\s+to|"
+        r"applicant\s+location\s+requirement|must\s+already\s+be\s+based|right\s+to\s+work|"
+        r"authori[sz]ed\s+to\s+work|eligible\s+to\s+work)\b",
+        raw, re.I,
+    ))
+    # Job title / requisition / posting metadata
+    if title and (
+        low == norm_text(title).lower()
+        or norm.lower() == norm_text(title).lower()
+    ):
+        return _set("service_info", "excluded", "job title/metadata, not a requirement")
+    if not work_auth_restriction and (
+        _SERVICE_INFO_RE.search(raw) or _SERVICE_INFO_RE.fullmatch(norm)
+    ):
+        return _set("service_info", "excluded", "requisition/posting/employment metadata, not a requirement")
+    if _COMPANY_DESC_RE.search(raw) or (
+        section == "about" and not _EXPLICIT_REQUIREMENT_RE.search(raw)
+    ):
+        return _set("company_description", "excluded", "company/employer description, not a requirement")
+
+    work_condition = bool(_WORK_CONDITION_RE.search(raw))
+    professional_experience = bool(re.search(
+        r"\b(?:experience|background|tenure|years?|worked|proven|previous|prior|expertise|knowledge\s+of)\b",
+        raw, re.I,
+    ))
+    credential_cue = bool(re.search(
+        r"\b(?:driving\s+licen[cs]e|driver'?s?\s+licen[cs]e|right\s+to\s+work|work\s+authori[sz]ation|"
+        r"security\s+clearance|active\s+(?:DV|SC|CTC)|degree|diploma|bachelor|master|bsc|msc|"
+        r"certificate|certification|cscs|bosiet|oguk\s+medical)\b",
+        raw, re.I,
+    ))
+    role_band_condition = bool(re.search(
+        r"\b(?:early[-\s]?career\s+(?:band|level|programme|program|scheme)|"
+        r"up\s+to\s+(?:five|5|five\s*\(5\)|\d+)\s+years?\s+(?:of\s+)?(?:professional\s+|relevant\s+)?experience)\b",
+        raw, re.I,
+    ))
+    if (role_band_condition or (work_condition and not professional_experience)) and not credential_cue:
+        timing = None
+        if re.search(r"\b(?:rotat|offshore|fifo|shift|field|travel|based\s+in)\b", low):
+            timing = "role_condition"
+        return _set("employment_condition", "condition", "role/work-arrangement condition, not a professional skill score", work_condition_timing=timing)
+
+    explicit = bool(_EXPLICIT_REQUIREMENT_RE.search(raw))
+    eligibility_cue = bool(
+        re.search(
+            r"\b(?:right\s+to\s+work|work\s+authori[sz]|sponsorship|clearance|licen[cs]e|"
+            r"degree|diploma|bachelor|master|certificate|certification|cscs|bosiet|card|"
+            r"medical|registration)\b", raw, re.I,
+        )
+        and re.search(r"\b(?:must|required|requires?|essential|mandatory|need|hold|possess|obtain)\b", raw, re.I)
+    )
+    benefit_condition = bool(_BENEFIT_CONDITION_RE.search(raw))
+    professional_cue = bool(re.search(
+        r"\b(?:experience|knowledge|skill|ability|degree|licen[cs]e|clearance|proficien\w*|"
+        r"familiar(?:ity)?|years?|design|build|develop|analyse|analyze|engineer)\b", raw, re.I,
+    ))
+    training_offered = bool(_TRAINING_PROVIDED_RE.search(raw))
+    cert_timing = meta.get("certificate_timing")
+    if _FUTURE_DUTY_RE.search(raw) and not explicit:
+        return _set("future_duty", "excluded", "future duty/responsibility without prerequisite experience requirement")
+    if status == "LEARNABLE_GAP" and category != "A" and (
+        training_offered
+        or cert_timing in ("employer_provided_or_trainable", "trainable_or_obtainable", "before_start")
+    ):
+        return _set(
+            "employer_trained_skill", "professional",
+            "skill/certificate trainable or obtainable (employer-provided/before-start/unknown timing); not a hard prerequisite",
+            employer_trained=True,
+        )
+    if benefit_condition and not explicit and not eligibility_cue and not work_auth_restriction and not professional_cue:
+        return _set("employment_condition", "condition", "salary/benefit/relocation/visa term, not a professional competency")
+
+    if category == "A":
+        return _set("eligibility", "eligibility", "critical eligibility requirement (separate Hard Block gate)")
+    if category == "D":
+        if re.search(r"\bpreferred\b", low):
+            return _set("preferred", "professional", "preferred/desirable requirement (D)")
+        return _set("desirable", "professional", "desirable requirement (D)")
+    if category == "C":
+        return _set("core_competency", "professional", "supporting competency requirement (C)")
+    return _set("core_competency", "professional", "core professional competency/experience requirement")
+
+
+def _row_named_skills(row: dict[str, Any]) -> set[str]:
+    """Named concrete skills/tools in a requirement row (excludes soft/industry traits)."""
+    text = norm_text(row.get("normalized") or "")
+    out = {name for name, rx in _SKILL_PATTERNS if rx.search(text) and name not in _CONCEPT_SKILL_NAMES}
+    for label, rx, _cv, _l, _d in _SPECIALTY_TERMS:
+        if re.search(rx, text, re.I):
+            out.add(label)
+    return out
+
+
+def _row_concept_key(row: dict[str, Any]) -> str:
+    """Canonical concept key for cross-wording duplicate detection."""
+    norm = norm_text(row.get("normalized") or "").lower()
+    raw = norm_text(row.get("original_text") or "").lower()
+    both = f"{norm} {raw}"
+    kind = str(row.get("type") or "").lower()
+    if row.get("category") == "A" or row.get("dimension") == "eligibility":
+        if re.search(r"right\s+to\s+work|work\s+authori[sz]|eligible\s+to\s+work", both):
+            m = re.search(r"\b(uk|united\s+kingdom|britain|ireland|canada|australia|singapore|"
+                          r"thailand|malaysia|united\s+arab\s+emirates|uae|saudi|qatar|norway|"
+                          r"new\s+zealand|south\s+africa|india|united\s+states|usa)\b", both)
+            return "elig:rtw:" + (re.sub(r"\s+", "_", m.group(1)) if m else "generic")
+        if re.search(r"clearance|developed\s+vetting|\bdv\b|\bsc\b|\bctc\b", both):
+            m = re.search(r"\b(dv|sc|ctc)\b", both)
+            return "elig:clearance:" + (m.group(1) if m else "generic")
+        if re.search(r"driving\s+licen|driver'?s?\s+licen", both):
+            m = re.search(r"\b(wa|western\s+australia|australian|new\s+zealand|us|usa|canadian|"
+                          r"indian|uk|united\s+kingdom)\b", both)
+            return "elig:licence:" + (re.sub(r"\s+", "_", m.group(1)) if m else "generic")
+        if re.search(r"language|english|french|italian|spanish|swedish|german|dutch", both) and _LANG_RE.search(both):
+            langs = sorted({x.lower() for x in _LANG_RE.findall(norm)}) or sorted({x.lower() for x in _LANG_RE.findall(both)})
+            if re.search(r"\bone\s+of\b|\bor\b", norm):
+                return "elig:language:oneof:" + ",".join(langs[:6])
+            return "elig:language:primary:" + (langs[0] if langs else "generic")
+        if re.search(r"degree|bachelor|master|diploma|high\s+school|bsc|msc|beng|meng|phd", both):
+            lvl = []
+            if re.search(r"high\s+school|secondary|diploma|hnd|hnc", both): lvl.append("vocational")
+            if re.search(r"bachelor|bsc|beng|degree", both): lvl.append("bachelor")
+            if re.search(r"master|msc|meng", both): lvl.append("master")
+            if re.search(r"phd|doctorate", both): lvl.append("doctorate")
+            return "elig:degree:" + "/".join(lvl or ["generic"])
+    # Named technical skills
+    skills = sorted({name.lower() for name, rx in _SKILL_PATTERNS if rx.search(norm) and name not in _CONCEPT_SKILL_NAMES})
+    specialty = []
+    for label, rx, _cv, _l, _d in _SPECIALTY_TERMS:
+        if re.search(rx, norm, re.I):
+            specialty.append(label.lower())
+    if skills or specialty:
+        return "skill:" + ",".join((skills + specialty)[:8])
+    # Named language requirement
+    if kind == "language" or re.search(r"\blanguage\b|\bfluency\b|\bfluent\b", norm):
+        langs = sorted({x.lower() for x in _LANG_RE.findall(norm)}) or sorted({x.lower() for x in _LANG_RE.findall(both)})
+        if langs:
+            if re.search(r"\bone\s+of\b|\bor\b", norm):
+                return "lang:oneof:" + ",".join(langs[:6])
+            return "lang:primary:" + langs[0]
+    if kind == "degree":
+        parsed = _degree_requirement_parse(row.get("original_text") or norm)
+        return "degree:" + "/".join(pos for pos in ("bachelor" if "bachelor" in parsed["levels"] else "",
+                                                    "master" if "master" in parsed["levels"] else "",
+                                                    "doctorate" if "doctorate" in parsed["levels"] else "") if pos) + ":" + ",".join(parsed["groups"])
+    # Generic normalized concept
+    toks = sorted({t for t in _tokens(norm) if t not in ("experience", "skills", "skill", "knowledge", "ability", "work", "working", "role", "required", "requirement", "requirements", "years") and len(t) > 2})
+    return "gen:" + " ".join(toks[:8])
 
 
 def _extract_years_req(unit: str) -> tuple[int, int | None, str, str] | None:
@@ -2010,7 +2360,7 @@ def _concept_result(unit: str, profile: dict[str, Any], cv_text: str, name: str,
         "modern_tooling": "Modern programming language and standard tooling",
         "aws_services": "Hands-on AWS services (Lambda, S3, DynamoDB, CloudWatch)",
         "geotech_years": "Geotechnical/offshore operations experience",
-        "generic": "Related requirement: " + " ".join(_tokens(unit)[:7]),
+        "generic": name,
         "background": "Relevant sector/background experience",
         "data_engineering": "Data engineering lifecycle & database solutions",
     }.get(concept or "", name)
@@ -2317,14 +2667,26 @@ def _generic_concept_row(unit: str, profile: dict[str, Any], cv_text: str, categ
         tokens = _tokens(unit)
         if not tokens:
             return None
+        # Keep a clean requirement label (no synthetic "Related requirement:" prefix
+        # and no service/duty fragment as the normalized concept).
+        label_core = re.sub(
+            r"^(?:you\s+(?:must|will)\s+(?:have|hold|need)|must\s+(?:have|hold)|"
+            r"requires?\s+(?:ability\s+to\s+)?|"
+            r"ability\s+to|knowledge\s+(?:of|and\s+application\s+of)|understanding\s+of|"
+            r"experience\s+(?:with|in|of)|familiarity\s+with|exposure\s+to|demonstrable\s+)\s*",
+            "", norm_text(unit), flags=re.I,
+        ).strip(" .,;:-")
+        label = " ".join(label_core.split()[:14]) or " ".join(tokens[:9])
+        if len(label) > 3:
+            label = label[0].upper() + label[1:]
         q = _cv_quote_for_tokens(cv_text, unit)
         if q:
-            return _concept_result(unit, profile, cv_text, "related", category, "TRANSFERABLE_MATCH", q,
+            return _concept_result(unit, profile, cv_text, label, category, "TRANSFERABLE_MATCH", q,
                                    "Related evidence found in chosen CV; transferable rather than exact requirement confirmation — confirm relevance.",
                                    True, concept="generic", elem_type="experience")
         status = "LEARNABLE_GAP" if training_offered else "UNKNOWN"
-        return _concept_result(unit, profile, cv_text, "generic requirement", category, status, None,
-                               f"No direct evidence of '{' '.join(tokens[:6])}' in chosen CV/profile; requirement remains unknown"
+        return _concept_result(unit, profile, cv_text, label, category, status, None,
+                               f"No direct evidence of '{label}' in chosen CV/profile; requirement remains unknown"
                                + (" (training provided)." if training_offered else "."),
                                True, concept="generic", elem_type="experience")
     return None
@@ -2396,6 +2758,9 @@ def _extract_capability_rows(
     units = _iter_units_with_sections(desc)
     has_req_sec = any(sec == "requirements" and len(u) > 20 for u, sec in units)
     allow_duties = (not has_req_sec)
+    entry_ctx = bool(_ENTRY_CONTEXT_RE.search(f"{title} {desc[:2500]}")) and not bool(
+        _HIGH_SENIORITY_TITLE_RE.search(title or "")
+    )
     existing_blob = " ".join(
         f"{r.get('normalized','')} {r.get('original_text','')}" for r in existing
     ).lower()
@@ -2464,9 +2829,13 @@ def _extract_capability_rows(
                 status = "VERIFIED_MATCH"
                 rationale = f"{label} evidenced in chosen CV."
                 comp = True
-            elif learnable:
+            elif learnable or entry_ctx:
                 status = "LEARNABLE_GAP"
-                rationale = f"{label} is referenced by the role but not evidenced in the chosen CV; it is a trainable tool/technique — confirm learning route."
+                rationale = (
+                    f"{label} is referenced by the role but not evidenced in the chosen CV; "
+                    + ("entry-level/training context — employer trains this capability; " if entry_ctx else "")
+                    + "trainable tool/technique — confirm learning route."
+                )
                 comp = True
             else:
                 status = "CONFIRMED_GAP"
@@ -2592,6 +2961,12 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
     for unit, section in units:
         if _is_benefit_unit(unit):
             continue
+        pre_cls = classify_requirement_item(unit, section=section, title=title)
+        # Service metadata, company prose, pure future duties and employment
+        # conditions/benefits are not professional requirements and must not
+        # enter the Requirement Evidence Matrix.
+        if pre_cls.get("dimension") in ("excluded", "condition"):
+            continue
         low = unit.lower()
         if re.search(r"\b(?:you(?:'ll|\s+will)\s+gain|you(?:'ll|\s+will)\s+have\s+opportunities\s+to\s+develop|"
                      r"this\s+is\s+a\s+fantastic\s+opportunity|join\s+our\s+\d+\s+apprentice|degree\s+apprentice\s*\()\b", low) \
@@ -2619,7 +2994,8 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
             if not strong or _DUTY_START_RE.match(low):
                 continue
         lang_related = bool(_LANG_RE.search(unit) and re.search(
-            r"\b(?:fluent|fluency|native|proficien\w*|speaking|language|working\s+knowledge|advanced|upper[-\s]?intermediate|intermediate|conversational|basic)\b", unit, re.I))
+            r"\b(?:fluent|fluency|native|proficien\w*|speaking|language|working\s+knowledge|advanced|upper[-\s]?intermediate|intermediate|conversational|basic|"
+            r"good\s+communication\s+in|communicat(?:e|ion)\s+(?:well\s+)?in|written\s+and\s+spoken|verbal\s+and\s+written|good\s+(?:verbal|written))\b", unit, re.I))
         role_condition = bool(re.search(
             r"work\s+primarily\s+offshore|offshore[^.]{0,60}rotational|rotational\s+basis|"
             r"three\s+weeks\s+on|12[-\s]?hour\s+shifts?|sea\s+days?|offshore\s+days?|"
@@ -2805,7 +3181,11 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
                     })
 
         # ---- Security clearance ----
-        if re.search(r"\b(?:sc|dv|ctc)[\s-]+(?:security\s+)?clear(?:ed|ance)\b|\bdeveloped\s+vetting\b|\bdbs\s+(?:check|certified|required|clearance)\b", low) and not rtw_match:
+        clearance_negated = bool(re.search(
+            r"\b(?:not\s+(?:required|needed|necessary|essential)|isn't\s+(?:required|needed|necessary)|"
+            r"not\s+a\s+requirement|no\s+clearance\s+required)\b", low,
+        ))
+        if re.search(r"\b(?:sc|dv|ctc)[\s-]+(?:security\s+)?clear(?:ed|ance)\b|\bdeveloped\s+vetting\b|\bdbs\s+(?:check|certified|required|clearance)\b", low) and not rtw_match and not clearance_negated:
             if re.search(r"\bdv\b|developed\s+vetting", low):
                 cname = "DV"
             elif re.search(r"\bsc\b", low):
@@ -3125,6 +3505,7 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
         # ---- Professional certification / chartership ----
         cert_m = None if (degree_added or years_handled) else re.search(
             r"\b(CGeol|CEng|IEng|CSci|P\.?Eng|professional\s+registration|CSCS(?:\s+card)?|SMSTS|SSSTS|"
+            r"(?:on\s+and\s+offshore\s+|offshore\s+)?safety\s+certificates?|"
             r"first\s+aid|CPR|IPAF|IWCF|IADC(?:\s+Well\s+Control(?:\s+Level\s+\d)?)?|BOSIET|"
             r"OGUK\s+medical|offshore\s+medical|4WD\s+certificate)\b", unit, re.I)
         if not cert_m and not is_des and re.search(
@@ -3140,15 +3521,35 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
                 q = _quote_pattern(cv_text, r"OPITO\s+BOSIET[^.]{0,60}", max_len=140)
             has = bool(q) and not re.search(r"willing\s+to\s+undertake", q or "", re.I)
             token_low = token.lower()
-            obtainable_tokens = ("cscs", "smsts", "sssts", "first aid", "cpr", "ipaf", "bosiet", "oguk medical", "offshore medical", "4wd certificate")
-            obtainable = bool(re.search(r"\b(?:obtainable|willing\s+to\s+work\s+towards|training\s+(?:will\s+be\s+)?provided|full\s+training|support\s+(?:for|towards)|sponsor)\b", low)) or any(t in token_low for t in obtainable_tokens)
+            obtainable_tokens = (
+                "cscs", "smsts", "sssts", "first aid", "cpr", "ipaf", "bosiet",
+                "oguk medical", "offshore medical", "4wd certificate", "safety certificate",
+            )
+            timing = _certificate_timing(unit, status="LEARNABLE_GAP")
+            obtainable = bool(re.search(
+                r"\b(?:obtainable|willing\s+to\s+work\s+towards|training\s+(?:will\s+be\s+)?provided|"
+                r"full\s+training|support\s+(?:for|towards)|sponsor|learn\s+the\s+job\s+role)\b", low,
+            )) or any(t in token_low for t in obtainable_tokens)
+            # Offshore safety/medical/first-aid/induction cards are obtainable
+            # before start and must never create a Hard Block on their own.
+            safety_cert = any(t in token_low for t in (
+                "safety", "medical", "bosiet", "first aid", "cpr", "cscs", "smsts",
+                "sssts", "ipaf", "4wd", "oguk",
+            ))
             if has:
                 status, comp, rationale = "VERIFIED_MATCH", True, f"{token} evidenced in chosen CV."
-                cat = "D" if is_des else "A"
+                cat = "D" if is_des else ("A" if timing == "before_application" and not safety_cert else "B")
             elif is_des:
                 status, comp, rationale, cat = "CONFIRMED_GAP", True, f"{token} not evidenced (desirable).", "D"
-            elif obtainable or training_ctx:
-                status, comp, rationale, cat = "LEARNABLE_GAP", True, f"{token} not currently held; advert/training indicates an obtainable/trainable route — confirm timing; not a Hard Block.", "B"
+            elif timing == "before_application" and not safety_cert:
+                status, comp, rationale, cat = "HARD_BLOCK", False, (
+                    f"{token} must already be held before application and is not evidenced in the chosen CV/profile."
+                ), "A"
+            elif obtainable or training_ctx or safety_cert:
+                status, comp, rationale, cat = "LEARNABLE_GAP", True, (
+                    f"{token} not currently held; advert/training indicates an obtainable/trainable route "
+                    "(timing: before start/employer-provided/unknown) — confirm timing; not a Hard Block."
+                ), "B"
             elif "iwcf" in token_low or "iadc" in token_low:
                 status, comp, rationale, cat = "CONFIRMED_GAP", True, f"Valid {token} well-control certification is not held; requires training/assessment — substantive gap, confirm route.", "B"
             else:
@@ -3183,30 +3584,14 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
                     cat = "D" if is_des else ("C" if any(n in ("communication", "collaboration", "ownership", "willingness to learn", "problem solving", "customer-facing") or n in _SUPPORTING_SKILL_NAMES for n in names) else "B")
                     unit_rows.append(_skill_row_from_group(unit, names, profile, cat,
                                                            training_offered=training_ctx, alternatives=alt))
-            # Concept/soft fallback (always evaluated for units with concept cues)
-            ccat = "D" if is_des else "B"
-            crow = _generic_concept_row(unit, profile, cv_text, ccat, training_offered=training_ctx)
-            if crow:
-                semantic_concepts = {
-                    "CPT / cone penetration testing experience",
-                    "Practical technical/mechanical/hydraulic equipment operation",
-                    "Offshore/seabed experience or willingness for offshore work",
-                    "Offshore rotational/working pattern (role condition)",
-                    "Geotechnical soil/data understanding and field experience",
-                    "Geotechnical/offshore operations experience",
-                    "Customer-facing / consulting exposure",
-                    "Technical leadership / mentoring experience",
-                    "Communication and collaboration",
-                    "Willingness to learn / coachability",
-                    "Attention to detail / quality focus",
-                    "Ownership, curiosity and motivation",
-                    "Global mobility / travel and field-work willingness",
-                    "Hands-on AWS services (Lambda, S3, DynamoDB, CloudWatch)",
-                    "Relevant sector/background experience",
-                }
-                if not skill_groups or crow.get("normalized") in semantic_concepts:
-                    if not any(_overlap(crow["normalized"], r["normalized"]) >= 0.8 for r in unit_rows):
-                        unit_rows.append(crow)
+            # Concept/soft fallback only when this unit has no specific row yet.
+            # v0.5.4: never append a generic "Related requirement" duplicate on top
+            # of an already extracted degree/skill/years row from the same unit.
+            if not unit_rows:
+                ccat = "D" if is_des else "B"
+                crow = _generic_concept_row(unit, profile, cv_text, ccat, training_offered=training_ctx)
+                if crow and not any(_overlap(crow["normalized"], r["normalized"]) >= 0.8 for r in unit_rows):
+                    unit_rows.append(crow)
             # Split "globally mobile ... willing to work field-based ..." into two distinct requirements.
             if re.search(r"globally\s+mobile", low) and re.search(r"willing\s+to\s+work\s+field|field-based\s+operational", low):
                 q = _quote_pattern(cv_text, r"Available\s+for\s+UK\s+and\s+international\s+assignments[^.]{0,130}")
@@ -3220,7 +3605,7 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
                         "compensable": True, "compensability": "Verified availability for field-based operational work.",
                         "confidence": "medium", "job_significance": "core professional",
                     })
-        elif soft_willingness:
+        elif soft_willingness and not unit_rows:
             crow = _generic_concept_row(unit, profile, cv_text, "D" if is_des else "C", training_offered=training_ctx)
             if crow:
                 unit_rows.append(crow)
@@ -3329,7 +3714,61 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
                 by_key[key] = r
                 dedup.append(r)
             break
-    return dedup
+    # Final classification/dedupe pass (v0.5.4): mark requirement type and
+    # dimension, drop service/company/future-duty items from the matrix, and
+    # collapse cross-wording duplicates (e.g. high-school diploma + generic
+    # "high school diploma previous").
+    status_rank = {
+        "VERIFIED_MATCH": 5, "TRANSFERABLE_MATCH": 4, "PARTIAL_MATCH": 3,
+        "LEARNABLE_GAP": 2, "UNKNOWN": 1, "CONFIRMED_GAP": 0, "HARD_BLOCK": 0,
+    }
+    entry_ctx = bool(_ENTRY_CONTEXT_RE.search(f"{title} {desc[:2500]}")) and not bool(
+        _HIGH_SENIORITY_TITLE_RE.search(title or "")
+    )
+    classified: list[dict[str, Any]] = []
+    by_concept: dict[str, dict[str, Any]] = {}
+    for r in dedup:
+        cls = classify_requirement_item(
+            r.get("original_text") or "", normalized=r.get("normalized"),
+            category=r.get("category"), status=r.get("status"), title=title,
+        )
+        if cls.get("dimension") == "excluded":
+            continue
+        r = dict(r)
+        r.update(cls)
+        r["explicit_requirement"] = bool(
+            _EXPLICIT_REQUIREMENT_RE.search(r.get("original_text") or "")
+        )
+        if (
+            entry_ctx
+            and r.get("status") == "LEARNABLE_GAP"
+            and r.get("category") == "B"
+            and (
+                r.get("source") == "deterministic_capability"
+                or (r.get("type") in ("experience", "years_experience", "certification") and not _row_named_skills(r))
+            )
+        ):
+            r.update({
+                "requirement_type": "employer_trained_skill",
+                "dimension": "professional",
+                "scored": True,
+                "in_matrix": True,
+                "employer_trained": True,
+                "reason": "entry-level/training context — employer trains this capability/experience",
+            })
+        ck = _row_concept_key(r)
+        # Only merge same-type concept duplicates; do not collapse distinct
+        # soft qualities or different eligibility jurisdictions.
+        prev = by_concept.get(ck)
+        if prev is not None and prev.get("category") == r.get("category"):
+            if status_rank.get(r.get("status"), 0) > status_rank.get(prev.get("status"), 0):
+                keep_meta = {k: prev.get(k) for k in ("id", "category", "category_label") if k in prev}
+                prev.update(r)
+                prev.update({k: v for k, v in keep_meta.items() if v is not None})
+            continue
+        by_concept[ck] = r
+        classified.append(r)
+    return classified
 
 
 def _senior_scope_row(title: str, desc: str, profile: dict[str, Any]) -> dict[str, Any] | None:
@@ -3487,9 +3926,10 @@ def validate_semantic_assessment(
     warnings: list[str] = []
     rows: list[dict[str, Any]] = []
     dismissals: list[dict[str, Any]] = []
+    excluded_items: list[dict[str, Any]] = []
     if assessment is None:
         return {"rows": [], "dismissals": [], "errors": [], "warnings": [], "submitted": 0,
-                "valid": 0, "invalid": 0, "downgraded": 0, "contradictions": []}
+                "valid": 0, "invalid": 0, "downgraded": 0, "contradictions": [], "excluded": []}
     if isinstance(assessment, list):
         req_list = assessment
         meta = {}
@@ -3532,6 +3972,31 @@ def validate_semantic_assessment(
             continue
         seen_keys.add(key)
         status = _row_status(raw.get("status"))
+        cls = classify_requirement_item(
+            original, normalized=norm, category=category, status=status, title=title,
+        )
+        # Explicit semantic override for future-duty judgment is accepted only
+        # for that non-scored classification; service/company metadata can
+        # never enter the Requirement Evidence Matrix.
+        declared_type = norm_text(str(raw.get("requirement_type") or raw.get("category_type") or "")).lower().replace(" ", "_")
+        if declared_type in ("future_duty", "future_duties", "duty", "responsibility"):
+            cls = {**cls, "requirement_type": "future_duty", "dimension": "excluded",
+                   "scored": False, "in_matrix": False,
+                   "reason": "semantic assessment marked this as future duty, not a prerequisite"}
+        if declared_type in ("employer_trained_skill", "employer_trained") and cls.get("dimension") != "excluded":
+            cls = {**cls, "requirement_type": "employer_trained_skill", "dimension": "professional",
+                   "scored": True, "in_matrix": True, "employer_trained": True,
+                   "reason": "employer-trained skill; entry-level/training route"}
+        if cls.get("dimension") == "excluded":
+            excluded_items.append({
+                "index": idx, "requirement": norm[:160], "original_text": original[:160],
+                "requirement_type": cls.get("requirement_type"),
+                "reason": cls.get("reason"),
+            })
+            warnings.append(
+                f"row {idx}: {cls.get('requirement_type')} — excluded from requirement matrix ({cls.get('reason')})"
+            )
+            continue
         rationale = norm_text(str(raw.get("rationale") or raw.get("reason") or ""))
         compensable_raw = raw.get("compensable")
         if isinstance(compensable_raw, str):
@@ -3548,11 +4013,28 @@ def validate_semantic_assessment(
             dismissals.append({"original_text": original, "normalized": norm, "rationale": rationale})
             submitted -= 1
             continue
-        # HARD_BLOCK only allowed for category A critical requirements
+        # HARD_BLOCK only allowed for category A critical non-condition requirements
         if status == "HARD_BLOCK" and category != "A":
             status = "CONFIRMED_GAP"
             downgraded += 1
             warnings.append(f"row {idx}: HARD_BLOCK on non-critical category {category} converted to CONFIRMED_GAP")
+        if status == "HARD_BLOCK" and cls.get("dimension") == "condition":
+            status = "CONFIRMED_GAP"
+            downgraded += 1
+            warnings.append(f"row {idx}: HARD_BLOCK on employment condition converted to non-scored condition gap")
+        # Certificates: only an explicit before-application/active requirement can
+        # Hard Block; unknown timing is a gap/clarification, never a Hard Block.
+        cert_timing = cls.get("certificate_timing")
+        if status == "HARD_BLOCK" and cert_timing and cert_timing != "before_application":
+            if cert_timing in ("employer_provided_or_trainable", "trainable_or_obtainable", "before_start"):
+                status = "LEARNABLE_GAP"
+                compensable = True
+            else:
+                status = "UNKNOWN"
+            downgraded += 1
+            warnings.append(
+                f"row {idx}: certificate HARD_BLOCK downgraded to {status} — timing is {cert_timing}, not proven before-application"
+            )
         if status == "HARD_BLOCK" and len(rationale) < 8:
             status = "UNKNOWN"
             downgraded += 1
@@ -3602,6 +4084,14 @@ def validate_semantic_assessment(
             "source": "semantic",
             "alternatives": raw.get("alternatives") if isinstance(raw.get("alternatives"), list) else None,
             "validation": "ok" if (not needs_evidence or q_ok) else "downgraded",
+            "requirement_type": cls.get("requirement_type"),
+            "dimension": cls.get("dimension"),
+            "scored": bool(cls.get("scored")),
+            "in_matrix": bool(cls.get("in_matrix")),
+            "reason": cls.get("reason"),
+            "explicit_requirement": bool(_EXPLICIT_REQUIREMENT_RE.search(original)),
+            "certificate_timing": cert_timing,
+            "work_condition_timing": cls.get("work_condition_timing"),
         }
         rows.append(row)
         valid += 1
@@ -3610,14 +4100,38 @@ def validate_semantic_assessment(
         raw_c = meta.get("contradictions") or []
         if isinstance(raw_c, list):
             contradictions = [norm_text(str(x))[:200] for x in raw_c if str(x).strip()][:6]
-    # Deduplicate rows again after normalization
+    # Deduplicate by canonical concept across different wordings (same category/dimension).
+    status_rank = {
+        "VERIFIED_MATCH": 5, "TRANSFERABLE_MATCH": 4, "PARTIAL_MATCH": 3,
+        "LEARNABLE_GAP": 2, "UNKNOWN": 1, "CONFIRMED_GAP": 0, "HARD_BLOCK": 0,
+    }
+    deduped: list[dict[str, Any]] = []
+    by_concept: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in rows:
+        ck = _row_concept_key(r)
+        mk = (ck, str(r.get("dimension") or "professional"))
+        prev = by_concept.get(mk)
+        if prev is not None and prev.get("category") == r.get("category"):
+            if status_rank.get(r.get("status"), 0) > status_rank.get(prev.get("status"), 0):
+                prev.update({
+                    k: r.get(k) for k in (
+                        "status", "evidence_quote", "evidence_source", "rationale",
+                        "compensable", "compensability", "confidence", "original_text",
+                        "certificate_timing", "requirement_type", "reason",
+                    )
+                })
+            warnings.append(f"concept duplicate merged: {r.get('normalized')} / {prev.get('normalized')}")
+            continue
+        by_concept[mk] = r
+        deduped.append(r)
     return {
-        "rows": rows,
+        "rows": deduped,
         "dismissals": dismissals,
+        "excluded": excluded_items,
         "errors": errors,
-        "warnings": warnings[:20],
+        "warnings": warnings[:30],
         "submitted": submitted,
-        "valid": valid,
+        "valid": len(deduped),
         "invalid": invalid,
         "downgraded": downgraded,
         "contradictions": contradictions,
@@ -3633,42 +4147,98 @@ def _overlap(a: str, b: str) -> float:
     return len(ta & tb) / max(1, min(len(ta), len(tb)))
 
 
+def _meaningful_tokens(text: str) -> set[str]:
+    stop = {
+        "the", "and", "or", "of", "in", "to", "for", "with", "a", "an", "on", "as",
+        "at", "by", "from", "is", "are", "be", "must", "required", "requirement",
+        "requirements", "essential", "experience", "knowledge", "ability", "skills",
+        "skill", "work", "working", "role", "years", "year", "relevant", "strong",
+        "good", "excellent", "demonstrable", "proven", "using", "use", "including",
+    }
+    return {t for t in _tokens(text) if t not in stop and len(t) > 1}
+
+
+def _rows_cover(semantic_row: dict[str, Any], det_row: dict[str, Any]) -> bool:
+    """Generous semantic coverage check to prevent false deterministic duplicates."""
+    s_dim = semantic_row.get("dimension") or "professional"
+    d_dim = det_row.get("dimension") or "professional"
+    if s_dim != d_dim:
+        return False
+    if semantic_row.get("category") == det_row.get("category") and _row_concept_key(semantic_row) == _row_concept_key(det_row):
+        return True
+    s_norm = semantic_row.get("normalized") or ""
+    d_norm = det_row.get("normalized") or ""
+    if norm_key(s_norm) and norm_key(s_norm) == norm_key(d_norm):
+        return True
+    if norm_key(semantic_row.get("original_text")) == norm_key(det_row.get("original_text")):
+        return True
+    s_tok = _meaningful_tokens(s_norm)
+    d_tok = _meaningful_tokens(d_norm)
+    if s_tok and d_tok:
+        inter = s_tok & d_tok
+        if len(inter) >= 2 and len(inter) / min(len(s_tok), len(d_tok)) >= 0.55:
+            return True
+        # Acronym/expansion pairs such as "MWD" vs "measurement while drilling"
+        if any(t in {"mwd", "lwd", "cpt", "gis", "sql", "aws"} for t in inter):
+            if len(inter) >= 1 and len(inter) / min(len(s_tok), len(d_tok)) >= 0.34:
+                return True
+    # Same degree level/subject or eligibility jurisdiction even when wording differs.
+    sk = _row_concept_key(semantic_row)
+    dk = _row_concept_key(det_row)
+    if sk == dk and sk.split(":", 1)[0] in ("elig", "degree", "lang"):
+        return True
+    # Named skills intersection (e.g. "Python" covered by "Python or JavaScript").
+    s_skills = {name for name, rx in _SKILL_PATTERNS if rx.search(s_norm) and name not in _CONCEPT_SKILL_NAMES}
+    d_skills = {name for name, rx in _SKILL_PATTERNS if rx.search(d_norm) and name not in _CONCEPT_SKILL_NAMES}
+    if s_skills and d_skills and (s_skills & d_skills):
+        return True
+    return False
+
+
 def _reconcile_rows(semantic_rows: list[dict[str, Any]], deterministic_rows: list[dict[str, Any]],
                     dismissals: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Semantic rows authoritative; append missing MCP deterministic completeness rows."""
+    """Semantic rows authoritative; append only clean, explicit MCP completeness rows.
+
+    v0.5.4: never append generic "Related requirement" / capability / duty /
+    service / duplicate rows on top of a semantic assessment. A deterministic
+    row is added only when it is an explicit professional/eligibility
+    requirement genuinely missing from the semantic matrix.
+    """
     rows = [dict(r) for r in semantic_rows]
     if not rows:
         return [dict(r) for r in deterministic_rows], []
-    dismissed_out = [d for d in dismissals]
     added: list[dict[str, Any]] = []
     for d in deterministic_rows:
+        # Deterministic conditions/excluded/capability fallbacks and generic
+        # fragments are never inserted over a semantic assessment.
+        if (d.get("dimension") or "professional") not in ("professional", "eligibility"):
+            continue
+        if d.get("source") == "deterministic_capability":
+            continue
+        if str(d.get("normalized") or "").startswith("Related requirement"):
+            continue
+        if str(d.get("type") or "") in ("seniority", "scope") and not d.get("explicit_requirement"):
+            continue
+        if not d.get("explicit_requirement") and not (
+            d.get("category") == "A" and d.get("status") in ("HARD_BLOCK", "UNKNOWN", "VERIFIED_MATCH")
+        ):
+            continue
+        if d.get("confidence") == "low":
+            continue
         # Dismissed by semantic with overlapping rationale/quote
         is_dismissed = False
         for dis in dismissals:
-            if (dis.get("normalized") and _overlap(dis["normalized"], d.get("normalized") or "") >= 0.75) or (
-                dis.get("rationale") and _overlap(dis["rationale"], d.get("original_text") or "") >= 0.7
+            if (dis.get("normalized") and _overlap(dis["normalized"], d.get("normalized") or "") >= 0.7) or (
+                dis.get("rationale") and _overlap(dis["rationale"], d.get("original_text") or "") >= 0.65
             ):
                 is_dismissed = True
                 break
         if is_dismissed:
             continue
-        covered = False
-        for sr in rows:
-            if _overlap(sr.get("normalized") or "", d.get("normalized") or "") >= 0.7:
-                covered = True
-                break
-            if norm_key(sr.get("original_text")) == norm_key(d.get("original_text")) and _overlap(
-                sr.get("normalized") or "", d.get("normalized") or ""
-            ) >= 0.4:
-                covered = True
-                break
-            # Same requirement type + evidence quote overlap
-            if sr.get("type") == d.get("type") and _overlap(sr.get("normalized") or "", d.get("normalized") or "") >= 0.5:
-                covered = True
-                break
-        if covered:
+        if any(_rows_cover(sr, d) for sr in rows):
             continue
-        # Only append substantive deterministic requirements (critical/core/desirable), skip weak soft extras
+        # Only append honest substantive/critical completeness rows; skip weak
+        # supporting UNKNOWN extras that would lower match without a hard cue.
         cat = d.get("category")
         if cat == "C" and d.get("status") == "UNKNOWN":
             continue
@@ -3678,14 +4248,33 @@ def _reconcile_rows(semantic_rows: list[dict[str, Any]], deterministic_rows: lis
         d2["confidence"] = "medium"
         rows.append(d2)
         added.append(d2)
-    # Final dedupe by normalized key
+    # Final concept + normalized dedupe (merge strongest status for same concept)
+    status_rank = {
+        "VERIFIED_MATCH": 5, "TRANSFERABLE_MATCH": 4, "PARTIAL_MATCH": 3,
+        "LEARNABLE_GAP": 2, "UNKNOWN": 1, "CONFIRMED_GAP": 0, "HARD_BLOCK": 0,
+    }
     out: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    seen_norm: set[str] = set()
+    by_concept: dict[tuple[str, str], dict[str, Any]] = {}
     for r in rows:
         k = norm_key(r.get("normalized"))
-        if not k or k in seen:
+        if not k or k in seen_norm:
             continue
-        seen.add(k)
+        seen_norm.add(k)
+        ck = _row_concept_key(r)
+        mk = (ck, str(r.get("dimension") or "professional"))
+        prev = by_concept.get(mk)
+        if prev is not None and prev.get("category") == r.get("category"):
+            if status_rank.get(r.get("status"), 0) > status_rank.get(prev.get("status"), 0):
+                prev.update({
+                    x: r.get(x) for x in (
+                        "status", "evidence_quote", "evidence_source", "rationale",
+                        "compensable", "compensability", "confidence", "original_text",
+                        "requirement_type", "reason",
+                    )
+                })
+            continue
+        by_concept[mk] = r
         out.append(r)
     return out, added
 
@@ -3754,22 +4343,77 @@ def _description_info(desc: str, title: str, source_url: str | None, source: str
         "complete": bool(is_full and not truncated and not tail_clipped),
         "source_reliability": reliability,
         "has_requirements_section": has_req_section,
+        # Entry-level/graduate/trainee/associate/junior/early-career context:
+        # employer-trained/learnable skills are not treated as near-misses.
+        "entry_level": bool(
+            _ENTRY_CONTEXT_RE.search(f"{title} {d[:3000]}")
+            and not _HIGH_SENIORITY_TITLE_RE.search(title or "")
+        ),
     }
+
+
+_POSITIVE_STATUSES = frozenset({"VERIFIED_MATCH", "TRANSFERABLE_MATCH", "PARTIAL_MATCH", "LEARNABLE_GAP"})
+
+
+def _scored_row(r: dict[str, Any]) -> bool:
+    """Requirement rows that enter Candidate Match weights.
+
+    Unknown/confirmed-gap employment conditions are NOT scored (unknown
+    rotation/visa/flights/benefits never lower professional Candidate Match).
+    Confirmed/partial positive role conditions (e.g. verified offshore
+    availability) remain visible and can contribute evidence.
+    """
+    dim = r.get("dimension")
+    if dim == "excluded":
+        return False
+    if dim == "condition" and r.get("status") not in _POSITIVE_STATUSES:
+        return False
+    return r.get("category") in WEIGHTS or r.get("category") == "A"
 
 
 def _score_rows(rows: list[dict[str, Any]], desc_info: dict[str, Any]) -> dict[str, Any]:
     hard_reasons: list[str] = []
     for r in rows:
+        if not _scored_row(r):
+            continue
         if r.get("category") == "A" and r.get("status") in ("HARD_BLOCK", "CONFIRMED_GAP"):
             hard_reasons.append(r.get("normalized") or "critical requirement unmet")
         if r.get("status") == "HARD_BLOCK" and r.get("category") != "A":
             # safety: only A can hard block
             r["status"] = "CONFIRMED_GAP"
     hard_block = bool(hard_reasons)
-    substantive = [r for r in rows if r.get("category") != "A"]
+    entry_context = bool(desc_info.get("entry_level"))
+    entry_multiplier = 0.75
+
+    def _multiplier(r: dict[str, Any]) -> float:
+        status = r.get("status", "UNKNOWN")
+        if (
+            status == "LEARNABLE_GAP"
+            and r.get("category") == "B"
+            and r.get("requirement_type") == "employer_trained_skill"
+        ):
+            return entry_multiplier
+        if (
+            status == "UNKNOWN"
+            and r.get("category") == "B"
+            and entry_context
+            and (r.get("dimension") or "professional") == "professional"
+            and not _row_named_skills(r)
+            and r.get("requirement_type") not in ("eligibility", "employer_trained_skill")
+            and not re.search(
+                r"\b(?:degree|diploma|licen[cs]e|clearance|right\s+to\s+work|certificate)\b",
+                str(r.get("normalized") or ""), re.I,
+            )
+        ):
+            # Entry-level/graduate roles: unresolved general experience/industry
+            # tenure is partially credited instead of zeroed; concrete named
+            # skill gaps (GIS, Python...) are unaffected.
+            return 0.5
+        return MULTIPLIERS.get(status, 0.0)
+
+    substantive = [r for r in rows if r.get("category") != "A" and _scored_row(r)]
     total_weight = sum(WEIGHTS.get(r.get("category", ""), 0.0) for r in substantive)
-    earned = sum(WEIGHTS.get(r.get("category", ""), 0.0) * MULTIPLIERS.get(r.get("status", "UNKNOWN"), 0.0)
-                 for r in substantive)
+    earned = sum(WEIGHTS.get(r.get("category", ""), 0.0) * _multiplier(r) for r in substantive)
     unknown_weight = sum(WEIGHTS.get(r.get("category", ""), 0.0) for r in substantive if r.get("status") == "UNKNOWN")
     insufficient_reasons: list[str] = []
     specific_rows = [r for r in substantive if not str(r.get("normalized") or "").startswith("Related requirement")]
@@ -3799,9 +4443,9 @@ def _score_rows(rows: list[dict[str, Any]], desc_info: dict[str, Any]) -> dict[s
         if any(r.get("status") != "VERIFIED_MATCH" for r in substantive):
             raw = min(raw, 94.9)
         b_weight = sum(WEIGHTS.get(r.get("category", ""), 0.0) for r in substantive if r.get("category") == "B")
-        if b_weight < 10.0:
+        if b_weight < 10.0 and total_weight < 8.0:
             raw = min(raw, 75.0)
-            cap_applied = (cap_applied + "; " if cap_applied else "") + "score capped at 75: less than two core (B) requirements evidenced"
+            cap_applied = (cap_applied + "; " if cap_applied else "") + "score capped at 75: insufficient core (B) requirement evidence"
         raw = round(max(0.0, min(100.0, raw)), 1)
         potential = round(max(raw, min(100.0, potential)), 1)
     # gaps / compensability
@@ -3822,6 +4466,9 @@ def _score_rows(rows: list[dict[str, Any]], desc_info: dict[str, Any]) -> dict[s
         "total_weight": round(total_weight, 1),
         "earned_weight": round(earned, 2),
         "unknown_weight": round(unknown_weight, 1),
+        "entry_context": entry_context,
+        "entry_learnable_multiplier": entry_multiplier if entry_context else MULTIPLIERS["LEARNABLE_GAP"],
+        "entry_unknown_experience_multiplier": 0.5 if entry_context else 0.0,
         "cap_applied": cap_applied,
         "core_gaps": core_gaps,
         "uncompensable_core_gaps": uncompensable_core,
@@ -3856,7 +4503,8 @@ def _confidence(rows: list[dict[str, Any]], desc_info: dict[str, Any], *,
     if not semantic_used:
         score -= 10
         factors.append("deterministic baseline only; semantic analysis not submitted (-10)")
-    core = [r for r in rows if r.get("category") in ("A", "B")]
+    scored_rows = [r for r in rows if _scored_row(r)]
+    core = [r for r in scored_rows if r.get("category") in ("A", "B")]
     if core:
         evidenced = [r for r in core if r.get("evidence_quote") or r.get("status") in ("CONFIRMED_GAP", "HARD_BLOCK", "LEARNABLE_GAP")]
         coverage = len(evidenced) / len(core)
@@ -3870,12 +4518,12 @@ def _confidence(rows: list[dict[str, Any]], desc_info: dict[str, Any], *,
         coverage = 0.0
         score -= 30
         factors.append("no critical/core requirements extracted (-30)")
-    unk_crit = [r for r in rows if r.get("category") == "A" and r.get("status") == "UNKNOWN"]
+    unk_crit = [r for r in scored_rows if r.get("category") == "A" and r.get("status") == "UNKNOWN"]
     if unk_crit:
         penalty = min(36, 18 * len(unk_crit))
         score -= penalty
         factors.append(f"{len(unk_crit)} unknown critical condition(s) (-{penalty})")
-    unk_core = [r for r in rows if r.get("category") == "B" and r.get("status") == "UNKNOWN"]
+    unk_core = [r for r in scored_rows if r.get("category") == "B" and r.get("status") == "UNKNOWN"]
     if unk_core:
         penalty = min(16, 4 * len(unk_core))
         score -= penalty
@@ -3909,6 +4557,15 @@ def _confidence(rows: list[dict[str, Any]], desc_info: dict[str, Any], *,
         conf = "low"
     if not semantic_used and conf == "high":
         conf = "medium"
+    # Deterministic-only baseline with sparse coverage must not produce a
+    # confident Strong/Excellent recommendation; route to clarification instead.
+    if not semantic_used:
+        substantive_rows = [r for r in scored_rows if r.get("category") in WEIGHTS]
+        sub_weight = sum(WEIGHTS.get(r.get("category", ""), 0.0) for r in substantive_rows)
+        if (len(substantive_rows) < 4 or sub_weight < 16.0) and conf != "low":
+            conf = "low"
+            score = max(0, score - 35)
+            factors.append("deterministic-only sparse requirement coverage — priority clarification before relying on verdict (-35)")
     if unk_crit:
         conf = "low"
         factors.append("unknown critical eligibility condition -> confidence low (clarification required)")
@@ -4056,10 +4713,55 @@ async def assess_job(
     profile = await ensure_competence_profile(
         conn, profile_id=profile_id, applicant=applicant, cv_doc=cv_doc, cv_text=cv_text,
     )
+    semantic_reused = False
+    reused_semantic_payload: dict[str, Any] | None = None
+    # v0.5.4: re-evaluating the same job/CV/profile without resubmitting
+    # assessments must not silently flip a semantic verdict to a lower
+    # deterministic-only result. Reuse the latest semantic rows for this exact
+    # job description/CV/profile/engine.
+    if semantic_assessment is None:
+        try:
+            cur_prev = await conn.execute(
+                "SELECT payload FROM match_evaluations WHERE job_id=? AND desc_sha256=? "
+                "AND cv_sha256=? AND profile_version=? AND engine_version=? AND semantic_hash<>'none' "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (
+                    job_id, _sha(norm_text(desc)),
+                    profile.get("cv_sha256") or _sha(cv_text),
+                    str(profile.get("profile_version") or ""), ENGINE_VERSION,
+                ),
+            )
+            prev_row = await cur_prev.fetchone()
+            if prev_row:
+                prev_payload = json.loads(prev_row["payload"])
+                prev_rows = list(prev_payload.get("rows") or []) + list(prev_payload.get("conditions") or [])
+                prev_sem = [r for r in prev_rows if r.get("source") == "semantic"]
+                if prev_sem:
+                    semantic_assessment = {
+                        "requirements": [
+                            {
+                                "original_text": r.get("original_text"),
+                                "normalized": r.get("normalized"),
+                                "category": r.get("category"),
+                                "status": r.get("status"),
+                                "evidence_quote": r.get("evidence_quote"),
+                                "evidence_source": r.get("evidence_source"),
+                                "rationale": r.get("rationale"),
+                                "compensable": r.get("compensable"),
+                                "requirement_type": r.get("requirement_type"),
+                            }
+                            for r in prev_sem
+                        ],
+                        "contradictions": (prev_payload.get("validation") or {}).get("contradictions") or [],
+                    }
+                    semantic_reused = True
+                    reused_semantic_payload = prev_payload
+        except Exception:  # noqa: BLE001
+            semantic_reused = False
     validation = validate_semantic_assessment(
         semantic_assessment, desc=desc, title=title, cv_text=cv_text, profile=profile,
     ) if semantic_assessment is not None else {
-        "rows": [], "dismissals": [], "errors": [], "warnings": [], "submitted": 0,
+        "rows": [], "dismissals": [], "excluded": [], "errors": [], "warnings": [], "submitted": 0,
         "valid": 0, "invalid": 0, "downgraded": 0, "contradictions": [], "notes": "",
     }
     semantic_rows = validation.get("rows") or []
@@ -4067,6 +4769,66 @@ async def assess_job(
     desc_info = _description_info(desc, title, source_url, source, is_full)
     det_rows = _extract_deterministic_rows(desc, title, cv_text, profile, truncated=desc_info["truncated"], location_text=location_text)
     rows, added_by_mcp = _reconcile_rows(semantic_rows, det_rows, validation.get("dismissals") or [])
+    # Ensure classification metadata exists (deterministic rows are classified
+    # in the extractor; semantic rows during validation).
+    for r in rows:
+        if not r.get("requirement_type") or not r.get("dimension"):
+            r.update(classify_requirement_item(
+                r.get("original_text") or "", normalized=r.get("normalized"),
+                category=r.get("category"), status=r.get("status"), title=title,
+            ))
+        # Entry-level/graduate roles with no experience requirement: missing
+        # industry/trainable capabilities are not scored as near-misses, while
+        # concrete named tool gaps (e.g. GIS) keep their normal weight.
+        if (
+            desc_info.get("entry_level")
+            and r.get("status") == "LEARNABLE_GAP"
+            and r.get("category") == "B"
+            and (r.get("dimension") or "professional") == "professional"
+            and not _row_named_skills(r)
+        ):
+            r["requirement_type"] = "employer_trained_skill"
+            r["employer_trained"] = True
+            r["reason"] = "entry-level/training context — employer trains this capability/experience"
+    # Separate scored requirement matrix from employment conditions. Conditions
+    # are reported separately and never penalise professional Candidate Match.
+    condition_rows = [r for r in rows if r.get("dimension") == "condition"]
+    excluded_items = list(validation.get("excluded") or [])
+    # Unknown/confirmed-gap conditions never penalise professional Candidate
+    # Match; positive verified/partial role conditions can stay in the scored
+    # matrix as supporting evidence.
+    rows = [
+        r for r in rows
+        if (r.get("dimension") or "professional") in ("professional", "eligibility")
+        or (r.get("dimension") == "condition" and r.get("status") in _POSITIVE_STATUSES)
+    ]
+    completeness_review: list[dict[str, Any]] = []
+    if semantic_usable:
+        for d in det_rows:
+            if (d.get("dimension") or "professional") not in ("professional", "eligibility"):
+                continue
+            if any(_rows_cover(sr, d) for sr in semantic_rows):
+                continue
+            if any(
+                (dis.get("normalized") and _overlap(dis["normalized"], d.get("normalized") or "") >= 0.7)
+                or (dis.get("rationale") and _overlap(dis["rationale"], d.get("original_text") or "") >= 0.65)
+                for dis in (validation.get("dismissals") or [])
+            ):
+                continue
+            if d.get("source") == "deterministic_capability" or str(d.get("normalized") or "").startswith("Related requirement"):
+                continue
+            completeness_review.append({
+                "requirement": (d.get("normalized") or "")[:150],
+                "category": d.get("category"),
+                "status": d.get("status"),
+                "reason": (
+                    "explicit-looking deterministic item not added automatically; verify against full advert"
+                    if d.get("explicit_requirement") else
+                    "non-explicit duty/generic/soft fragment skipped by deterministic completeness filter"
+                ),
+            })
+            if len(completeness_review) >= 8:
+                break
     # assign ids and normalize fields
     for i, r in enumerate(rows, 1):
         r["id"] = f"req_{i}"
@@ -4077,8 +4839,14 @@ async def assess_job(
         if r.get("category") not in ("A", "B", "C", "D"):
             r["category"] = "C"
         r["category_label"] = CATEGORY_LABEL[r["category"]]
-    key, desc_sha, cv_sha, sem_hash = match_cache_key(job_id, desc, cv_text, profile, rows)
-    cached = await load_cached_match(conn, key)
+    for i, r in enumerate(condition_rows, 1):
+        r["id"] = f"cond_{i}"
+        if r.get("category") not in ("A", "B", "C", "D"):
+            r["category"] = "C"
+        r["category_label"] = CATEGORY_LABEL[r["category"]]
+    key_rows = rows + condition_rows
+    key, desc_sha, cv_sha, sem_hash = match_cache_key(job_id, desc, cv_text, profile, key_rows)
+    cached = reused_semantic_payload or await load_cached_match(conn, key)
     if cached:
         payload = cached
         cache_hit = True
@@ -4095,6 +4863,9 @@ async def assess_job(
             "semantic_hash": sem_hash,
             "evaluation_key": key,
             "rows": rows,
+            "conditions": condition_rows,
+            "excluded_items": excluded_items,
+            "completeness_review": completeness_review,
             "scoring": {k: v for k, v in sc.items() if k not in ("core_gaps", "uncompensable_core_gaps", "unknown_critical", "unknown_core", "confirmed_gaps", "hard_block_reasons")},
             "scoring_extra": {
                 "hard_block_reasons": sc.get("hard_block_reasons") or [],
@@ -4104,6 +4875,7 @@ async def assess_job(
             "confidence": conf,
             "desc_info": desc_info,
             "semantic_used": semantic_usable,
+            "semantic_reused": semantic_reused,
             "validation": {k: v for k, v in validation.items() if k not in ("rows", "dismissals")},
             "added_by_mcp": [{"normalized": r.get("normalized"), "category": r.get("category"), "status": r.get("status")} for r in added_by_mcp],
         }
@@ -4116,6 +4888,9 @@ async def assess_job(
     rows = [dict(r) for r in payload["rows"]]
     for i, r in enumerate(rows, 1):
         r.setdefault("id", f"req_{i}")
+    condition_rows = [dict(r) for r in (payload.get("conditions") or [])]
+    excluded_items = list(payload.get("excluded_items") or [])
+    completeness_review = list(payload.get("completeness_review") or [])
     sc = dict(payload["scoring"])
     extra = payload.get("scoring_extra") or {}
     sc["hard_block_reasons"] = extra.get("hard_block_reasons") or []
@@ -4129,6 +4904,7 @@ async def assess_job(
     desc_info = payload["desc_info"]
     validation = payload.get("validation") or {}
     semantic_usable = bool(payload.get("semantic_used"))
+    semantic_reused = semantic_reused or bool(payload.get("semantic_reused"))
     added_by_mcp = payload.get("added_by_mcp") or []
 
     # requirement object (compat + evidence matrix)
@@ -4148,6 +4924,44 @@ async def assess_job(
     full_matrix = [dict(r) for r in rows]
     compact = compact_matrix(rows, None if include_matrix else 8)
     hard_block = bool(sc.get("hard_block"))
+    elig_rows = [r for r in rows if r.get("category") == "A" or r.get("dimension") == "eligibility"]
+    eligibility_unknown = [r for r in elig_rows if r.get("status") == "UNKNOWN"]
+    eligibility_gaps = [r for r in elig_rows if r.get("status") in ("HARD_BLOCK", "CONFIRMED_GAP")]
+    eligibility_status = (
+        "hard_block" if hard_block else
+        "unknown" if eligibility_unknown else
+        "confirmed_gap" if eligibility_gaps else
+        "verified_match" if elig_rows and all(r.get("status") == "VERIFIED_MATCH" for r in elig_rows) else
+        "not_applicable"
+    )
+    condition_brief = [
+        {
+            "requirement": (r.get("normalized") or "")[:160],
+            "status": r.get("status"),
+            "category": r.get("category"),
+            "requirement_type": r.get("requirement_type") or "employment_condition",
+            "certificate_timing": r.get("certificate_timing"),
+            "work_condition_timing": r.get("work_condition_timing"),
+            "reason": (r.get("rationale") or "")[:180],
+            "compensable": bool(r.get("compensable")),
+        }
+        for r in condition_rows[:10]
+    ]
+    eligibility_brief = [
+        {
+            "requirement": (r.get("normalized") or "")[:160],
+            "status": r.get("status"),
+            "category": r.get("category"),
+            "requirement_type": r.get("requirement_type") or "eligibility",
+            "reason": (r.get("rationale") or "")[:180],
+        }
+        for r in elig_rows[:10]
+    ]
+    classification_counts: dict[str, int] = {}
+    for r in [*rows, *condition_rows, *excluded_items]:
+        rt = str(r.get("requirement_type") or r.get("category_type") or "unknown")
+        classification_counts[rt] = classification_counts.get(rt, 0) + 1
+    requirement_question_rows = [*unknown_rows, *[r for r in condition_rows if r.get("status") in ("UNKNOWN", "CONFIRMED_GAP", "PARTIAL_MATCH")]]
     requirements_status = (
         "hard_block" if hard_block else
         "insufficient_evidence" if sc.get("match_status") == "insufficient_evidence" else
@@ -4182,6 +4996,10 @@ async def assess_job(
         "matrix_total": len(full_matrix),
         "matrix_returned": min(len(full_matrix), 6),
         "matrix_full_stored": True,
+        "conditions": condition_brief[:6],
+        "conditions_total": len(condition_rows),
+        "excluded_total": len(excluded_items),
+        "classification_summary": classification_counts,
         "engine_version": ENGINE_VERSION,
     }
     # match object
@@ -4232,7 +5050,22 @@ async def assess_job(
             for r in [r for r in rows if r.get("status") in ("TRANSFERABLE_MATCH", "PARTIAL_MATCH", "LEARNABLE_GAP", "CONFIRMED_GAP") and r.get("compensable")][:8]
         ],
         "uncompensable_gaps": [r["normalized"] for r in sc.get("uncompensable_core_gaps") or []][:5],
-        "unknown_conditions": [r["normalized"] for r in unknown_rows][:8],
+        "unknown_conditions": list(dict.fromkeys(
+            [r["normalized"] for r in requirement_question_rows]
+        ))[:10],
+        "eligible_condition_unknowns": [r["normalized"] for r in condition_rows if r.get("status") == "UNKNOWN"][:6],
+        "eligibility": {
+            "status": eligibility_status,
+            "hard_block": hard_block,
+            "requirements": eligibility_brief,
+            "unknown": [r["normalized"] for r in eligibility_unknown][:6],
+            "confirmed_gaps": [r["normalized"] for r in eligibility_gaps][:6],
+            "note": "Eligibility is a separate gate/Hard Block check and does not change the professional Candidate Match percentage.",
+        },
+        "conditions": condition_brief,
+        "excluded_requirements": excluded_items[:8],
+        "classification_summary": classification_counts,
+        "completeness_review": completeness_review[:8],
         "unknown_critical": [r["normalized"] for r in sc.get("unknown_critical") or []][:5],
         "hard_block": hard_block,
         "hard_block_reasons": [r["normalized"] for r in hard[:5]] if hard else hard_block_reasons[:5],
@@ -4257,11 +5090,17 @@ async def assess_job(
             "errors": validation.get("errors") or [],
             "contradictions": validation.get("contradictions") or [],
             "added_by_mcp_completeness": added_by_mcp[:5],
+            "excluded": (validation.get("excluded") or [])[:6],
+            "conditions_total": len(condition_rows),
+            "completeness_review": completeness_review[:6],
+            "reused_from_cache": semantic_reused,
         },
         "weights": {"B": 5, "C": 3, "D": 1, "A": "separate hard-block gate"},
         "total_weight": scores.get("total_weight"),
         "earned_weight": scores.get("earned_weight"),
         "unknown_weight": scores.get("unknown_weight"),
+        "entry_context": scores.get("entry_context"),
+        "entry_learnable_multiplier": scores.get("entry_learnable_multiplier"),
         "cap_applied": scores.get("cap_applied"),
         "description_completeness": desc_info,
         "priority_clarification": _needs_priority_clarification(sc, confidence, desc_info),
@@ -4307,6 +5146,8 @@ async def assess_job(
             "potential_match": match["potential_match"],
             "confidence": confidence,
             "hard_block": hard_block,
+            "eligibility_status": eligibility_status,
+            "condition_count": len(condition_rows),
             "requirement_count": len(rows),
             "profile_version": profile.get("profile_version"),
             "engine_version": ENGINE_VERSION,

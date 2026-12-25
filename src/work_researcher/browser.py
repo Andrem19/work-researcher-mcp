@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
+from .textutils import detect_currency
 
 _TAGGER_JS = r"""
 (offset = 0) => {
@@ -1183,6 +1184,23 @@ _EXTRACT_CARDS_JS = r"""
         const v = u.searchParams.get(k);
         if (v && !reqId) reqId = clean(v, 60);
       }
+      // Path-based IDs only for known job boards/ATS; a generic site's
+      // /jobs/778899 path is NOT assumed to be a source job ID (unknown stays unknown).
+      const knownPathHost = /(?:^|\.)(?:reed\.co\.uk|linkedin\.com|myworkdayjobs\.com|smartrecruiters\.com|cv-library\.co\.uk|totaljobs\.com|rigzone\.com|lever\.co|ashbyhq\.com|greenhouse\.io|eploy\.net|successfactors\.[a-z.]+)$/.test(u.hostname.toLowerCase());
+      if (knownPathHost) {
+        const segs = u.pathname.split('/').filter(Boolean);
+        for (let i = segs.length - 1; i >= 0; i--) {
+          const s = decodeURIComponent(segs[i]);
+          if (/^\d{4,}$/.test(s) && !sourceId) sourceId = clean(s, 60);
+          if (/^(?:R|REQ[-_]?|JR)\d{3,}$/i.test(s)) {
+            if (!reqId) reqId = clean(s, 60);
+            if (!sourceId) sourceId = clean(s, 60);
+          }
+          if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s) && !sourceId) {
+            sourceId = clean(s, 60);
+          }
+        }
+      }
     } catch (e) {}
     return {source_job_id: sourceId || null, requisition_id: reqId || null};
   };
@@ -1197,7 +1215,7 @@ _EXTRACT_CARDS_JS = r"""
   };
   const detectContract = (card, a) => {
     const explicit = attrOf(card, a, ['data-contract-type', 'data-contract', 'data-employment-type']);
-    const raw = String(explicit || textOf(card, 1200) || '').toLowerCase();
+    const raw = String(explicit || textOf(card, 1200) || '').toLowerCase().replace(/_/g, '-');
     const patterns = [
       ['permanent', /\bpermanent\b/],
       ['fixed_term', /\bfixed[- ]term\b/],
@@ -1213,11 +1231,73 @@ _EXTRACT_CARDS_JS = r"""
     for (const pair of patterns) if (pair[1].test(raw)) return pair[0];
     return null;
   };
-  const cardContainers = '[data-job-id],[data-jobkey],[data-jk],article,li,'
-    + '[class*="job-card" i],[class*="job-result" i],[class*="job-listing" i],'
-    + '[class*="job-item" i],[class*="vacancy" i],[class*="search-result" i],'
-    + '[class*="result-card" i],[role="listitem"]';
+  const strongCardSel = '[data-job-id],[data-jobkey],[data-jk],[data-requisition-id],'
+    + '[data-qa*="job-card" i],[data-testid*="job-card" i],[class*="job-card" i],'
+    + '[class*="job-result" i],[class*="job-listing" i],[class*="job-item" i],'
+    + '[class*="vacancy-card" i],[class*="search-result" i],[class*="result-card" i],'
+    + 'article,li,[role="listitem"]';
+  const cardContainers = strongCardSel;
+  const strongCardLike = (el) => !!el && (
+    el.hasAttribute('data-job-id') || el.hasAttribute('data-jobkey') || el.hasAttribute('data-jk')
+    || el.hasAttribute('data-requisition-id')
+    || /job[-_ ]?(card|result|listing|item)|vacancy-card|search-result|result-card/i.test(
+      (el.getAttribute('class') || '') + ' ' + (el.getAttribute('data-qa') || '')
+      + ' ' + (el.getAttribute('data-testid') || ''))
+  );
+  const metaSignal = (el) => !!el && !!el.querySelector && !!el.querySelector(
+    '[data-company],[data-location],[data-salary],[itemprop="hiringOrganization"],'
+    + '[class*="company" i],[class*="employer" i],[class*="location" i],[class*="salary" i],'
+    + '[data-qa*="company" i],[data-qa*="location" i],[data-qa*="salary" i],'
+    + '[data-testid*="company" i],[data-testid*="location" i],[data-testid*="salary" i]'
+  );
   const jobHrefRe = /\/jobs?\/|viewjob|jobId=|job_id=|jk=|requisition|vacanc|careers?\//i;
+  const urlHasStrongId = (u) => {
+    const keys = ['jk', 'jobId', 'job_id', 'jobid', 'vacancyId', 'vacancy_id', 'requisitionId',
+      'reqId', 'req_id', 'gh_jid', 'ashby_jid', 'career_job_req_id', 'id'];
+    for (const k of keys) {
+      const v = u.searchParams.get(k);
+      if (v && /[A-Za-z0-9_-]{3,}/.test(v)) return true;
+    }
+    return false;
+  };
+  const isJobDetailHref = (href, a, card, strongLike) => {
+    let u;
+    try { u = new URL(href); } catch (e) { return false; }
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname.toLowerCase();
+    const searchLow = u.search.toLowerCase();
+    // Account/saved/alerts/help and generic search/category links are never job cards.
+    if (/\/account\/|shortlisted|saved-jobs|job-alerts|applied-jobs|\/login|\/sign-?in|\/register|\/help\b|\/privacy|\/cookies|\/terms\b|\/blog\b/.test(path)) return false;
+    if (/(?:keywords|locationname|search|query)=\w/i.test(searchLow) && !urlHasStrongId(u)) return false;
+    if (/\/jobs\/search\b|\/search\/jobs\b/.test(path)) return false;
+    // Reed: real cards are /jobs/<slug>/<numeric-id>; category/search pages end -jobs.
+    if (/(?:^|\.)reed\.co\.uk$/.test(host)) {
+      return /\/jobs\/[^/]+\/\d{3,}(?:\/|$)/.test(path) && !/\/account\//.test(path);
+    }
+    if (/(?:^|\.)indeed\.(?:com|co\.uk)$/.test(host)) {
+      return u.searchParams.has('jk') || (/\/viewjob/.test(path) && u.searchParams.has('jk'));
+    }
+    if (/(?:^|\.)linkedin\.com$/.test(host)) {
+      return /\/jobs\/view\/\d+/.test(path) || /^\d{4,}$/.test(u.searchParams.get('currentJobId') || '');
+    }
+    if (/(?:^|\.)rigzone\.com$/.test(host)) return /\/oil\/jobs\/postings\/\d+/.test(path);
+    if (/myworkdayjobs\.com$|\.wd\d+\.myworkdayjobs\.com$/.test(host)) {
+      return /\/job\//.test(path) && (/[\/_-](?:R\d{3,}|\d{4,})(?:\/|$)/i.test(path) || /\/(?:details?|apply)\//.test(path));
+    }
+    if (/greenhouse\.io$/.test(host)) return /\/jobs\/\d+/.test(path);
+    if (/lever\.co$/.test(host)) return /\/[^/]+\/[0-9a-f-]{16,}/i.test(path);
+    if (/ashbyhq\.com$/.test(host)) return /\/[^/]+\/[0-9a-f-]{16,}/i.test(path);
+    if (/smartrecruiters\.com$/.test(host)) return /\/(?:jobs\/)?\d{6,}/.test(path) || /\/jobs\/[^/]+\/\d{6,}/.test(path);
+    if (/successfactors\.(?:com|eu|cn)$/.test(host)) {
+      return /career_job_req_id=\d+/i.test(u.search) || /\/job\/[^/]+\/\d{4,}/.test(path);
+    }
+    if (urlHasStrongId(u)) return true;
+    const jobPath = /(?:^|\/)(?:jobs?|vacanc(?:y|ies)|careers?|positions?|openings?|postings?|requisition)(?:\/|$)/.test(path);
+    const idInPath = /(?:^|[\/_-])(?:\d{3,}|[0-9a-f]{8}-[0-9a-f-]{27,}|R\d{3,}|REQ[-_]?\d+|JR\d+)(?:\/|$)/i.test(path);
+    if (jobPath && idInPath) return true;
+    // Non-ID career-site detail links are accepted only inside an explicit job-card container.
+    return !!strongLike && jobPath;
+  };
   const cards = [];
   const seenAnchors = new Set();
   const jobHrefs = new Set();
@@ -1234,27 +1314,40 @@ _EXTRACT_CARDS_JS = r"""
       if (!/^https?:/i.test(href)) continue;
       let card = null;
       try { card = a.closest(cardContainers); } catch (e) { card = null; }
-      const hrefJobLike = jobHrefRe.test(href);
-      const cardJobLike = !!card && (card.hasAttribute('data-job-id')
-        || card.hasAttribute('data-jobkey') || card.hasAttribute('data-jk')
-        || /job-card|job-result|job-listing|job-item|vacancy|search-result|result-card/i
-          .test(card.getAttribute('class') || ''));
-      if (!hrefJobLike && !cardJobLike) continue;
-      const title = clean(a.innerText || a.textContent || a.getAttribute('aria-label') || '', 160)
+      let strongLike = strongCardLike(card);
+      if (!card || (!strongLike && !metaSignal(card))) {
+        // Climb to a nearby wrapper that actually carries job metadata
+        // (Reed/custom markups often wrap the title link separately from the
+        // company/location/salary block).
+        let cur = card || a.parentElement || a;
+        let steps = 0;
+        let found = null;
+        while (cur && steps < 5 && cur !== document.body) {
+          if (strongCardLike(cur) || metaSignal(cur)) { found = cur; break; }
+          cur = cur.parentElement;
+          steps += 1;
+        }
+        if (found) { card = found; strongLike = strongCardLike(card); }
+      }
+      const cardJobLike = strongLike;
+      if (!isJobDetailHref(href, a, card, cardJobLike)) continue;
+      const title = clean(a.innerText || a.textContent || a.getAttribute('aria-label')
+        || a.getAttribute('title') || '', 160)
         || textOf(pick(card, 'h1,h2,h3,h4'), 160);
       if (!title || title.length < 2) continue;
       const container = card || a.parentElement || a;
       const company = fieldText(container, [
         '[data-company]', '[itemprop="hiringOrganization"]', '[class*="company" i]',
-        '[class*="employer" i]', '[data-testid*="company" i]',
+        '[class*="employer" i]', '[class*="recruiter" i]', '[data-qa*="company" i]',
+        '[data-testid*="company" i]',
       ]) || null;
       const locationText = fieldText(container, [
         '[data-location]', '[itemprop="jobLocation"]', '[class*="location" i]',
-        '[class*="place" i]', '[data-testid*="location" i]',
+        '[class*="place" i]', '[data-qa*="location" i]', '[data-testid*="location" i]',
       ]) || null;
       const salaryRaw = fieldText(container, [
         '[data-salary]', '[itemprop*="salary" i]', '[class*="salary" i]',
-        '[class*="pay" i]', '[data-testid*="salary" i]',
+        '[class*="pay" i]', '[data-qa*="salary" i]', '[data-testid*="salary" i]',
       ]) || null;
       let posted = null;
       for (const sel of [
@@ -1292,6 +1385,81 @@ _EXTRACT_CARDS_JS = r"""
       jobHrefs.add(href);
     }
   }
+  // Structured JobPosting JSON-LD (official career sites / ATS pages).
+  const addJsonLd = (node, shadowPath) => {
+    if (!node) return;
+    if (Array.isArray(node)) { for (const x of node) addJsonLd(x, shadowPath); return; }
+    if (typeof node !== 'object') return;
+    const types = Array.isArray(node['@type']) ? node['@type'] : [node['@type']];
+    if (types.some(t => String(t || '').toLowerCase() === 'jobposting')) {
+      const rawUrl = node.url || node.sameAs || (Array.isArray(node.sameAs) ? node.sameAs[0] : null);
+      if (!rawUrl) return;
+      const href = canonical(String(rawUrl));
+      if (!/^https?:/i.test(href)) return;
+      const org = node.hiringOrganization;
+      const company = clean(typeof org === 'string' ? org : (org && (org.name || org.legalName)) || '', 120) || null;
+      const locs = Array.isArray(node.jobLocation) ? node.jobLocation : [node.jobLocation];
+      const locParts = [];
+      for (const loc of locs) {
+        if (!loc) continue;
+        if (typeof loc === 'string') { locParts.push(clean(loc, 80)); continue; }
+        const addr = loc.address || loc;
+        const one = [addr.addressLocality, addr.addressRegion, addr.addressCountry]
+          .map(v => clean(typeof v === 'string' ? v : (v && (v.name || v.addressCountry)) || '', 60))
+          .filter(Boolean).join(', ');
+        if (one) locParts.push(one);
+        else if (loc.name) locParts.push(clean(loc.name, 80));
+      }
+      let sal = null;
+      const bs = node.baseSalary;
+      if (bs) {
+        const v = bs.value || bs;
+        const amt = v.value != null ? v.value : (v.minValue != null ? v.minValue : v.maxValue);
+        if (amt != null) {
+          const cur = clean(bs.currency || v.currency || '', 8);
+          const unit = clean(v.unitText || '', 16).toLowerCase();
+          const period = /hour/.test(unit) ? 'per hour' : /day/.test(unit) ? 'per day'
+            : /week/.test(unit) ? 'per week' : /month/.test(unit) ? 'per month' : 'per year';
+          sal = clean([cur, amt, period].filter(Boolean).join(' '), 100);
+        }
+      }
+      const ident = node.identifier;
+      const sid = clean(typeof ident === 'string' ? ident : (ident && (ident.value || ident.name)) || '', 60) || null;
+      const desc = clean(String(node.description || '').replace(/<[^>]*>/g, ' '), 220);
+      const emp = String(Array.isArray(node.employmentType) ? node.employmentType.join(' ') : (node.employmentType || '')).toLowerCase();
+      const contract = /permanent/.test(emp) ? 'permanent' : /part[-\s]?time/.test(emp) ? 'part_time'
+        : /contract|contractor/.test(emp) ? 'contract' : /temporary/.test(emp) ? 'temporary'
+        : /internship/.test(emp) ? 'internship' : /apprenticeship/.test(emp) ? 'apprenticeship'
+        : /full[-\s]?time/.test(emp) ? 'full_time' : null;
+      const wmText = String(node.jobLocationType || node.workMode || '').toLowerCase();
+      const workMode = /telecommute|remote/.test(wmText) ? 'remote' : /hybrid/.test(wmText) ? 'hybrid'
+        : /offshore/.test(wmText) ? 'offshore' : null;
+      const obj = {
+        title: clean(node.title || node.name || '', 160), company,
+        location: clean(locParts.join(' / '), 120) || null, href,
+        snippet: desc, posted_at: clean(node.datePosted || '', 80) || null,
+        salary_raw: sal, source_job_id: sid, requisition_id: null,
+        work_mode: workMode, contract_type: contract, frame: frameId,
+      };
+      if (shadowPath.length) obj.shadow_path = shadowPath.slice();
+      if (obj.title) cards.push(obj);
+      return;
+    }
+    for (const key of ['@graph', 'itemListElement', 'item']) {
+      if (node[key]) addJsonLd(node[key], shadowPath);
+    }
+  };
+  for (const {root, shadowPath} of roots) {
+    let scripts = [];
+    try { scripts = Array.from(root.querySelectorAll('script[type*="ld+json" i]')); } catch (e) { scripts = []; }
+    for (const sc of scripts) {
+      try {
+        const txt = (sc.textContent || '').trim();
+        if (!txt || txt.length > 200000) continue;
+        addJsonLd(JSON.parse(txt), shadowPath);
+      } catch (e) {}
+    }
+  }
   let next = null;
   for (const {root, shadowPath} of roots) {
     let nodes = [];
@@ -1303,31 +1471,61 @@ _EXTRACT_CARDS_JS = r"""
       if (!visible(el)) continue;
       const tag = el.tagName.toLowerCase();
       const label = clean(el.innerText || el.getAttribute('aria-label')
-        || el.getAttribute('value') || '', 80);
+        || el.getAttribute('title') || el.getAttribute('value') || '', 80);
       const aria = clean(el.getAttribute('aria-label') || '', 80);
+      const titleAttr = clean(el.getAttribute('title') || '', 80);
       const rel = (el.getAttribute('rel') || '').toLowerCase().split(/\s+/);
       const cls = (el.getAttribute('class') || '').toLowerCase();
-      const dt = (el.getAttribute('data-testid') || '').toLowerCase();
+      const dt = ((el.getAttribute('data-testid') || '') + ' '
+        + (el.getAttribute('data-qa') || '') + ' '
+        + (el.getAttribute('data-automation-id') || '')).toLowerCase();
       const textNext = /^(next|next\s+page|next\s*[›»>]|›|»|>)$/i.test(label)
+        || /^(?:next|next\s+page|go\s+to\s+next\s+page)$/i.test(titleAttr)
         || /next\s+page/i.test(aria);
-      const isNext = rel.includes('next') || textNext || /next/.test(dt)
-        || (/(^|\s)(next|pagination-next)(\s|$)/.test(cls)
-            && /next/i.test(label + ' ' + aria));
-      if (!isNext) continue;
       let href = null;
       if (tag === 'a' && el.getAttribute('href')) {
         href = canonical(el.getAttribute('href'));
         if (!/^https?:/i.test(href)) href = null;
       }
+      // Pagination context allows a numeric page link ("2") or a page= param
+      // with class pagination__next / pager-next to be recognised.
+      let inPager = false;
+      try {
+        inPager = !!el.closest(
+          'nav[aria-label*="pagination" i],[role="navigation"][aria-label*="page" i],'
+          + '[class*="pagination" i],[class*="pager" i],[data-testid*="pagination" i],'
+          + '[data-qa*="pagination" i]');
+      } catch (e) { inPager = false; }
+      let pageParamNext = false;
+      if (href) {
+        try {
+          const u = new URL(href);
+          const cur = new URL(location.href);
+          const pk = ['page', 'p', 'pg', 'pageNumber', 'page_no'].find(k => u.searchParams.get(k));
+          if (pk) {
+            const pv = parseInt(u.searchParams.get(pk), 10);
+            const cv = parseInt(cur.searchParams.get(pk) || '1', 10);
+            const samePath = u.pathname === cur.pathname;
+            if (Number.isFinite(pv) && Number.isFinite(cv) && pv > cv && samePath) pageParamNext = true;
+          }
+        } catch (e) {}
+      }
+      const clsNext = /(?:^|[\s_-])(?:next|next-page|pagination__next|pagination-next|pager-next|page-next|nextLink)(?:$|[\s_-])/.test(cls);
+      const isNext = rel.includes('next') || textNext || /next/.test(dt)
+        || (inPager && pageParamNext)
+        || (clsNext && (inPager || /next/i.test(label + ' ' + aria + ' ' + titleAttr)
+            || pageParamNext));
+      if (!isNext) continue;
       if (href && jobHrefs.has(href)) continue;
       const disabled = !!(el.disabled || el.getAttribute('aria-disabled') === 'true'
         || /\bdisabled\b/.test(cls));
       let score = 0;
       if (rel.includes('next')) score += 10;
       if (textNext) score += 7;
-      if (/next\s+page/i.test(aria)) score += 8;
+      if (/next\s+page/i.test(aria + ' ' + titleAttr)) score += 8;
       if (/next/.test(dt)) score += 8;
-      if (/pagination-next|(^|\s)next(\s|$)/.test(cls)) score += 5;
+      if (clsNext) score += 6;
+      if (inPager && pageParamNext) score += 5;
       if (href) score += 3;
       if (!disabled) score += 5;
       if (!next || score > next.score) {
@@ -1449,24 +1647,14 @@ def _parse_salary_display(raw: str | None) -> dict[str, Any] | None:
         return None
     text = re.sub(r"\s+", " ", str(raw)).strip()
     low = text.lower()
-    currency = None
-    if re.search(r"\bgbp\b|£", low):
-        currency = "GBP"
-    elif re.search(r"\beur\b|€", low):
-        currency = "EUR"
-    elif re.search(r"\bcad\b|c\$", low):
-        currency = "CAD"
-    elif re.search(r"\baud\b|a\$", low):
-        currency = "AUD"
-    elif re.search(r"\busd\b|\$", low):
-        currency = "USD"
+    currency = detect_currency(text)
     period = None
     for pat, value in (
-        (r"\b(?:per\s+year|a\s+year|per\s+annum|annum|yearly|annual)\b", "year"),
-        (r"\b(?:per\s+month|a\s+month|monthly)\b", "month"),
-        (r"\b(?:per\s+week|a\s+week|weekly)\b", "week"),
-        (r"\b(?:per\s+day|a\s+day|daily|day\s+rate)\b", "day"),
-        (r"\b(?:per\s+hour|an\s+hour|hourly|hour\s+rate)\b", "hour"),
+        (r"\b(?:per\s+year|a\s+year|per\s+annum|annum|yearly|annual|p\.?a\.?|/\s*yr|per\s+yr)\b", "year"),
+        (r"\b(?:per\s+month|a\s+month|monthly|/\s*mo(?:nth)?)\b", "month"),
+        (r"\b(?:per\s+week|a\s+week|weekly|/\s*wk)\b", "week"),
+        (r"\b(?:per\s+day|a\s+day|daily|day\s+rate|/\s*day)\b", "day"),
+        (r"\b(?:per\s+hour|an\s+hour|hourly|hour\s+rate|/\s*hr)\b", "hour"),
         (r"\bper\s+contract\b", "contract"),
     ):
         if re.search(pat, low):
@@ -3003,9 +3191,80 @@ class BrowserSession:
             await el.select_option(value if isinstance(value, list) else [str(value)])
         elif tag == "input" and typ in ("checkbox", "radio"):
             truthy = value in (True, "true", "True", "1", "yes", True)
+            if typ == "radio" and isinstance(value, str):
+                try:
+                    own = (await el.get_attribute("value") or "").strip()
+                    if own and value.strip().lower() == own.lower():
+                        truthy = True
+                except Exception:  # noqa: BLE001
+                    pass
             await (el.check() if truthy else el.uncheck())
         else:
-            await el.fill(str(value))
+            is_combobox = False
+            try:
+                is_combobox = bool(await el.evaluate(
+                    "e => (e.getAttribute('role') || '').toLowerCase() === 'combobox' "
+                    "|| (e.getAttribute('aria-haspopup') || '').toLowerCase() === 'listbox'"
+                ))
+            except Exception:  # noqa: BLE001
+                is_combobox = False
+            if is_combobox:
+                chosen = await el.evaluate(
+                    """(el, val) => {
+                        const want = String(val == null ? '' : val).trim().toLowerCase();
+                        const norm = s => String(s == null ? '' : s).replace(/\\s+/g, ' ').trim().toLowerCase();
+                        let scope = el.getRootNode ? el.getRootNode() : document;
+                        const ids = (el.getAttribute('aria-controls') || el.getAttribute('aria-owns') || '')
+                          .split(/\\s+/).filter(Boolean);
+                        let list = null;
+                        for (const id of ids) {
+                          list = (scope.getElementById && scope.getElementById(id))
+                            || (document.getElementById && document.getElementById(id));
+                          if (list) break;
+                        }
+                        if (!list) {
+                          let n = el.nextElementSibling;
+                          while (n && !list) {
+                            if (n.getAttribute('role') === 'listbox'
+                                || (n.querySelector && n.querySelector('[role="option"], option'))) {
+                              list = n; break;
+                            }
+                            n = n.nextElementSibling;
+                          }
+                        }
+                        if (!list && el.parentElement) {
+                          list = el.parentElement.querySelector('[role="listbox"]');
+                        }
+                        if (!list) return null;
+                        const opts = Array.from(list.querySelectorAll('[role="option"], option'));
+                        const pick = opts.find(o => {
+                          const vals = [
+                            o.getAttribute('data-value'), o.getAttribute('value'),
+                            o.getAttribute('aria-label'), o.textContent,
+                          ].map(norm);
+                          return vals.includes(want);
+                        });
+                        if (!pick) return null;
+                        try { pick.scrollIntoView({block: 'nearest'}); } catch (e) {}
+                        pick.click();
+                        const v = pick.getAttribute('data-value') || pick.getAttribute('value')
+                          || String(pick.textContent || '').trim();
+                        try {
+                          el.dispatchEvent(new Event('input', {bubbles: true}));
+                          el.dispatchEvent(new Event('change', {bubbles: true}));
+                        } catch (e) {}
+                        return {value: v, label: String(pick.textContent || '').trim()};
+                    }""",
+                    str(value),
+                )
+                if chosen is None:
+                    raise BrowserError(
+                        f"combobox #{ref} has no option matching {value!r}; inspect options via browser_inspect_form and pass a valid value"
+                    )
+                # Custom combobox value is part of the response evidence.
+                value = chosen.get("label") or chosen.get("value") or str(value)
+            else:
+                await el.fill(str(value))
         snap = await self._snap(text_chars=800 if include_snapshot else 0)
         snap = self._annotate_state(snap, before, await self._quick_state(), action_sig)
         field = {"ref": ref, "tag": tag or None, "type": typ or None}
