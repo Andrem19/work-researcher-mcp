@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any
 
@@ -119,6 +120,7 @@ class ObservationIn(BaseModel):
     work_mode: str | None = None
     rotation_pattern: str | None = None
     source_job_id: str | None = None
+    requisition_id: str | None = None
     observed_at: datetime | None = None
     discovered_via: str | None = None
 
@@ -151,6 +153,7 @@ class ObservationIn(BaseModel):
         _merge("work_mode", "workMode", "work_type")
         _merge("rotation_pattern", "rotationPattern", "work_pattern", "rotation")
         _merge("source_job_id", "sourceJobId", "external_id")
+        _merge("requisition_id", "requisitionId", "req_id")
         # Known metadata emitted by browser extraction (derived/provenance only).
         for meta in ("canonical_url_key", "external_identity", "frame_url", "extraction"):
             d.pop(meta, None)
@@ -185,6 +188,21 @@ class ObservationIn(BaseModel):
             "unknown": "", "none": "", "": "",
         }
         if norm not in mapping:
+            low = str(value).strip().lower()
+            # Preserve real meaning for labelled portal values without
+            # collapsing ambiguous multi-format text to one mode.
+            if "hybrid" in low and "remote" in low:
+                return None
+            if "offshore" in low and not re.search(r"\bonshore\b", low):
+                return "offshore"
+            if "onshore" in low or "field" in low:
+                return "field"
+            if "hybrid" in low:
+                return "hybrid"
+            if "remote" in low or "home" in low:
+                return "remote"
+            if re.search(r"\bon[-\s]?site\b|\bonsite\b|office", low):
+                return "on_site"
             raise ValueError(
                 f"unsupported work_mode {value!r}; use remote|hybrid|on_site|field|offshore "
                 "(pass rotation/FIFO/residential separately in rotation_pattern)"
@@ -206,6 +224,13 @@ class ObservationIn(BaseModel):
             "unknown": "", "none": "", "": "",
         }
         if raw not in mapping:
+            low = str(value).strip().lower()
+            if re.search(r"\bfifo\b|fly[-\s]?in[-\s]?fly[-\s]?out", low):
+                return "fifo"
+            if re.search(r"residential|\bresident\b|live\s+locally|no\s+rotation", low):
+                return "residential"
+            if re.search(r"rotat|\brota\b|\d{1,2}\s*/\s*\d{1,2}|\b\d{1,2}\s*(?:weeks?|days?)\s+on\b", low):
+                return "rotation"
             raise ValueError(
                 f"unsupported rotation_pattern {value!r}; use rotation|fifo|residential"
             )

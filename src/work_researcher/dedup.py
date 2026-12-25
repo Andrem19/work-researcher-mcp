@@ -204,6 +204,27 @@ def extract_external_identity(
             if m:
                 id_kind, external_id = "taleo_req", m.group(1).lower()
                 req_id = m.group(1).lower()
+        elif host_family and "myworkdayjobs.com" in host_family:
+            # Workday: requisition ID at end of the slug (Tender-Engineer_R0032767).
+            last = path.split("/")[-1] if path else ""
+            m = re.search(r"(?:^|[_-])([A-Za-z]{0,4}\d{3,}(?:-\d+)?)(?:/)?$", last)
+            if m:
+                val = m.group(1).lower()
+                id_kind, external_id, req_id = f"{host_family}_req", val, val
+        elif host_family and "rigzone.com" in host_family:
+            m = re.search(r"/oil/jobs/postings/(\d{4,})", path)
+            if m:
+                id_kind, external_id = "rigzone.com_id", m.group(1)
+        elif host_family and "halliburton.com" in host_family:
+            m = re.search(r"/job/[^/]+/(\d{5,})(?:/|$)", path)
+            if m:
+                id_kind, external_id = f"{host_family}_id", m.group(1)
+        elif host_family and "bakerhughes.com" in host_family:
+            m = re.search(r"/job/[^/]+/(?:[^/]*[_-])?((?:R|REQ[-_]?|JR)?\d{4,})(?:/|$)", path)
+            if m:
+                val = m.group(1)
+                id_kind, external_id = f"{host_family}_id", val.lower()
+                req_id = val.lower()
         elif "stantec.com" in (host_family or ""):
             m = _STANTEC_VACANCY_RE.search(path)
             if m:

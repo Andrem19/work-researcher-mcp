@@ -66,12 +66,44 @@ def query_terms(query: str) -> list[str]:
     return [w for w in words if w not in STOPWORDS]
 
 
+_GERMAN_GENDER_MARKER = re.compile(r"\b(?:m|w|d|f|x)(?:\s*/\s*(?:m|w|d|f|x)){2}\b")
+_TERM_EXPANSIONS = {
+    "mwd": ("measurement while drilling", "measurement-while-drilling"),
+    "lwd": ("logging while drilling", "logging-while-drilling"),
+    "fifo": ("fly in fly out", "fly-in-fly-out"),
+    "cpt": ("cone penetration test", "cone penetration testing"),
+    "gi": ("ground investigation",),
+    "geoscience": ("geolog", "earth science", "geophysic"),
+    "geoscientist": ("geolog", "geoscience", "geophysic"),
+    "geologist": ("geolog", "geoscience"),
+    "geology": ("geolog", "geoscience"),
+    "geological": ("geolog", "geoscience"),
+    "engineering": ("engineer",),
+    "engineer": ("engineering",),
+}
+
+
 def term_coverage(terms: list[str], text: str | None) -> float:
-    """Fraction of query terms present anywhere in text (case-insensitive)."""
+    """Fraction of query terms present in text at token boundaries.
+
+    German gender suffixes (m/w/d, w/m/d, m/f/d) are stripped so a search for
+    the abbreviation MWD cannot match unrelated German adverts. Common
+    abbreviations also match their expanded phrasing (MWD -> Measurement While
+    Drilling), while a single incidental keyword yields only partial coverage
+    (never a full match and never an automatic drop on its own).
+    """
     if not terms:
         return 0.0
-    hay = (text or "").lower()
-    return sum(1 for t in terms if t in hay) / len(terms)
+    hay = _GERMAN_GENDER_MARKER.sub(" ", (text or "").lower())
+    matched = 0
+    for term in terms:
+        variants = (term, *_TERM_EXPANSIONS.get(term, ()))
+        if any(
+            re.search(r"(?<![a-z0-9])" + re.escape(v), hay)
+            for v in variants if v
+        ):
+            matched += 1
+    return matched / len(terms)
 
 
 _SHORTHAND_RANGE = re.compile(

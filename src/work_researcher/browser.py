@@ -1152,7 +1152,7 @@ _EXTRACT_CARDS_JS = r"""
     }
     return null;
   };
-  const parseIds = (card, a, href) => {
+  const parseIds = (card, a, href, rawText) => {
     let sourceId = attrOf(card, a, [
       'data-job-id', 'data-jobkey', 'data-jk', 'data-source-job-id', 'data-jobid', 'data-id',
     ]);
@@ -1163,39 +1163,50 @@ _EXTRACT_CARDS_JS = r"""
     for (const sel of [
       '[class*="job-id" i]', '[data-testid*="job-id" i]',
       '[class*="requisition" i]', '[data-testid*="requisition" i]',
+      '[data-automation-id*="requisition" i]', '[data-automation-id*="jobPostingId" i]',
     ]) {
-      const t = textOf(pick(card, sel), 100);
+      const t = textOf(pick(card, sel), 120);
       if (t) idTexts.push(t);
     }
+    if (rawText) idTexts.push(clean(rawText, 900));
     for (const t of idTexts) {
-      let m = t.match(/(?:job\s*id|job\s*ref(?:erence)?|reference|ref)\s*[:#\-]?\s*([A-Za-z0-9][A-Za-z0-9_\/\-]{1,40})/i);
-      if (m && !sourceId) sourceId = m[1];
-      m = t.match(/(?:requisition|req)\s*(?:id|number|no\.?)?\s*[:#\-]?\s*([A-Za-z0-9][A-Za-z0-9_\/\-]{1,40})/i);
+      let m = t.match(/(?:job\s*id|job\s*ref(?:erence)?|posting\s*id|vacancy\s*id|reference|ref)\s*[:#\-]?\s*([A-Za-z0-9][A-Za-z0-9_\/\-]{1,40})/i);
+      if (m && !sourceId && !/requisition/i.test(m[0])) sourceId = m[1];
+      m = t.match(/(?:job\s+)?requisition(?:\s*(?:id|number|no\.?))?\s*[:#\-]?\s*([A-Za-z0-9][A-Za-z0-9_\/\-]{1,40})/i);
       if (m && !reqId) reqId = m[1];
     }
     try {
       const u = new URL(href);
-      const sourceKeys = ['jk', 'jobId', 'job_id', 'jobid', 'id', 'vacancyId'];
+      const host = u.hostname.toLowerCase();
+      const sourceKeys = ['jk', 'jobId', 'job_id', 'jobid', 'id', 'vacancyId', 'vacancy_id', 'gh_jid', 'ashby_jid'];
       for (const k of sourceKeys) {
         const v = u.searchParams.get(k);
         if (v && !sourceId) sourceId = clean(v, 60);
       }
-      for (const k of ['requisitionId', 'reqId']) {
+      for (const k of ['requisitionId', 'reqId', 'req_id', 'career_job_req_id']) {
         const v = u.searchParams.get(k);
         if (v && !reqId) reqId = clean(v, 60);
       }
       // Path-based IDs only for known job boards/ATS; a generic site's
       // /jobs/778899 path is NOT assumed to be a source job ID (unknown stays unknown).
-      const knownPathHost = /(?:^|\.)(?:reed\.co\.uk|linkedin\.com|myworkdayjobs\.com|smartrecruiters\.com|cv-library\.co\.uk|totaljobs\.com|rigzone\.com|lever\.co|ashbyhq\.com|greenhouse\.io|eploy\.net|successfactors\.[a-z.]+)$/.test(u.hostname.toLowerCase());
+      const knownPathHost = /(?:^|\.)(?:reed\.co\.uk|linkedin\.com|myworkdayjobs\.com|smartrecruiters\.com|cv-library\.co\.uk|totaljobs\.com|rigzone\.com|lever\.co|ashbyhq\.com|greenhouse\.io|eploy\.net|halliburton\.com|bakerhughes\.com|slb\.com|successfactors\.[a-z.]+)$/.test(host);
       if (knownPathHost) {
         const segs = u.pathname.split('/').filter(Boolean);
         for (let i = segs.length - 1; i >= 0; i--) {
           const s = decodeURIComponent(segs[i]);
-          if (/^\d{4,}$/.test(s) && !sourceId) sourceId = clean(s, 60);
-          if (/^(?:R|REQ[-_]?|JR)\d{3,}$/i.test(s)) {
-            if (!reqId) reqId = clean(s, 60);
-            if (!sourceId) sourceId = clean(s, 60);
+          // Requisition embedded at end of a slug: Tender-Engineer_R0032767 / Job-Name-R175014
+          let mreq = s.match(/(?:^|[_-])((?:R|REQ[-_]?|JR)\d{3,})$/i);
+          if (mreq) {
+            const val = clean(mreq[1], 60);
+            if (!reqId) reqId = val;
+            if (!sourceId && !/myworkdayjobs\.com$|bakerhughes\.com$/.test(host)) sourceId = val;
           }
+          // Job-board / ATS numeric prefix segment: 1298075_MWD_Specialist
+          let mnum = s.match(/^(\d{4,})[_-]/);
+          if (mnum && !sourceId && /(?:rigzone|totaljobs|cv-library|halliburton|bakerhughes|reed|linkedin)\./.test(host)) {
+            sourceId = clean(mnum[1], 60);
+          }
+          if (/^\d{4,}$/.test(s) && !sourceId) sourceId = clean(s, 60);
           if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s) && !sourceId) {
             sourceId = clean(s, 60);
           }
@@ -1204,14 +1215,136 @@ _EXTRACT_CARDS_JS = r"""
     } catch (e) {}
     return {source_job_id: sourceId || null, requisition_id: reqId || null};
   };
-  const detectWorkMode = (card, a) => {
-    const explicit = attrOf(card, a, ['data-work-mode', 'data-workmode', 'data-remote']);
-    const raw = String(explicit || textOf(card, 1200) || '').toLowerCase();
-    if (/offshore/.test(raw)) return 'offshore';
-    if (/hybrid/.test(raw)) return 'hybrid';
-    if (/\bremote\b|work\s+from\s+home|\bwfh\b/.test(raw)) return 'remote';
-    if (/\bon[- ]?site\b|\bsite[- ]based\b|\boffice[- ]based\b|\bin[- ]office\b/.test(raw)) return 'onsite';
+  const extractLabeledValue = (text, labels) => {
+    for (const label of labels) {
+      const re = new RegExp(
+        label + '\\s*(?::|-)?\\s*([^\\n]{1,90}?)(?=\\s+(?:locations?|time\\s+type|job\\s+requisition|'
+        + 'job\\s+family|remote\\s+type|work\\s+mode|posted|posting|apply|save|share|R\\d{3,}|'
+        + 'JR\\d{3,}|\\d+\\s+Locations)\\b|$)',
+        'i',
+      );
+      const m = String(text || '').match(re);
+      if (m && clean(m[1], 70)) return clean(m[1], 70);
+    }
     return null;
+  };
+  const normalizeWorkModes = (raw) => {
+    let s = clean(raw, 160).toLowerCase();
+    // Remove label words so "remote type" is never mistaken for the value "remote".
+    s = s.replace(/\b(?:remote\s+type|work\s+mode|workplace\s+type|work\s+arrangement|location\s+type)\b/g, ' ');
+    s = s.replace(/\b(?:no|not|without|unable\s+to\s+offer)\s+(?:remote|hybrid|on[- ]?site|offshore|field)\b/g, ' ');
+    const modes = [];
+    const add = (m) => { if (m && !modes.includes(m)) modes.push(m); };
+    if (/\bhybrid\b/.test(s)) add('hybrid');
+    if (/\bremote\b|work\s+from\s+home|\bwfh\b|telecommute/.test(s)) add('remote');
+    if (/\bon[- ]?site\b|\bonsite\b|office[- ]based|in[- ]office|\bsite[- ]based\b/.test(s)) add('onsite');
+    if (/\boffshore\b/.test(s)) add('offshore');
+    if (/\bonshore\b|field[- ]based|\bfield\s+(?:role|position|work|based|geologist|engineer|technician)\b/.test(s)) add('field');
+    const rotation = /(?:^|[^a-z])(fifo|fly[-\s]?in[-\s]?fly[-\s]?out)(?:[^a-z]|$)/.test(s) ? 'fifo'
+      : /\bresidential\b|\blocal resident\b|\bno rotation\b/.test(s) ? 'residential'
+      : /\b(?:rotational|rotation|rota)\b|\b\d{1,2}\s*\/\s*\d{1,2}\b|\b\d{1,2}\s*(?:weeks?|days?)\s+on\b/.test(s) ? 'rotation'
+      : null;
+    return {modes, rotation};
+  };
+  const detectWorkMode = (card, a) => {
+    const explicitAttr = attrOf(card, a, ['data-work-mode', 'data-workmode', 'data-remote']);
+    const text = textOf(card, 1600) || '';
+    const labeled = extractLabeledValue(text, [
+      'remote\\s+type', 'work\\s+mode', 'workplace\\s+type', 'work\\s+arrangement', 'location\\s+type',
+    ]);
+    let parsed;
+    if (explicitAttr) {
+      const lowAttr = String(explicitAttr).toLowerCase();
+      const attrRaw = ['true', 'yes', '1'].includes(lowAttr) ? 'remote'
+        : ['false', 'no', '0'].includes(lowAttr) ? '' : explicitAttr;
+      parsed = normalizeWorkModes(attrRaw);
+    } else if (labeled) {
+      parsed = normalizeWorkModes(labeled);
+    } else {
+      // Conservative generic scan: only clear role-work-mode phrases, never a bare
+      // "remote" word from arbitrary description text.
+      const cleaned = text.replace(/\b(?:remote\s+type|work\s+mode|workplace\s+type|work\s+arrangement|location\s+type)\b/gi, ' ');
+      const modes = [];
+      const add = (m) => { if (m && !modes.includes(m)) modes.push(m); };
+      if (/\bhybrid\s+(?:role|working|work|position|arrangement)\b|\bhybrid\s*\/\s*remote\b|(?:^|[-–|,]\s*)hybrid\b/i.test(cleaned)) add('hybrid');
+      if (/\b(?:fully\s+remote|remote\s+(?:[a-z][a-z/-]*\s+){0,3}(?:role|position|job|opportunity|working|work)\b|work(?:ing)?\s+(?:fully\s+)?remote\b|work\s+from\s+home)\b|(?:^|[-–|,]\s*)remote\b/i.test(cleaned)) add('remote');
+      if (/\bon[- ]?site\s+(?:role|position|work|based)\b|\bonsite\b|\bsite[- ]based\b|\boffice[- ]based\b|\bin[- ]office\b|(?:^|[-–|,]\s*)on[- ]?site\b/i.test(cleaned)) add('onsite');
+      if (/\boffshore\b[^.]{0,45}\b(?:role|rotation|work|survey|geologist|engineer|technician|geotechnical|operations?)\b|\bwork(?:ing)?\s+offshore\b/i.test(cleaned)) add('offshore');
+      if (/\bfield[- ]based\b|\bfield\s+(?:role|position|geologist|engineer|technician)\b|\bonshore\b/i.test(cleaned)) add('field');
+      const rot = /(?:^|[^a-z])(fifo|fly[-\s]?in[-\s]?fly[-\s]?out)(?:[^a-z]|$)/i.test(cleaned) ? 'fifo'
+        : /\bresidential\b|\blocal resident\b|\bno rotation\b/i.test(cleaned) ? 'residential'
+        : /\b(?:rotational\s+(?:schedule|work|basis|roster)|rotation\s+schedule|field\s+rotations?)\b/i.test(cleaned) ? 'rotation'
+        : null;
+      parsed = {modes, rotation: rot};
+    }
+    let rotation = parsed.rotation;
+    if (!rotation) {
+      rotation = /\b(?:fifo|fly[-\s]?in[-\s]?fly[-\s]?out)\b/i.test(text) ? 'fifo'
+        : /\b(?:no rotation|residential|live locally)\b/i.test(text) ? 'residential'
+        : /\b\d{1,2}\s*\/\s*\d{1,2}\b|\b(?:rotational|rotation)\s+(?:schedule|rota|basis|pattern|work)\b|\b\d{1,2}\s*(?:weeks?|days?)\s+on\b/i.test(text) ? 'rotation'
+        : null;
+    }
+    return {
+      work_mode: parsed.modes.length === 1 ? parsed.modes[0] : null,
+      work_modes: parsed.modes.length > 1 ? parsed.modes : null,
+      rotation_pattern: rotation,
+    };
+  };
+  const parsePortalMeta = (container, text, href, frameId, title) => {
+    const out = {company: null, location: null};
+    let host = '';
+    try { host = new URL(href).hostname.toLowerCase(); } catch (e) {}
+    if (/(?:^|\.)rigzone\.com$/.test(host)) {
+      const holder = container && container.querySelector ? container.querySelector('.holder') : null;
+      const src = holder ? String(holder.innerText || '') : String(container.innerText || '');
+      let lines = src.split(/\n+/).map(l => clean(l, 180)).filter(Boolean);
+      if (lines.length && title && (
+        lines[0] === title || title.startsWith(lines[0].slice(0, 40)) || lines[0].startsWith(title.slice(0, 40))
+      )) {
+        lines = lines.slice(1);
+      }
+      if (lines.length >= 2) {
+        const rawComp = clean(lines[0].replace(/Featured Employer/ig, ''), 120);
+        const comp = clean(rawComp, 120);
+        const loc = clean(lines[1], 100);
+        if (comp && comp.length <= 90 && !/^(posted|date)/i.test(comp)) out.company = comp;
+        if (loc && loc.length <= 80 && !/^\d+$/.test(loc) && !/^(posted|date)/i.test(loc)) out.location = loc;
+      } else if (lines.length === 1 && /Featured Employer/i.test(lines[0])) {
+        out.company = clean(lines[0].replace(/Featured Employer/ig, ''), 120) || null;
+      }
+    }
+    if (/myworkdayjobs\.com$/.test(host)) {
+      const locVal = extractLabeledValue(text, ['locations?']);
+      const multiLoc = /\b\d+\s+Locations?\b|\bmultiple\s+locations?\b|\bvarious\s+locations?\b/i.test(text)
+        || (locVal && /^(?:\d+\s+locations?|multiple\s+locations?|various\s+locations?)$/i.test(locVal));
+      if (multiLoc) {
+        out.location = 'Multiple Locations';
+      } else if (locVal && !/^\d+$/.test(locVal)) {
+        out.location = clean(locVal, 100);
+      }
+      if (!out.location) {
+        try {
+          const segs = new URL(href).pathname.split('/').filter(Boolean);
+          const ji = segs.indexOf('job');
+          if (ji >= 0 && segs[ji + 1] && !/^\d+$/.test(segs[ji + 1])) {
+            const rawLoc = decodeURIComponent(segs[ji + 1]).replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+            if (rawLoc && rawLoc.length <= 70 && !/[.!?]/.test(rawLoc)) out.location = rawLoc;
+          }
+        } catch (e) {}
+      }
+    }
+    if (!out.location && container) {
+      // Table/row cards (e.g. Halliburton): a short comma-separated line after the title is the location.
+      const lines = String(container.innerText || '').split(/\n+/).map(l => clean(l, 140)).filter(Boolean);
+      for (const line of lines.slice(0, 5)) {
+        if (/^(?:posted|date|location)\s*:/i.test(line)) continue;
+        if (/^[A-Za-z][A-Za-z .'-]{1,40}(?:,\s*[A-Za-z0-9 .'-]{1,35}){1,4}$/.test(line) && line.split(/\s+/).length <= 10) {
+          out.location = clean(line, 100);
+          break;
+        }
+      }
+    }
+    return out;
   };
   const detectContract = (card, a) => {
     const explicit = attrOf(card, a, ['data-contract-type', 'data-contract', 'data-employment-type']);
@@ -1336,12 +1469,12 @@ _EXTRACT_CARDS_JS = r"""
         || textOf(pick(card, 'h1,h2,h3,h4'), 160);
       if (!title || title.length < 2) continue;
       const container = card || a.parentElement || a;
-      const company = fieldText(container, [
+      let company = fieldText(container, [
         '[data-company]', '[itemprop="hiringOrganization"]', '[class*="company" i]',
         '[class*="employer" i]', '[class*="recruiter" i]', '[data-qa*="company" i]',
         '[data-testid*="company" i]',
       ]) || null;
-      const locationText = fieldText(container, [
+      let locationText = fieldText(container, [
         '[data-location]', '[itemprop="jobLocation"]', '[class*="location" i]',
         '[class*="place" i]', '[data-qa*="location" i]', '[data-testid*="location" i]',
       ]) || null;
@@ -1365,10 +1498,14 @@ _EXTRACT_CARDS_JS = r"""
           /(?:posted|date posted|published)\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9 ,\/\-]{2,40})/i);
         if (m) posted = clean(m[1], 60);
       }
-      const ids = parseIds(container, a, href);
-      const workMode = detectWorkMode(container, a);
+      const rawText = textOf(container, 1600);
+      const portalMeta = parsePortalMeta(container, rawText, href, frameId, title);
+      company = company || portalMeta.company || null;
+      locationText = locationText || portalMeta.location || null;
+      const ids = parseIds(container, a, href, rawText);
+      const workInfo = detectWorkMode(container, a);
       const contractType = detectContract(container, a);
-      let snippet = textOf(container, 900);
+      let snippet = rawText || textOf(container, 900);
       for (const p of [title, company, locationText, salaryRaw, posted]) {
         if (p) snippet = snippet.split(p).join(' ');
       }
@@ -1378,7 +1515,9 @@ _EXTRACT_CARDS_JS = r"""
         snippet: snippet || clean(textOf(a, 200), 220),
         posted_at: posted, salary_raw: salaryRaw,
         source_job_id: ids.source_job_id, requisition_id: ids.requisition_id,
-        work_mode: workMode, contract_type: contractType, frame: frameId,
+        work_mode: workInfo.work_mode, work_modes: workInfo.work_modes,
+        rotation_pattern: workInfo.rotation_pattern,
+        contract_type: contractType, frame: frameId,
       };
       if (shadowPath.length) cardObj.shadow_path = shadowPath.slice();
       cards.push(cardObj);
@@ -1607,7 +1746,7 @@ def _canonical_card_href(raw: str | None) -> str | None:
         parts = urlsplit(raw)
         drop = {
             "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
-            "trk", "from", "src", "ref",
+            "trk", "from", "src", "ref", "q", "s", "sk", "sl", "search", "page",
         }
         query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in drop]
         return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
@@ -1640,6 +1779,123 @@ def _source_from_href(href: str | None) -> str:
     if "jobs.service.gov.uk" in host or "findajob" in host:
         return "govuk-workhub"
     return host or "unknown"
+
+
+_OFFICIAL_PORTAL_BRANDS = {
+    "fugro": "Fugro",
+    "bakerhughes": "Baker Hughes",
+    "halliburton": "Halliburton",
+    "slb": "SLB",
+    "gardline": "Gardline",
+    "boskalis": "Boskalis",
+    "soprahr": "Sopra HR",
+    "soprasteria": "Sopra Steria",
+}
+
+
+def _infer_employer_from_href(href: str | None) -> str | None:
+    """Confirmed employer branding from an official employer career portal.
+
+    Applied only when the card itself has no company and only for hosts whose
+    ownership is unambiguous (Workday tenant subdomain or employer's own
+    careers/jobs host). Job boards and agency hosts return None.
+    """
+    try:
+        from urllib.parse import urlsplit
+
+        host = (urlsplit(href or "").netloc or "").lower().removeprefix("www.")
+    except Exception:  # noqa: BLE001
+        return None
+    if not host:
+        return None
+    if host.endswith("myworkdayjobs.com"):
+        tenant = host.split(".")[0]
+        if not tenant or tenant in {"www", "careers", "jobs", "wd1", "wd3", "wd5"}:
+            return None
+        return _OFFICIAL_PORTAL_BRANDS.get(tenant) or tenant.replace("-", " ").replace("_", " ").title()
+    for suffix, brand in (
+        ("halliburton.com", "Halliburton"),
+        ("bakerhughes.com", "Baker Hughes"),
+        ("slb.com", "SLB"),
+        ("fugro.com", "Fugro"),
+        ("gardline.com", "Gardline"),
+        ("boskalis.com", "Boskalis"),
+    ):
+        if host == suffix or host.endswith("." + suffix):
+            labels = host.split(".")
+            # Require an employer careers/jobs portal host, not a proxy/agency subdomain.
+            if any(lbl in ("careers", "jobs", "job", "recruiting", "apply") for lbl in labels) or host == suffix:
+                return brand
+    return None
+
+
+def _ids_from_url(url: str | None) -> dict[str, str | None]:
+    """Extract source/requisition IDs from known job-board/ATS URL formats."""
+    from urllib.parse import parse_qs, urlsplit
+
+    out: dict[str, str | None] = {"source_job_id": None, "requisition_id": None}
+    try:
+        parts = urlsplit(str(url or ""))
+    except Exception:  # noqa: BLE001
+        return out
+    host = (parts.netloc or "").lower()
+    path = (parts.path or "").rstrip("/")
+    query = parse_qs(parts.query or "")
+    segs = [s for s in path.split("/") if s]
+    last = segs[-1] if segs else ""
+    src = out["source_job_id"]
+    req = out["requisition_id"]
+    if "rigzone.com" in host:
+        m = re.search(r"/oil/jobs/postings/(\d{4,})", path)
+        if m:
+            src = m.group(1)
+    elif "myworkdayjobs.com" in host:
+        m = re.search(r"(?:^|[_-])([A-Za-z]{0,4}\d{3,}(?:-\d+)?)$", last)
+        if m:
+            req = m.group(1)
+    elif "halliburton.com" in host:
+        m = re.search(r"/job/[^/]+/(\d{5,})$", path)
+        if m:
+            src = m.group(1)
+    elif "bakerhughes.com" in host:
+        m = re.search(r"/job/[^/]+/(?:[^/]*[_-])?((?:R|REQ[-_]?|JR)?\d{4,})$", path, re.I)
+        if m:
+            req = m.group(1)
+    elif "slb.com" in host:
+        if query.get("id"):
+            src = query["id"][0]
+    elif "indeed." in host:
+        if query.get("jk"):
+            src = query["jk"][0]
+    elif "reed.co.uk" in host:
+        m = re.search(r"/jobs/[^/]+/(\d{5,})$", path)
+        if m:
+            src = m.group(1)
+    elif "linkedin.com" in host:
+        m = re.search(r"/jobs/view/(?:[^/]*-)?(\d{7,})$", path)
+        if m:
+            src = m.group(1)
+    elif "cv-library.co.uk" in host:
+        m = re.search(r"/job/(\d{5,})", path)
+        if m:
+            src = m.group(1)
+    elif "smartrecruiters.com" in host:
+        m = re.search(r"/(?:jobs/)?(\d{6,})(?:/|$)", path)
+        if m:
+            src = m.group(1)
+    if not src:
+        for k in ("jk", "jobId", "job_id", "jobid", "vacancyId", "vacancy_id", "gh_jid", "ashby_jid", "id"):
+            if query.get(k):
+                src = str(query[k][0])[:60]
+                break
+    if not req:
+        for k in ("requisitionId", "reqId", "req_id", "career_job_req_id"):
+            if query.get(k):
+                req = str(query[k][0])[:60]
+                break
+    out["source_job_id"] = src
+    out["requisition_id"] = req
+    return out
 
 
 def _parse_salary_display(raw: str | None) -> dict[str, Any] | None:
@@ -2345,11 +2601,22 @@ class BrowserSession:
                 val = re.sub(r"\s+", " ", m.group(1)).strip(" .,;:-")
                 if val and val not in desirable_values:
                     desirable_values.append(val[:160])
+        job_url = best.get("url") or page.url
+        company = best.get("company") or _infer_employer_from_href(str(job_url or ""))
+        location_text = best.get("location_text")
+        if not location_text and description:
+            loc_m = re.search(
+                r"\b(?:location|based in)\s*[:\-]?\s*([A-Z][A-Za-z .'-]{2,70}?)(?:\s*[.;\n]|$)",
+                description[:2000], re.I,
+            )
+            if loc_m:
+                location_text = re.sub(r"\s+", " ", loc_m.group(1)).strip(" .,;:-")[:100]
+        ids_from_url = _ids_from_url(job_url)
         job = {
-            "url": best.get("url") or page.url,
+            "url": job_url,
             "title": best.get("title"),
-            "company": best.get("company"),
-            "location_text": best.get("location_text"),
+            "company": company,
+            "location_text": location_text,
             "salary_raw": best.get("salary_raw"),
             "description": description[:12000],
             "requirements": {
@@ -2358,7 +2625,8 @@ class BrowserSession:
                 "experience_years": reqs.get("experience_years"),
             },
             "apply_url": best.get("apply_url") or best.get("url") or page.url,
-            "source_job_id": best.get("source_job_id"),
+            "source_job_id": ids_from_url.get("source_job_id") or best.get("source_job_id"),
+            "requisition_id": ids_from_url.get("requisition_id") or best.get("requisition_id"),
             "work_mode": best.get("work_mode"),
             "posted_at": best.get("posted_at"),
             "application_deadline": best.get("application_deadline"),
@@ -2982,9 +3250,19 @@ class BrowserSession:
                 continue
             seen_urls.add(href)
             seen_ids.update(id_keys)
+            company = _shorten(c.get("company"), 120) if c.get("company") else None
+            if not company:
+                company = _infer_employer_from_href(href)
+            work_modes = [
+                str(x) for x in (c.get("work_modes") or [])
+                if x in ("remote", "hybrid", "onsite", "offshore", "field")
+            ]
+            rotation_pattern = c.get("rotation_pattern") if c.get("rotation_pattern") in (
+                "rotation", "fifo", "residential",
+            ) else None
             card = {
                 "title": _shorten(str(c.get("title") or ""), 160),
-                "company": _shorten(c.get("company"), 120) if c.get("company") else None,
+                "company": company,
                 "location": _shorten(c.get("location"), 100) if c.get("location") else None,
                 "href": href,
                 "snippet": _shorten(str(c.get("snippet") or ""), 220),
@@ -2993,12 +3271,16 @@ class BrowserSession:
                 "source_job_id": sid,
                 "requisition_id": rid,
                 "work_mode": c.get("work_mode") if c.get("work_mode") in (
-                    "remote", "hybrid", "onsite", "offshore",
+                    "remote", "hybrid", "onsite", "offshore", "field",
                 ) else None,
                 "contract_type": c.get("contract_type") or None,
                 "source": source,
                 "frame": int(c.get("frame") or 0),
             }
+            if len(work_modes) > 1:
+                card["work_modes"] = work_modes
+            if rotation_pattern:
+                card["rotation_pattern"] = rotation_pattern
             if c.get("shadow_path"):
                 card["shadow_path"] = list(c["shadow_path"])
             deduped.append(card)
@@ -3010,6 +3292,7 @@ class BrowserSession:
                 parts = [
                     c.get("title"), c.get("company"), c.get("location"), c.get("snippet"),
                     c.get("source_job_id"), c.get("requisition_id"), c.get("work_mode"),
+                    " ".join(c.get("work_modes") or []), c.get("rotation_pattern"),
                     c.get("contract_type"), c.get("posted_at"), c.get("source"),
                     (c.get("salary") or {}).get("raw") if isinstance(c.get("salary"), dict) else None,
                 ]
@@ -3051,6 +3334,7 @@ class BrowserSession:
         window = filtered[offset: offset + limit]
         visible: list[dict[str, Any]] = []
         broke = False
+        overflow = False
         for card in window:
             trial = visible + [card]
             out["cards"] = trial
@@ -3098,15 +3382,47 @@ class BrowserSession:
                     out["returned"] = 1
                     if _compact_json_bytes(out) <= EXTRACT_CARDS_MAX_BYTES:
                         visible = [minimal]
+                    else:
+                        # Even a minimal card does not fit: drop optional
+                        # diagnostics before giving an explicit, advancing error page.
+                        for key in ("warnings", "inaccessible_frames", "detail_hint"):
+                            out.pop(key, None)
+                            if _compact_json_bytes(out) <= EXTRACT_CARDS_MAX_BYTES:
+                                visible = [minimal]
+                                break
+                        if not visible:
+                            overflow = True
                 broke = True
             else:
                 broke = True
             break
+        if overflow:
+            skipped_href = window[0].get("href") if window else None
+            nxt = offset + 1 if offset + 1 < len(filtered) else None
+            out["cards"] = []
+            out["returned"] = 0
+            out["has_more"] = nxt is not None
+            out["next_offset"] = nxt
+            out["truncated_by_budget"] = True
+            out["page_limited_by_budget"] = True
+            out["page_error"] = {
+                "code": "page_budget_exceeded",
+                "message": "Even a minimal card exceeds the page byte budget",
+                "href": skipped_href,
+                "next_action": (
+                    "continue with next_offset/offset; parse the skipped card URL "
+                    "manually or with a narrower keyword_filter"
+                ),
+            }
+            out["skipped_card_hrefs"] = [skipped_href] if skipped_href else []
+            return out
         if len(visible) < len(window):
             broke = True
         out["cards"] = visible
         out["returned"] = len(visible)
         nxt = offset + len(visible) if offset + len(visible) < len(filtered) else None
+        if not visible and nxt == offset:
+            nxt = None
         out["has_more"] = nxt is not None
         out["next_offset"] = nxt
         out["truncated_by_budget"] = bool(broke)
@@ -3115,6 +3431,11 @@ class BrowserSession:
             out["warnings"] = out["warnings"][:-1]
         while _compact_json_bytes(out) > EXTRACT_CARDS_MAX_BYTES and out["inaccessible_frames"]:
             out["inaccessible_frames"] = out["inaccessible_frames"][:-1]
+        if _compact_json_bytes(out) > EXTRACT_CARDS_MAX_BYTES:
+            for key in ("detail_hint", "warnings", "inaccessible_frames"):
+                out.pop(key, None)
+                if _compact_json_bytes(out) <= EXTRACT_CARDS_MAX_BYTES:
+                    break
         return out
 
     async def _snap_modal(self, filter_text: str | None = None) -> dict:

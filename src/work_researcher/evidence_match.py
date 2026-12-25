@@ -17,7 +17,7 @@ import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
-ENGINE_VERSION = "evidence-match-v0.5.4"
+ENGINE_VERSION = "evidence-match-v0.5.5"
 PROFILE_PARSER_VERSION = "1"
 
 STATUSES = (
@@ -657,7 +657,7 @@ def _parse_languages(cv_text: str) -> list[dict[str, Any]]:
 
     # "English - working proficiency (B2)" / "Polish - native"
     for m in re.finditer(
-        r"\b(" + "|".join(_LANG_NAMES) + r")\b\s*[-–—:]\s*([A-Za-z0-9 ()/]{2,45}?)(?=\s*(?:\||·|ADDITIONAL|$|[A-Z][a-z]+\s*[-–—]))",
+        r"\b(" + "|".join(_LANG_NAMES) + r")\b\s*[-–—:]\s*([A-Za-z0-9 ()/]{2,45}?)(?=\s*(?:\||·|ADDITIONAL|$|[.;]|[A-Z][a-z]+\s*[-–—]))",
         text, re.I,
     ):
         name = m.group(1).title()
@@ -1419,18 +1419,33 @@ def _candidate_language(profile: dict[str, Any], name: str) -> dict[str, Any] | 
 
 
 def _lang_level_rank(prof: str | None) -> int:
+    """CEFR-like rank: A1=1..C2=6, native=6 (never treat B2 as C1)."""
     p = (prof or "").lower()
-    if "native" in p:
+    if "native" in p or "mother tongue" in p or "c2" in p:
+        return 6
+    if "c1" in p:
+        return 5
+    if "fluent" in p or "advanced" in p:
+        return 5
+    if "b2" in p or "upper-intermediate" in p or "upper intermediate" in p:
         return 4
-    if "fluent" in p:
+    if "working" in p or "proficient" in p:
+        return 4
+    if "b1" in p or "intermediate" in p:
         return 3
-    if "working" in p or "proficient" in p or "advanced" in p or "c1" in p or "c2" in p:
+    if "a2" in p:
         return 2
-    if "basic" in p or "a1" in p or "a2" in p or "b1" in p:
+    if "basic" in p or "elementary" in p or "a1" in p:
         return 1
-    if "b2" in p:
-        return 2
     return 0
+
+
+def _formal_language_requirement(text: str) -> bool:
+    """True only for a formal CEFR level or recognised language exam score."""
+    return bool(re.search(
+        r"\b(?:cefr\s*)?[abc][12]\b|\b(?:ielts|toefl|toeic|cambridge|pte|duolingo)\b",
+        text, re.I,
+    ))
 
 
 def _match_language_unit(text: str, profile: dict[str, Any], *, category: str) -> list[dict[str, Any]]:
@@ -1491,11 +1506,88 @@ def _match_language_unit(text: str, profile: dict[str, Any], *, category: str) -
 def _language_row(text: str, primary: str, level: str, profile: dict[str, Any], *,
                   category: str, alternatives: list[str] | None) -> dict[str, Any]:
     original = norm_text(text)
+    formal = _formal_language_requirement(original)
     ev_status = "CONFIRMED_GAP"
     quote = None
     source = "none"
     rationale = ""
     compensable = False
+
+    def _assess(lang_name: str, l: dict[str, Any]) -> None:
+        nonlocal ev_status, rationale, compensable, quote, source
+        prof = l.get("proficiency")
+        rank = _lang_level_rank(prof)
+        quote, source = l.get("evidence_quote"), "cv"
+        if level in ("fluent", "advanced"):
+            if rank >= 5:
+                ev_status = "VERIFIED_MATCH"
+                rationale = f"{lang_name} ({prof}) meets the required {level} level."
+            elif formal:
+                ev_status, compensable = "CONFIRMED_GAP", False
+                rationale = (
+                    f"{lang_name} formal requirement ({level}, CEFR/test level specified in the advert) "
+                    f"is above the confirmed {prof} level in the CV/profile."
+                )
+            elif rank >= 3:
+                # Vague "Advanced/Fluent English" is not a formal CEFR C1 bar.
+                ev_status, compensable = "UNKNOWN", True
+                rationale = (
+                    f"{lang_name} is evidenced at {prof} (professional working proficiency, B2); "
+                    f"the advert asks for '{level}' without a formal CEFR/test level — "
+                    "confirm employer assessment; do not treat B2 as automatic failure."
+                )
+            else:
+                ev_status, compensable = "UNKNOWN", True
+                rationale = (
+                    f"{lang_name} is evidenced at {prof}; advert asks for vague '{level}' without formal CEFR/test — "
+                    "confirm employer requirement."
+                )
+        elif level == "native":
+            if rank >= 6:
+                ev_status, compensable = "VERIFIED_MATCH", True
+                rationale = f"{lang_name} ({prof}) meets the native/mother-tongue requirement."
+            else:
+                ev_status, compensable = "CONFIRMED_GAP", False
+                rationale = f"{lang_name} native/mother-tongue level required; CV evidences {prof}."
+        elif level in ("working", "upper-intermediate", "proficient"):
+            need = 4
+            if rank >= need:
+                ev_status, compensable = "VERIFIED_MATCH", True
+                rationale = f"{lang_name} ({prof}) meets the required professional working level."
+            elif rank == need - 1:
+                ev_status, compensable = "PARTIAL_MATCH", True
+                rationale = f"{lang_name} is evidenced at {prof}; required working/upper-intermediate level — confirm employer accepts."
+            else:
+                ev_status, compensable = "CONFIRMED_GAP", False
+                rationale = f"{lang_name} level ({prof}) is below the required working/upper-intermediate level."
+        elif level == "intermediate":
+            if rank >= 3:
+                ev_status, compensable = "VERIFIED_MATCH", True
+                rationale = f"{lang_name} ({prof}) meets the intermediate requirement."
+            elif rank == 2:
+                ev_status, compensable = "PARTIAL_MATCH", True
+                rationale = f"{lang_name} ({prof}) is near the intermediate requirement — confirm employer accepts."
+            else:
+                ev_status, compensable = "CONFIRMED_GAP", False
+                rationale = f"{lang_name} ({prof}) is below the intermediate requirement."
+        elif level == "basic":
+            if rank >= 1:
+                ev_status, compensable = "VERIFIED_MATCH", True
+                rationale = f"{lang_name} ({prof}) meets the basic language requirement."
+            else:
+                ev_status, compensable = "CONFIRMED_GAP", False
+                rationale = f"{lang_name} language requirement not evidenced."
+        else:  # mentioned / unspecified level
+            if rank >= 3:
+                ev_status, compensable = "VERIFIED_MATCH", True
+                rationale = (
+                    f"{lang_name} ({prof}) evidenced; advert mentions {lang_name} without a formal level — "
+                    "confirm only if the employer requires a specific assessment."
+                )
+            else:
+                ev_status, compensable = "UNKNOWN", True
+                rationale = f"{lang_name} mentioned in the advert; candidate proficiency is not clearly evidenced — confirm."
+
     if alternatives:
         cands = []
         for alt in alternatives:
@@ -1504,15 +1596,9 @@ def _language_row(text: str, primary: str, level: str, profile: dict[str, Any], 
                 cands.append((alt, l))
         if cands:
             alt, l = cands[0]
-            quote = l.get("evidence_quote")
-            source = "cv"
-            rank = _lang_level_rank(l.get("proficiency"))
-            need = 3 if level in ("fluent", "native") else 2 if level == "working" else 1
-            if rank >= need:
-                ev_status, rationale = "VERIFIED_MATCH", f"Candidate language {alt} ({l.get('proficiency')}) meets the alternative list."
-            else:
-                ev_status, rationale = "PARTIAL_MATCH", f"Candidate lists {alt} at {l.get('proficiency')}; required level is not fully confirmed."
-            compensable = ev_status == "PARTIAL_MATCH"
+            _assess(alt, l)
+            if ev_status == "VERIFIED_MATCH":
+                rationale = f"Candidate language {alt} ({l.get('proficiency')}) meets the alternative list. " + rationale
         else:
             any_lang = next((l for l in profile.get("languages") or [] if l.get("name")), None)
             if any_lang:
@@ -1531,25 +1617,16 @@ def _language_row(text: str, primary: str, level: str, profile: dict[str, Any], 
             rationale = f"{primary} language requirement not evidenced in chosen CV/profile."
             ev_status, compensable = ("HARD_BLOCK" if category == "A" else "CONFIRMED_GAP"), False
         else:
-            quote, source = l.get("evidence_quote"), "cv"
-            rank = _lang_level_rank(l.get("proficiency"))
-            need = 3 if level in ("fluent", "native", "advanced") else 2 if level in ("working", "upper-intermediate", "intermediate") else 1
-            if rank >= need:
-                ev_status = "VERIFIED_MATCH"
-                rationale = f"{primary} ({l.get('proficiency')}) meets the required {level} level."
-            elif rank == need - 1 and need >= 2 and level not in ("advanced",):
-                ev_status = "PARTIAL_MATCH"
-                rationale = f"{primary} is evidenced at {l.get('proficiency')} (working proficiency, B2); advert asks for {level} level — confirm employer accepts."
-                compensable = True
-            else:
-                ev_status, compensable = "CONFIRMED_GAP", False
-                rationale = f"{primary} level is not sufficient in the CV/profile for the required {level} level."
+            _assess(primary, l)
     if category == "A" and ev_status in ("CONFIRMED_GAP", "HARD_BLOCK"):
         ev_status = "HARD_BLOCK"
     if alternatives:
         label = f"Fluency in one of: {', '.join(alternatives)}"
     else:
-        label = f"{primary} language requirement ({level})"
+        level_label = level
+        if level in ("fluent", "advanced") and not formal:
+            level_label = f"{level}, no formal CEFR/test specified"
+        label = f"{primary} language requirement ({level_label})"
     return {
         "type": "language",
         "original_text": original,
@@ -1561,7 +1638,7 @@ def _language_row(text: str, primary: str, level: str, profile: dict[str, Any], 
         "rationale": rationale,
         "compensable": compensable,
         "compensability": "Not compensable before start (mandatory language eligibility)." if not compensable else "Confirm accepted proficiency level.",
-        "confidence": "high",
+        "confidence": "high" if formal or ev_status == "VERIFIED_MATCH" else "medium",
         "job_significance": "critical eligibility" if category == "A" else "core requirement",
     }
 
@@ -1921,14 +1998,14 @@ def _certificate_timing(text: str, status: str | None = None) -> str | None:
     """Certificate validity timing: before application / before start / employer/trainable / unknown."""
     low = norm_text(text).lower()
     if not re.search(
-        r"\b(?:certificate|certification|certified|clearance|licence|license|bosiet|opito|"
+        r"\b(?:certificates?|certifications?|certified|clearance|licen[cs]e|bosiet|opito|"
         r"medical|card|cscs|smsts|sssts|first\s+aid|cpr|ipaf|iwcf|iadc|h2s|confined\s+space)\b", low,
     ):
         return None
     if re.search(
         r"\b(?:(?:must\s+)?already\s+(?:hold|have|possess)|existing|active|current|valid)\b[^.]{0,50}"
-        r"\b(?:certificates?|certification|clearance|licence|license|bosiet|opito|medical|card|cscs|smsts|sssts|first\s+aid|cpr|ipaf|iwcf|iadc|h2s|confined\s+space)\b|"
-        r"\b(?:existing|active|current|valid)\b[^.]{0,30}\b(?:certificates?|clearance|licence)\b|"
+        r"\b(?:certificates?|certifications?|clearance|licen[cs]e|bosiet|opito|medical|card|cscs|smsts|sssts|first\s+aid|cpr|ipaf|iwcf|iadc|h2s|confined\s+space)\b|"
+        r"\b(?:existing|active|current|valid)\b[^.]{0,30}\b(?:certificates?|clearance|licen[cs]e)\b|"
         r"\b(?:before\s+(?:applying|application)|at\s+application)\b",
         low,
     ):
@@ -3136,6 +3213,22 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
                     loc_low = (location_text or "").lower()
                     if re.search(r"\buk\b|united\s+kingdom|britain|england|scotland|wales|remote", loc_low):
                         uk_req = True
+                # UK right to work never establishes work rights in another country.
+                if uk_req and not other_country and location_text:
+                    loc_low = location_text.lower()
+                    if not re.search(r"\buk\b|united\s+kingdom|britain|england|scotland|wales|northern\s+ireland|remote", loc_low):
+                        m_ctry = re.search(
+                            r"\b(?:australia|canada|united\s+states|usa|united\s+arab\s+emirates|uae|"
+                            r"saudi\s+arabia|norway|denmark|netherlands|germany|france|malaysia|indonesia|"
+                            r"brazil|argentina|ghana|ivory\s+coast|c[oô]te\s+d['’]ivoire|qatar|oman|"
+                            r"kuwait|bahrain|iraq|india|singapore|new\s+zealand|south\s+africa|angola|"
+                            r"namibia|guyana|mexico|romania|turkey|t[uü]rkiye|egypt|nigeria|kenya|"
+                            r"thailand|vietnam|philippines|china|japan|korea|azerbaijan|kazakhstan)\b",
+                            location_text, re.I,
+                        )
+                        if m_ctry:
+                            other_country = m_ctry.group(0).title()
+                            uk_req = False
                 no_sponsor = bool(re.search(
                     r"\b(?:unable\s+to\s+offer|cannot\s+offer|not\s+able\s+to\s+offer|no|without)\s+(?:visa\s+)?sponsorship\b",
                     unit, re.I))
@@ -3328,14 +3421,33 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
             if not degq:
                 awarded = [d for d in profile.get("degrees") or [] if d.get("obtained")]
                 degq = awarded[0].get("evidence_quote") if awarded else None
+            or_equivalent = bool(re.search(r"\bor\s+equivalent\b", unit, re.I))
+            if not degq:
+                status = "UNKNOWN"
+                rationale = "Diploma/HND requirement not verified."
+                compensability = "Confirm education."
+            elif or_equivalent:
+                # Higher level alone does not prove equivalence to a different
+                # technical discipline; keep the admission conditional.
+                status = "PARTIAL_MATCH"
+                rationale = (
+                    "Awarded BSc Geology (Level 6 science degree) is higher than the stated "
+                    "Diploma/HND minimum, but it is not an engineering diploma; the advert allows "
+                    "'or equivalent' — employer confirmation of equivalence is required (conditional admission)."
+                )
+                compensability = "Conditional admission: confirm employer accepts Geology BSc as equivalent to HND in engineering."
+            else:
+                status = "VERIFIED_MATCH"
+                rationale = "Awarded BSc Geology (Level 6 technical science degree) is higher than the stated Diploma/HND minimum."
+                compensability = "Higher qualification satisfies the minimum education level."
             unit_rows.append({
                 "type": "degree", "original_text": norm_text(unit),
                 "normalized": "Diploma/HND in Technical, Engineering or related discipline (or higher)",
                 "category": "D" if is_des else "B",
-                "status": "VERIFIED_MATCH" if degq else "UNKNOWN",
+                "status": status,
                 "evidence_quote": degq, "evidence_source": "cv" if degq else "none",
-                "rationale": "Awarded BSc Geology (Level 6 technical science degree) is higher than the stated Diploma/HND minimum; field is engineering/technical related — confirm equivalence if needed." if degq else "Diploma/HND requirement not verified.",
-                "compensable": True, "compensability": "Higher qualification satisfies the minimum education level." if degq else "Confirm education.",
+                "rationale": rationale,
+                "compensable": True, "compensability": compensability,
                 "confidence": "medium",
                 "job_significance": "desirable" if is_des else "core qualification",
             })
@@ -3432,9 +3544,28 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
             ]
             skills_here = list(dict.fromkeys(skills_here))
             specialty = _years_specialty(unit, title)
-            specialty_absent = bool(specialty and not re.search(
-                r"\b" + r"\b|\b".join(re.escape(t) for t in re.findall(r"[A-Za-z]{3,}", specialty)) + r"\b",
-                cv_text, re.I)) if specialty else False
+            specialty_absent = False
+            if specialty:
+                spec_tokens = [
+                    t for t in re.findall(r"[A-Za-z]{3,}", specialty)
+                    if t.lower() not in {"and", "the", "with", "for", "years", "year"}
+                ]
+
+                def _spec_token_present(tok: str) -> bool:
+                    low = tok.lower()
+                    forms = {low}
+                    if low.endswith("ing") and len(low) > 5:
+                        forms.add(low[:-3])       # engineering -> engineer
+                    if low.endswith("ers") and len(low) > 4:
+                        forms.add(low[:-1])
+                    elif low.endswith("er") and len(low) > 4:
+                        forms.add(low)
+                    return any(
+                        re.search(r"\b" + re.escape(f) + r"(?:s|es)?\b", cv_text, re.I)
+                        for f in forms
+                    )
+
+                specialty_absent = bool(spec_tokens and not all(_spec_token_present(t) for t in spec_tokens))
             # "1+ years work experience with JavaScript" / "5-10 years geosteering experience" -> named-specialty years requirement
             if specialty_absent:
                 adjacent = _best_skill_evidence(profile, ["Python", "C#", ".NET", "ground investigation", "geotechnical testing", "geology"])
@@ -4162,6 +4293,25 @@ def _rows_cover(semantic_row: dict[str, Any], det_row: dict[str, Any]) -> bool:
     """Generous semantic coverage check to prevent false deterministic duplicates."""
     s_dim = semantic_row.get("dimension") or "professional"
     d_dim = det_row.get("dimension") or "professional"
+    s_norm0 = semantic_row.get("normalized") or ""
+    d_norm0 = det_row.get("normalized") or ""
+    s_orig0 = semantic_row.get("original_text") or ""
+    d_orig0 = det_row.get("original_text") or ""
+    if norm_key(s_orig0) and norm_key(s_orig0) == norm_key(d_orig0):
+        return True
+    if (
+        s_dim != d_dim
+        and {s_dim, d_dim} <= {"eligibility", "professional"}
+        and re.search(r"degree|diploma|hnd|hnc|bachelor|master|doctorate|phd", s_norm0 + " " + d_norm0, re.I)
+    ):
+        # The same education requirement can be classified as eligibility by one
+        # pass and as a core qualification by another; never double-score it.
+        st = _meaningful_tokens(s_norm0)
+        dt = _meaningful_tokens(d_norm0)
+        if st and dt:
+            inter = st & dt
+            if len(inter) >= 2 and len(inter) / min(len(st), len(dt)) >= 0.5:
+                return True
     if s_dim != d_dim:
         return False
     if semantic_row.get("category") == det_row.get("category") and _row_concept_key(semantic_row) == _row_concept_key(det_row):
@@ -4303,6 +4453,12 @@ def _source_reliability(source_url: str | None, source: str | None = None) -> st
 
 def _description_info(desc: str, title: str, source_url: str | None, source: str | None, is_full: bool) -> dict[str, Any]:
     d = norm_text(desc)
+    explicit_partial = bool(re.search(
+        r"requirements?\s+(?:were\s+|are\s+)?not\s+fully\s+captured|not\s+fully\s+captured|"
+        r"stored\s+excerpt|summary\s+only|excerpt\s+only|description\s+truncated|truncated\s+description|"
+        r"description\s+unavailable|full\s+description\s+not\s+available",
+        d, re.I,
+    ))
     truncated = bool(re.search(r"(?:…|\.\.\.)\s*$", d)) or bool(re.search(r"[A-Za-z]$", d)) and len(d) < 430 and bool(re.search(r"\b(?:no previous|professiona|responsibilit|qualification|require|looking for|about the role)\b", d, re.I))
     # explicit truncated marker or mid-word ending (e.g. "professiona")
     if re.search(r"[A-Za-z]{3,}$", d):
@@ -4310,7 +4466,7 @@ def _description_info(desc: str, title: str, source_url: str | None, source: str
         # Hard to tell valid sentence ending; only flag if tails of known words
         if last.lower() in ("professiona", "require", "responsibilit", "qualification", "experienc", "opportu") or not re.search(r"[.!?)]$", d) and len(d) < 900:
             truncated = True
-    if re.search(r"(?:…|\.\.\.)\s*$", d):
+    if re.search(r"(?:…|\.\.\.)\s*$", d) or explicit_partial:
         truncated = True
     heading_truncated = False
     if not re.search(r"[.!?)]\s*$", d) and len(d) > 900:
@@ -4334,13 +4490,36 @@ def _description_info(desc: str, title: str, source_url: str | None, source: str
     # as an unusable description (Harnham-style opening-only adverts stay truncated).
     if truncated and has_req_section and is_full and len(d) > 1000:
         truncated = False
+    # Description completeness is a first-class status so partial/short adverts
+    # never receive a falsely precise final Candidate Match.
+    if not is_full:
+        description_status = "card" if len(d) < 200 else "partial"
+    elif truncated or heading_truncated:
+        description_status = "partial"
+    elif not has_req_section and len(d) < 450:
+        description_status = "partial"
+    else:
+        description_status = "full"
+    missing_information: list[str] = []
+    if description_status != "full":
+        if not has_req_section:
+            missing_information.append("requirements/qualifications section not captured")
+        if truncated:
+            missing_information.append("description is truncated/partial")
+        if len(d) < 450:
+            missing_information.append("description is short (role summary only)")
+        if not missing_information:
+            missing_information.append("full official job description")
     return {
         "length": len(d),
         "is_full": is_full,
         "truncated": truncated,
         "heading_truncated": heading_truncated,
         "tail_clipped": tail_clipped,
-        "complete": bool(is_full and not truncated and not tail_clipped),
+        "complete": bool(is_full and description_status == "full" and not tail_clipped),
+        "description_status": description_status,
+        "missing_information": missing_information,
+        "explicit_partial_marker": explicit_partial,
         "source_reliability": reliability,
         "has_requirements_section": has_req_section,
         # Entry-level/graduate/trainee/associate/junior/early-career context:
@@ -4416,9 +4595,21 @@ def _score_rows(rows: list[dict[str, Any]], desc_info: dict[str, Any]) -> dict[s
     earned = sum(WEIGHTS.get(r.get("category", ""), 0.0) * _multiplier(r) for r in substantive)
     unknown_weight = sum(WEIGHTS.get(r.get("category", ""), 0.0) for r in substantive if r.get("status") == "UNKNOWN")
     insufficient_reasons: list[str] = []
-    specific_rows = [r for r in substantive if not str(r.get("normalized") or "").startswith("Related requirement")]
+    desc_status = str(desc_info.get("description_status") or "")
+    if not desc_status:
+        if not desc_info.get("is_full"):
+            desc_status = "card"
+        elif desc_info.get("truncated") or desc_info.get("heading_truncated"):
+            desc_status = "partial"
+        else:
+            desc_status = "full"
     if not desc_info.get("is_full"):
         insufficient_reasons.append("Full job description not loaded (short excerpt/stub)")
+    elif desc_status == "partial":
+        missing = desc_info.get("missing_information") or ["requirements/qualifications section not captured"]
+        insufficient_reasons.append(
+            "Job description is partial/incomplete (" + "; ".join(str(x) for x in missing[:3]) + ")"
+        )
     if not substantive:
         insufficient_reasons.append("No substantive B/C/D requirements could be extracted")
     elif total_weight < 3:
@@ -4431,35 +4622,60 @@ def _score_rows(rows: list[dict[str, Any]], desc_info: dict[str, Any]) -> dict[s
     raw = None
     potential = None
     cap_applied = None
-    if not insufficient:
-        raw = earned / total_weight * 100.0
-        potential = min(100.0, (earned + unknown_weight) / total_weight * 100.0)
+    preliminary_range: list[float] | None = None
+    preliminary_midpoint: float | None = None
+    match_status = "insufficient_evidence"
+    if substantive and total_weight >= 3 and not desc_info.get("heading_truncated"):
+        provisional = earned / total_weight * 100.0
+        provisional_pot = min(100.0, (earned + unknown_weight) / total_weight * 100.0)
         substantive_count = len(substantive)
         all_verified = all(r.get("status") == "VERIFIED_MATCH" for r in substantive)
-        if all_verified and raw >= 100.0 and (substantive_count < 4 or total_weight < 16.0):
-            raw = 90.0
+        if all_verified and provisional >= 100.0 and (substantive_count < 4 or total_weight < 16.0):
+            provisional = 90.0
             cap_applied = "100% capped at 90: too few requirements for a fully confirmed match"
         # Any unfulfilled/partial/transferable/unknown substantive item keeps the score below the Excellent band.
         if any(r.get("status") != "VERIFIED_MATCH" for r in substantive):
-            raw = min(raw, 94.9)
+            provisional = min(provisional, 94.9)
         b_weight = sum(WEIGHTS.get(r.get("category", ""), 0.0) for r in substantive if r.get("category") == "B")
         if b_weight < 10.0 and total_weight < 8.0:
-            raw = min(raw, 75.0)
+            provisional = min(provisional, 75.0)
             cap_applied = (cap_applied + "; " if cap_applied else "") + "score capped at 75: insufficient core (B) requirement evidence"
-        raw = round(max(0.0, min(100.0, raw)), 1)
-        potential = round(max(raw, min(100.0, potential)), 1)
+        provisional = round(max(0.0, min(100.0, provisional)), 1)
+        provisional_pot = round(max(provisional, min(100.0, provisional_pot)), 1)
+        if not insufficient:
+            raw = provisional
+            potential = provisional_pot
+            match_status = "evaluated"
+        elif desc_status == "partial" and desc_info.get("is_full"):
+            # Partial description with some evidence: return a range, never a
+            # final numeric Candidate Match.
+            lo = round(max(0.0, provisional - 15.0), 1)
+            hi = round(min(100.0, provisional + 15.0), 1)
+            preliminary_range = [lo, hi]
+            preliminary_midpoint = provisional
+            match_status = "preliminary_match"
+        else:
+            match_status = "insufficient_evidence"
+    else:
+        match_status = "insufficient_evidence"
     # gaps / compensability
     core_gaps = [r for r in substantive if r.get("category") == "B" and r.get("status") in ("CONFIRMED_GAP", "HARD_BLOCK")]
     uncompensable_core = [r for r in core_gaps if not r.get("compensable")]
     unknown_critical = [r for r in rows if r.get("category") == "A" and r.get("status") == "UNKNOWN"]
     unknown_core = [r for r in substantive if r.get("category") == "B" and r.get("status") == "UNKNOWN"]
     confirmed_gaps = [r for r in rows if r.get("status") in ("CONFIRMED_GAP", "HARD_BLOCK")]
+    if hard_block:
+        match_status = "hard_block"
     return {
         "candidate_match": None if raw is None else int(raw),
         "candidate_match_exact": raw,
         "potential_match": None if potential is None else int(potential),
         "potential_match_exact": potential,
-        "match_status": "hard_block" if hard_block else ("insufficient_evidence" if insufficient else "evaluated"),
+        "preliminary_match_range": preliminary_range,
+        "preliminary_match_midpoint": preliminary_midpoint,
+        "match_status": match_status,
+        "description_status": desc_status,
+        "missing_information": list(desc_info.get("missing_information") or []) or insufficient_reasons[:6],
         "insufficient_reasons": insufficient_reasons,
         "hard_block": hard_block,
         "hard_block_reasons": hard_reasons,
@@ -4542,12 +4758,15 @@ def _confidence(rows: list[dict[str, Any]], desc_info: dict[str, Any], *,
     if added_by_mcp:
         score -= min(12, 4 * len(added_by_mcp))
         factors.append(f"semantic matrix omitted {len(added_by_mcp)} requirement(s) added by MCP completeness check (-{min(12, 4 * len(added_by_mcp))})")
+    if desc_info.get("description_status") == "partial":
+        score -= 35
+        factors.append("partial/incomplete job description (-35)")
     if desc_info.get("truncated") or not desc_info.get("is_full") or desc_info.get("length", 0) < 350:
         conf = "low"
     elif validation.get("contradictions") or data_conflicts:
         score -= 15
         factors.append("contradiction/data conflict flagged (-15)")
-    if desc_info.get("truncated") or not desc_info.get("is_full"):
+    if desc_info.get("truncated") or not desc_info.get("is_full") or desc_info.get("description_status") == "partial":
         conf = "low"
     elif score >= 80 and semantic_used:
         conf = "high"
@@ -4595,6 +4814,15 @@ def _category_for(sc: dict[str, Any], opp_value: int, confidence: str, threshold
         return "hard_block", "hard_block", False, f"Hard Block: критическое обязательное требование не выполнено — {reasons}"
     if sc.get("match_status") == "insufficient_evidence":
         return "insufficient_evidence", "insufficient_evidence", False, "Insufficient evidence: " + "; ".join(sc.get("insufficient_reasons") or [])
+    if sc.get("match_status") == "preliminary_match":
+        rng = sc.get("preliminary_match_range") or []
+        rng_txt = f" {rng[0]:g}–{rng[1]:g}%" if len(rng) == 2 else ""
+        missing = "; ".join(str(x) for x in (sc.get("missing_information") or sc.get("insufficient_reasons") or [])[:3])
+        return (
+            "preliminary_match", "preliminary_match", False,
+            f"Preliminary match only — partial/incomplete description, no final numeric Candidate Match"
+            f" (estimated range{rng_txt}); verify full official description first. Missing: {missing}",
+        )
     raw = sc.get("candidate_match_exact")
     if raw is None:
         return "insufficient_evidence", "insufficient_evidence", False, "Insufficient evidence: no scored requirements"
@@ -4626,6 +4854,8 @@ def categorize(match: dict[str, Any], opp_value: int, thresholds: dict[str, Any]
         "hard_block_reasons": match.get("hard_block_reasons") or [],
         "match_status": match.get("match_status"),
         "candidate_match_exact": match.get("candidate_match_exact"),
+        "preliminary_match_range": match.get("preliminary_match_range"),
+        "missing_information": match.get("missing_information") or [],
         "insufficient_reasons": match.get("insufficient_reasons") or [],
         "uncompensable_core_gaps": [{"normalized": x} for x in (match.get("uncompensable_gaps") or [])],
     }
@@ -4965,6 +5195,7 @@ async def assess_job(
     requirements_status = (
         "hard_block" if hard_block else
         "insufficient_evidence" if sc.get("match_status") == "insufficient_evidence" else
+        "preliminary_match" if sc.get("match_status") == "preliminary_match" else
         "gap" if (all_missing or sc.get("unknown_critical")) else
         "match" if (met and not unknown_rows and not partial and not transfer) else "unknown"
     )
@@ -4973,6 +5204,10 @@ async def assess_job(
         reason_bits.append("Hard block: " + "; ".join(sc.get("hard_block_reasons") or [])[:180])
     elif sc.get("match_status") == "insufficient_evidence":
         reason_bits.append("Insufficient evidence: " + "; ".join(sc.get("insufficient_reasons") or []))
+    elif sc.get("match_status") == "preliminary_match":
+        rng = sc.get("preliminary_match_range") or []
+        rng_txt = f" range {rng[0]:g}-{rng[1]:g}%" if len(rng) == 2 else ""
+        reason_bits.append("Preliminary match only" + rng_txt + " — partial description; verify full official description")
     else:
         if met:
             reason_bits.append("Verified matches: " + "; ".join(r["normalized"][:70] for r in met[:3]))
@@ -5029,6 +5264,10 @@ async def assess_job(
         "candidate_match_exact": scores.get("candidate_match_exact"),
         "potential_match": scores.get("potential_match"),
         "potential_match_exact": scores.get("potential_match_exact"),
+        "preliminary_match_range": scores.get("preliminary_match_range"),
+        "preliminary_match_midpoint": scores.get("preliminary_match_midpoint"),
+        "description_status": desc_info.get("description_status"),
+        "missing_information": scores.get("missing_information") or desc_info.get("missing_information") or [],
         "confidence": confidence,
         "confidence_reason": ("; ".join(conf.get("factors") or []) or "Evidence-based confidence")[:300],
         "confidence_score": conf.get("score"),
@@ -5116,6 +5355,13 @@ async def assess_job(
         gate_status, gate_reason = "verified_fail", "Hard block (critical requirement unmet): " + "; ".join(sc.get("hard_block_reasons") or [])[:240]
     elif sc.get("match_status") == "insufficient_evidence":
         gate_status, gate_reason = "unknown", "Insufficient evidence: " + "; ".join(sc.get("insufficient_reasons") or [])[:220]
+    elif sc.get("match_status") == "preliminary_match":
+        rng = sc.get("preliminary_match_range") or []
+        rng_txt = f" range {rng[0]:g}-{rng[1]:g}%" if len(rng) == 2 else ""
+        gate_status = "unknown"
+        gate_reason = (
+            f"Preliminary match only{rng_txt} — description is partial/incomplete; verify full official description and requirements"
+        )[:240]
     elif critical_unknown:
         gate_status, gate_reason = "unknown", "Critical condition not verified: " + "; ".join(r["normalized"] for r in critical_unknown)[:220]
     elif core_non_verified:

@@ -77,7 +77,12 @@ INSTRUCTIONS = (
     "pass structured arguments as JSON objects/arrays (never JSON strings). State persists after compaction: reuse search_id / "
     "cv_pinning / coverage / list_stored_jobs; retry a failed operation at most once with a different approach, "
     "then report an honest blocker.\n"
-    "V0.5.4 ACCURACY: Candidate Match is hybrid — submit a Quote-validated Requirement Evidence Matrix; "
+    "V0.5.5 ACCURACY: pagination always returns records first (diagnostics are trimmed/omitted with explicit markers; empty or non-advancing pages are impossible); search responses expose overall_total vs scope_total. "
+    "Opportunity Value exposes opportunity_confirmed, opportunity_potential and opportunity_confidence plus practical_group: recommended | promising_verification_required | not_recommended; "
+    "promising is NEVER ready to apply and needs clarification. Partial/short JDs return match_status=preliminary_match with preliminary_match_range and candidate_match=null (never false precision); "
+    "verification_required lists 7 checks and max 2 targeted fetch attempts. Vague 'Advanced/Fluent English' without CEFR/test is UNKNOWN (not a Hard Block) for B2; HND/engineering 'or equivalent' stays conditional PARTIAL_MATCH; "
+    "work_mode comes from the labelled value (Workday 'remote type On Site' = onsite, not remote); MWD does not match German m/w/d. "
+    "Candidate Match is hybrid — submit a Quote-validated Requirement Evidence Matrix; "
     "MCP classifies eligibility/professional/employment-condition/service-info/future-duty, excludes "
     "service/company/duty noise, merges duplicate concepts, keeps unknown/confirmed-gap conditions out of "
     "Candidate Match, separates eligibility & conditions, and uses entry-level partial credit for trainable "
@@ -515,12 +520,23 @@ def _compact_evaluation_record(card: dict[str, Any], group: str) -> dict[str, An
         "location": _clip_text(card.get("location_text"), 90),
         "url": _clip_text(card.get("url") or card.get("direct_url"), 300),
         "match_score": card.get("candidate_match"),
-        "score_kind": "final_candidate_match",
+        "score_kind": (
+            "preliminary_match" if match_state == "preliminary_match"
+            else "final_candidate_match"
+        ),
+        "preliminary_match_range": card.get("preliminary_match_range", m.get("preliminary_match_range")),
+        "verification_required": bool(card.get("verification_required", m.get("verification_required"))),
+        "description_status": card.get("description_status", m.get("description_status")),
         "opportunity_value": card.get("opportunity_value"),
+        "opportunity_confirmed": card.get("opportunity_confirmed", card.get("opportunity_value")),
+        "opportunity_potential": card.get("opportunity_potential", m.get("opportunity_potential")),
+        "opportunity_confidence": card.get("opportunity_confidence") or m.get("opportunity_confidence"),
         "ranking_score": card.get("ranking_score"),
         "verdict": card.get("match_category") or card.get("recommendation_tier") or match_state,
         "status": match_state,
         "group": group,
+        "practical_group": card.get("practical_group"),
+        "practical_group_reason": _clip_text(card.get("practical_group_reason"), 220),
         "match_confidence": card.get("match_confidence") or m.get("confidence"),
         "hard_block": hard,
         "hard_block_reasons": [
@@ -1261,6 +1277,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         training_skipped = 0
         location_skipped = 0
         req_skipped = 0
+        relevance_skipped = 0
         per_item: list[dict[str, Any]] = []
         new_by_provider: dict[str, int] = {}
 
@@ -1300,6 +1317,22 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 elif card.extra.get("requirements_status") == "gap" and params.drop_req_gap:
                     req_skipped += 1
                     skip_reason = "requirements_gap"
+                elif params.drop_mismatch and not observation_mode and params.query:
+                    # Zero query-term relevance (e.g. MWD vs German m/w/d adverts)
+                    # is different from a partial single-keyword match: only
+                    # truly unrelated cards are skipped, never a card that
+                    # matches at least one query term.
+                    from .textutils import query_terms as _qterms, term_coverage as _tcov
+
+                    _terms = _qterms(params.query)
+                    if _terms:
+                        _best_cov = max(
+                            _tcov(_terms, card.title or ""),
+                            _tcov(_terms, card.description or ""),
+                        )
+                        if _best_cov == 0.0:
+                            relevance_skipped += 1
+                            skip_reason = "query_mismatch"
 
             if skip_reason and not observation_mode:
                 best.pop(canon, None)
@@ -1374,6 +1407,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "training_skipped": training_skipped,
                 "location_skipped": location_skipped,
                 "req_skipped": req_skipped,
+                "relevance_skipped": relevance_skipped,
                 "home": home,
                 "cv_used": cv_pick_reason,
                 "cv_pinning": cv_pinning,
@@ -1406,6 +1440,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             old_stats["training_skipped"] = int(old_stats.get("training_skipped") or 0) + training_skipped
             old_stats["location_skipped"] = int(old_stats.get("location_skipped") or 0) + location_skipped
             old_stats["req_skipped"] = int(old_stats.get("req_skipped") or 0) + req_skipped
+            old_stats["relevance_skipped"] = int(old_stats.get("relevance_skipped") or 0) + relevance_skipped
             provs = dict(old_stats.get("providers") or {})
             for r in source_reports or []:
                 provs[r["provider"]] = r
@@ -1445,6 +1480,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "training_skipped": training_skipped,
             "location_skipped": location_skipped,
             "req_skipped": req_skipped,
+            "relevance_skipped": relevance_skipped,
             "cv_used": cv_pick_reason,
             "cv_pinning": cv_pinning,
             "new_jobs": sum(new_by_provider.values()),
@@ -1813,6 +1849,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             training_skipped=ev_summary["training_skipped"],
             location_skipped=ev_summary["location_skipped"],
             req_skipped=ev_summary["req_skipped"],
+            relevance_skipped=ev_summary.get("relevance_skipped"),
             cv_used=ev_summary["cv_used"],
             new_jobs=ev_summary["new_jobs"],
             order_snapshot=order_snapshot,
@@ -1846,6 +1883,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         training_skipped: int | None = None,
         location_skipped: int | None = None,
         req_skipped: int | None = None,
+        relevance_skipped: int | None = None,
         cv_used: str | None = None,
         new_jobs: int | None = None,
         order_snapshot: list[str] | None = None,
@@ -1882,6 +1920,16 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         "unknown_search_cursor",
                         f"search snapshot {snapshot_id} not found",
                         next_action="call search_jobs(search_id=...) without cursor to restart from the start",
+                        retryable=False,
+                    )
+                else:
+                    return _error_payload(
+                        "incompatible_cursor",
+                        f"search snapshot {snapshot_id} belongs to search_id {loaded.get('search_id')!r}, not {search_id!r}",
+                        next_action=(
+                            "restart pagination for this search_id without cursor, or use the "
+                            "search_id stored in the cursor"
+                        ),
                         retryable=False,
                     )
             if delta_job_ids is not None:
@@ -1937,6 +1985,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 reports_out = _compact_reports(raw_reports)
                 coverage_out = _compact_coverage_queries(saved_stats.get("coverage"))
 
+            # Useful records always win the byte budget. Diagnostics are attached
+            # only after the records for this page are chosen, in strict priority
+            # order, with compact fallbacks and an explicit omission marker.
+            compact_diag: dict[str, Any] = {}
+            full_diag: dict[str, Any] = {}
+            compact_diag_fallback: dict[str, Any] = {}
             out: dict[str, Any] = {
                 "active_profile": {"id": settings.profile_id, "display_name": settings.profile_name},
                 "search_id": search_id,
@@ -1946,6 +2000,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "limit": limit,
                 "results_scope": scope,
                 "page_total": page_total,
+                "overall_total": overall_total,
+                "scope_total": page_total,
+                "scope_note": (
+                    "total/overall_total = all jobs in this search_id; "
+                    "page_total/scope_total = records available in this response scope"
+                ),
                 "showing": f"0 of {page_total}",
                 "has_more": False,
                 "next_offset": None,
@@ -1957,44 +2017,54 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "cv_used": cv_used or saved_stats.get("cv_used"),
                 "cv_pinning": saved_stats.get("cv_pinning"),
                 "results": [],
-                "coverage": coverage_out,
-                "source_coverage": source_cov_out,
-                "coverage_summary": coverage_summary,
-                "unique_jobs_by_channel": channel,
-                "provider_reports": reports_out,
-                "hints": (
-                    ["Compact preliminary records; use get_job/fetch_job_description or compact=false."]
-                    if compact else list(_SHORT_HINTS)
-                ),
+                "coverage": [],
+                "source_coverage": [],
+                "provider_reports": [],
+                "hints": list(_SHORT_HINTS),
                 "details_available": True,
             }
-            compact_diag: dict[str, Any] = {}
             if compact:
-                out.pop("coverage", None)
-                out.pop("provider_reports", None)
                 compact_diag = {
-                    "source_coverage": out.pop("source_coverage", []),
-                    "coverage_summary": out.pop("coverage_summary", {}),
-                    "unique_jobs_by_channel": out.pop("unique_jobs_by_channel", {}),
-                    "cv_pinning": _compact_pinning(out.pop("cv_pinning", None)),
-                    "active_profile": out.pop("active_profile", None),
+                    "source_coverage": _lean_source_coverage(source_coverage_full),
+                    "coverage_summary": coverage_summary,
+                    "unique_jobs_by_channel": channel,
+                    "cv_pinning": _compact_pinning(saved_stats.get("cv_pinning")),
+                    "active_profile": {"id": settings.profile_id, "display_name": settings.profile_name},
                     "response_policy": {
                         "profile": response_policy.get("profile"),
                         "page_limit": limit,
                         "max_limit": response_policy.get("max_limit"),
                     },
-                    "cv_used": out.pop("cv_used", None),
+                    "cv_used": cv_used or saved_stats.get("cv_used"),
                 }
                 out.pop("hints", None)
                 out.pop("response_policy", None)
                 out.pop("cv_pinning", None)
                 out.pop("active_profile", None)
                 out.pop("cv_used", None)
+                out.pop("coverage", None)
+                out.pop("source_coverage", None)
+                out.pop("provider_reports", None)
                 out["detail_hint"] = (
                     "Compact preliminary search scores (useful records first); use "
-                    "include_details=true or compact=false for full source diagnostics, "
+                    "include_details=true or compact=false for source diagnostics, "
                     "get_job/fetch_job_description for detail, evaluate_jobs for final verdicts."
                 )
+            else:
+                full_diag = {
+                    "coverage_summary": coverage_summary,
+                    "unique_jobs_by_channel": channel,
+                    "source_coverage": source_coverage_full if include_details else _compact_source_coverage(source_coverage_full),
+                    "provider_reports": raw_reports if include_details else _compact_reports(raw_reports),
+                    "coverage": (saved_stats.get("coverage") or []) if include_details else _compact_coverage_queries(saved_stats.get("coverage")),
+                }
+                compact_diag_fallback = {
+                    "coverage_summary": coverage_summary,
+                    "unique_jobs_by_channel": channel,
+                    "source_coverage": _lean_source_coverage(source_coverage_full),
+                    "provider_reports": _compact_reports(raw_reports),
+                    "coverage": _compact_coverage_queries(saved_stats.get("coverage")),
+                }
             if scope == "new_in_query":
                 out["delta_total"] = page_total
             changes: dict[str, Any] = {}
@@ -2003,6 +2073,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 ("blocked_skipped", blocked_skipped),
                 ("training_offers_skipped", training_skipped),
                 ("location_skipped", location_skipped), ("req_skipped", req_skipped),
+                ("relevance_skipped", relevance_skipped),
             ):
                 if val is not None:
                     out[key] = val
@@ -2013,6 +2084,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             def _render(visible: list[dict[str, Any]], cut_by_budget: bool) -> int:
                 next_pos = offset + len(visible)
                 nxt = next_pos if next_pos < page_total else None
+                if not visible and nxt == offset:
+                    # Never emit an empty page whose cursor points to the same offset.
+                    nxt = None
                 out["results"] = visible
                 out["returned"] = len(visible)
                 prefix = "new " if scope == "new_in_query" else ""
@@ -2050,40 +2124,149 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 )
                 return wire
 
+            limit_bytes = COMPACT_PAGE_BYTES if compact else RESULT_BUDGET_BYTES
+
+            def _overflow_page(record_id: str | None, note: str) -> dict[str, Any]:
+                """Explicit diagnostic page when even a minimal record cannot fit.
+
+                The cursor ALWAYS advances (or terminates) so a client can never loop
+                forever on an empty page; the skipped job stays retrievable via get_job.
+                """
+                next_off = offset + 1 if offset + 1 < page_total else None
+                out["results"] = []
+                out["returned"] = 0
+                out["showing"] = f"0 of {page_total}"
+                out["has_more"] = next_off is not None
+                out["next_offset"] = next_off
+                out["next_cursor"] = (
+                    _encode_cursor({
+                        "search_id": search_id, "offset": next_off, "snap": snap_id,
+                        "compact": bool(compact),
+                    })
+                    if next_off is not None and snap_id else None
+                )
+                out.pop("next_page", None)
+                out["page_limited_by_budget"] = True
+                out["page_error"] = {
+                    "code": "page_budget_exceeded",
+                    "message": note,
+                    "job_id": record_id,
+                    "next_action": (
+                        "call get_job(job_ids=[job_id], include_description=true) or "
+                        "fetch_job_description(job_ids=[job_id]) for this record, then "
+                        "continue with next_cursor/next_offset"
+                    ),
+                }
+                out["skipped_job_ids"] = [record_id] if record_id else []
+                for key in (
+                    "diagnostics_hint", "detail_hint", "hints", "diagnostics_omitted",
+                    "provider_reports", "coverage", "source_coverage", "coverage_summary",
+                    "unique_jobs_by_channel", "cv_pinning", "response_policy",
+                    "active_profile", "cv_used", "next_page",
+                ):
+                    _finish_budgeted(
+                        out, trimmed=True, omitted=["page_budget_exceeded"], details=True,
+                        page={"returned": 0, "total": page_total, "searchTotal": overall_total,
+                              "offset": offset, "hasMore": next_off is not None, "scope": scope},
+                        limit_bytes=limit_bytes,
+                    )
+                    if _wire_bytes(_compact_json(out)) <= limit_bytes:
+                        break
+                    if key in out:
+                        out.pop(key, None)
+                _finish_budgeted(
+                    out, trimmed=True, omitted=["page_budget_exceeded"], details=True,
+                    page={"returned": 0, "total": page_total, "searchTotal": overall_total,
+                          "offset": offset, "hasMore": next_off is not None, "scope": scope},
+                    limit_bytes=limit_bytes,
+                )
+                return out
+
+            def _shrink_optional(visible_now: list[dict[str, Any]], cut_now: bool) -> None:
+                """Last-resort removal of optional metadata; records stay untouched."""
+                while _wire_bytes(_compact_json(out)) > limit_bytes:
+                    removed = False
+                    for key in (
+                        "diagnostics_hint", "source_summary", "diagnostics_omitted",
+                        "cv_used", "response_policy", "cv_pinning", "active_profile",
+                        "unique_jobs_by_channel", "coverage_summary", "source_coverage",
+                        "provider_reports", "coverage", "hints", "detail_hint",
+                        "next_page", "diagnostics_compacted",
+                    ):
+                        if key in out:
+                            out.pop(key, None)
+                            removed = True
+                            break
+                    if not removed:
+                        break
+                    _render(visible_now, cut_now)
+
             def _attach_compact_diag(visible_now: list[dict[str, Any]], cut_now: bool) -> None:
                 """Add diagnostics only after useful records are chosen; records win."""
-                if not compact:
-                    _render(visible_now, cut_now)
-                    return
-                existing_omitted = bool(out.get("diagnostics_omitted"))
-                if compact_diag and not existing_omitted:
-                    omitted = False
-                    for key in (
-                        "source_coverage", "coverage_summary", "unique_jobs_by_channel",
-                        "cv_pinning", "active_profile", "response_policy", "cv_used",
-                    ):
-                        val = compact_diag.get(key)
-                        if val in (None, {}, []):
-                            continue
-                        out[key] = val
-                        if _render(visible_now, cut_now) > COMPACT_PAGE_BYTES:
-                            out.pop(key, None)
-                            omitted = True
-                    cs = compact_diag.get("coverage_summary") or {}
-                    if "coverage_summary" not in out and isinstance(cs, dict) and cs.get("status_counts"):
-                        out["source_summary"] = {"status_counts": cs.get("status_counts")}
-                        if _render(visible_now, cut_now) > COMPACT_PAGE_BYTES:
-                            out.pop("source_summary", None)
-                    if omitted:
-                        out["diagnostics_omitted"] = True
-                        out["diagnostics_hint"] = (
-                            "call search_jobs(..., include_details=true) or compact=false "
-                            "for full source diagnostics"
-                        )
+                omitted = False
+                for key in (
+                    "cv_pinning", "cv_used", "active_profile", "response_policy",
+                    "source_summary", "coverage_summary", "source_coverage",
+                    "unique_jobs_by_channel",
+                ):
+                    val = compact_diag.get(key)
+                    if val in (None, {}, []):
+                        continue
+                    out[key] = val
+                    if _render(visible_now, cut_now) > COMPACT_PAGE_BYTES:
+                        out.pop(key, None)
+                        omitted = True
+                cs = compact_diag.get("coverage_summary") or {}
+                if "coverage_summary" not in out and isinstance(cs, dict) and cs.get("status_counts"):
+                    out["source_summary"] = {"status_counts": cs.get("status_counts")}
+                    if _render(visible_now, cut_now) > COMPACT_PAGE_BYTES:
+                        out.pop("source_summary", None)
+                if omitted:
+                    out["diagnostics_omitted"] = True
+                    out["diagnostics_hint"] = (
+                        "call search_jobs(..., include_details=true) or compact=false "
+                        "for source diagnostics"
+                    )
                 _render(visible_now, cut_now)
                 if _wire_bytes(_compact_json(out)) > COMPACT_PAGE_BYTES:
-                    out.pop("diagnostics_hint", None)
-                    _render(visible_now, cut_now)
+                    _shrink_optional(visible_now, cut_now)
+
+            def _attach_noncompact_diag(visible_now: list[dict[str, Any]], cut_now: bool) -> None:
+                """include_details/verbose diagnostics never displace job records."""
+                omitted = False
+                compacted: list[str] = []
+                for key in (
+                    "coverage_summary", "unique_jobs_by_channel", "source_coverage",
+                    "provider_reports", "coverage",
+                ):
+                    full_val = full_diag.get(key)
+                    if full_val in (None, {}, []):
+                        continue
+                    out[key] = full_val
+                    if _render(visible_now, cut_now) <= RESULT_BUDGET_BYTES:
+                        continue
+                    fb = compact_diag_fallback.get(key)
+                    if fb not in (None, {}, []) and fb != full_val:
+                        out[key] = fb
+                        if _render(visible_now, cut_now) <= RESULT_BUDGET_BYTES:
+                            compacted.append(key)
+                            continue
+                    if key in ("coverage", "source_coverage", "provider_reports"):
+                        out[key] = []
+                    else:
+                        out.pop(key, None)
+                    omitted = True
+                if compacted:
+                    out["diagnostics_compacted"] = compacted
+                if omitted:
+                    out["diagnostics_omitted"] = True
+                    out["diagnostics_hint"] = (
+                        "Full source diagnostics exceeded the response budget and were trimmed; "
+                        "job records are complete. Use get_job/fetch_job_description for full detail."
+                    )
+                _render(visible_now, cut_now)
+                if _wire_bytes(_compact_json(out)) > RESULT_BUDGET_BYTES:
+                    _shrink_optional(visible_now, cut_now)
 
             if not rows:
                 if page_total == 0 and offset == 0:
@@ -2095,15 +2278,13 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     )
                 else:
                     out["note"] = "end of results"
+                out["has_more"] = False
+                out["next_offset"] = None
+                out["next_cursor"] = None
                 if compact:
                     _attach_compact_diag([], False)
-                    return out
-                _finish_budgeted(
-                    out, trimmed=False, details=True,
-                    page={"returned": 0, "total": page_total, "searchTotal": overall_total,
-                          "offset": offset, "hasMore": False, "scope": scope},
-                    limit_bytes=RESULT_BUDGET_BYTES,
-                )
+                else:
+                    _attach_noncompact_diag([], False)
                 return out
 
             src_map = await db.sources_for_hashes(conn, [r["content_hash"] for r in rows])
@@ -2133,6 +2314,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 records = [_compact_search_record(b) for b in briefs]
                 visible: list[dict[str, Any]] = []
                 cut_by_budget = False
+                overflow = False
                 for rec in records:
                     trial = visible + [rec]
                     wire = _render(trial, False)
@@ -2150,12 +2332,24 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         minimal["title"] = _clip_text(minimal.get("title"), 80)
                         minimal["rationale"] = _clip_text(minimal.get("rationale"), 120)
                         wire = _render([minimal], True)
+                        if wire > COMPACT_PAGE_BYTES:
+                            _shrink_optional([minimal], True)
+                            wire = _render([minimal], True)
                         if wire <= COMPACT_PAGE_BYTES:
                             visible = [minimal]
+                            out["records_compacted"] = 1
+                        else:
+                            overflow = True
                         cut_by_budget = True
                     else:
                         cut_by_budget = True
                     break
+                if overflow:
+                    rec0 = records[0] if records else {}
+                    return _overflow_page(
+                        str(rec0.get("job_id") or rec0.get("id") or "") or None,
+                        "Even the minimal compact record exceeds the page byte budget",
+                    )
                 if len(visible) < len(records):
                     cut_by_budget = True
                 _attach_compact_diag(visible, cut_by_budget)
@@ -2163,6 +2357,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
             visible: list[dict[str, Any]] = []
             cut_by_budget = False
+            overflow = False
+            compacted_record = False
             for brief in briefs:
                 trial = visible + [brief]
                 wire = _render(trial, False)
@@ -2170,24 +2366,39 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     visible = trial
                     continue
                 if not visible:
-                    compacted_brief = _compact_brief(trial[0], 120)
+                    compacted_brief = _compact_search_record(brief)
                     wire2 = _render([compacted_brief], True)
+                    if wire2 > RESULT_BUDGET_BYTES:
+                        _shrink_optional([compacted_brief], True)
+                        wire2 = _render([compacted_brief], True)
                     if wire2 <= RESULT_BUDGET_BYTES:
                         visible = [compacted_brief]
+                        compacted_record = True
+                        out["records_compacted"] = 1
+                        out["detail_hint"] = (
+                            "Detailed record did not fit the page budget; a compact record with its "
+                            "job_id/url is returned. Use get_job(include_description=true) or "
+                            "fetch_job_description for the full description."
+                        )
+                    else:
+                        overflow = True
                     cut_by_budget = True
                     break
                 cut_by_budget = True
                 break
+            if overflow:
+                rec0 = briefs[0] if briefs else {}
+                return _overflow_page(
+                    str(rec0.get("job_id") or "") or None,
+                    "Even the minimal compact record exceeds the page byte budget",
+                )
             if len(visible) < len(briefs):
                 cut_by_budget = True
-            final_wire = _render(visible, cut_by_budget)
-            while final_wire > RESULT_BUDGET_BYTES and visible:
-                compacted = _compact_brief(visible[0], 40)
-                if compacted == visible[0]:
-                    break
-                visible = [compacted]
-                cut_by_budget = True
-                final_wire = _render(visible, cut_by_budget)
+            if compacted_record:
+                # The detail hint consumes a little budget; keep the record even if
+                # optional hints have to be dropped.
+                _render(visible, cut_by_budget)
+            _attach_noncompact_diag(visible, cut_by_budget)
             return out
 
     @mcp.tool()
@@ -2242,10 +2453,18 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         order_snapshot: list[str] | None = None
         snapshot_id: str | None = None
         if cursor_data:
+            cur_search_id = cursor_data.get("search_id") if isinstance(cursor_data.get("search_id"), str) else None
+            if search_id and cur_search_id and search_id != cur_search_id:
+                return _error_payload(
+                    "incompatible_cursor",
+                    f"cursor belongs to search_id {cur_search_id}, not {search_id}",
+                    next_action="use the cursor alone, or restart pagination for the requested search_id without cursor",
+                    retryable=False,
+                )
             if isinstance(cursor_data.get("compact"), bool):
                 compact = bool(cursor_data["compact"])
-            if search_id is None and isinstance(cursor_data.get("search_id"), str):
-                search_id = cursor_data["search_id"]
+            if search_id is None and cur_search_id:
+                search_id = cur_search_id
             if isinstance(cursor_data.get("offset"), int) and cursor_data["offset"] >= 0:
                 offset = cursor_data["offset"]
             if isinstance(cursor_data.get("order"), list):
@@ -2449,20 +2668,89 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 if hist:
                     job["history"] = _compact_history(hist)
                 out_jobs.append(job)
-        metadata = {
-            "profile": response_policy["profile"],
-            "context_window": context_window,
-            "max_jobs": max_jobs,
-            "requested_jobs": len(job_ids),
-            "returned_jobs": len(out_jobs),
-            "remaining_job_ids": job_ids[max_jobs:],
-        }
-        if len(out_jobs) > 1:
-            return {"response_policy": metadata, "jobs": out_jobs}
-        if not out_jobs:
-            return {"response_policy": metadata, "jobs": []}
-        out_jobs[0]["response_policy"] = metadata
-        return out_jobs[0]
+        requested_ids = [str(j) for j in job_ids]
+        deferred_ids = requested_ids[max_jobs:]
+        selected: list[dict[str, Any]] = []
+        remaining_ids: list[str] = list(deferred_ids)
+        budget_cut = False
+
+        def _job_key(entry: dict[str, Any]) -> str:
+            return str(entry.get("id") or entry.get("job_id") or "")
+
+        def _compose(
+            jobs_now: list[dict[str, Any]],
+            remaining_now: list[str],
+            cut_now: bool,
+        ) -> dict[str, Any]:
+            metadata = {
+                "profile": response_policy["profile"],
+                "context_window": context_window,
+                "max_jobs": max_jobs,
+                "requested_jobs": len(requested_ids),
+                "returned_jobs": len(jobs_now),
+                "remaining_job_ids": remaining_now,
+                "has_more": bool(remaining_now),
+                "page_limited_by_budget": bool(cut_now),
+                "next_action": (
+                    "call get_job(job_ids=remaining_job_ids, include_description=...) for the rest"
+                    if remaining_now else None
+                ),
+            }
+            if len(jobs_now) > 1:
+                return {"response_policy": metadata, "jobs": jobs_now}
+            if not jobs_now:
+                return {"response_policy": metadata, "jobs": []}
+            single = dict(jobs_now[0])
+            single["response_policy"] = metadata
+            return single
+
+        for idx, job in enumerate(out_jobs):
+            later_ids = [k for k in (_job_key(x) for x in out_jobs[idx + 1:]) if k]
+            rem_now = later_ids + deferred_ids
+            trial = selected + [job]
+            trial_payload = _compose(trial, rem_now, budget_cut)
+            if _wire_bytes(_compact_json(trial_payload)) <= _RESULT_TARGET_BYTES:
+                selected = trial
+                remaining_ids = rem_now
+                continue
+            budget_cut = True
+            if selected:
+                remaining_ids = [k for k in (_job_key(x) for x in out_jobs[idx:]) if k] + deferred_ids
+                break
+            # First job alone exceeds the budget: keep the record with a bounded
+            # description excerpt and point to the full stored data.
+            desc_full = str(job.get("description") or "")
+            fitted = None
+            for keep in (6000, 4000, 2500, 1500, 800, 400, 0):
+                cand = dict(job)
+                if len(desc_full) > keep:
+                    cand["description"] = desc_full[:keep] + ("…" if keep else "")
+                    cand["description_truncated"] = True
+                    cand["full_description_available"] = True
+                cand_payload = _compose([cand], rem_now, True)
+                if _wire_bytes(_compact_json(cand_payload)) <= RESULT_BUDGET_BYTES:
+                    fitted = cand
+                    break
+            if fitted is None:
+                minimal = {
+                    k: job.get(k) for k in (
+                        "id", "title", "company", "location_text", "url", "apply_url",
+                        "source", "work_mode", "requirements_status", "salary_raw",
+                        "first_seen", "last_seen",
+                    )
+                }
+                minimal["description"] = desc_full[:400] + ("…" if len(desc_full) > 400 else "")
+                minimal["description_truncated"] = len(desc_full) > 400
+                minimal["full_description_available"] = True
+                fitted = minimal
+            selected = [fitted]
+            remaining_ids = rem_now
+            break
+        else:
+            remaining_ids = deferred_ids
+
+        payload = _compose(selected, remaining_ids, budget_cut)
+        return _budgeted_result(payload, trimmed=budget_cut, details=True)
 
     @mcp.tool()
     async def manage_blocklist(
@@ -2610,6 +2898,13 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 wm = geo_mod.classify_work_mode(job.get("title"), final_desc)
                 office_days = geo_mod.extract_office_days(final_desc)
                 expenses = geo_mod.has_paid_expenses(final_desc)
+                prev_attempts = int(extra.get("description_fetch_attempts") or 0)
+                if is_stub or kept_old:
+                    extra["description_fetch_attempts"] = prev_attempts + 1
+                    extra["last_description_fetch_error"] = "stub/cookie/empty page"
+                else:
+                    extra["description_fetch_attempts"] = 0
+                    extra.pop("last_description_fetch_error", None)
                 extra.update({
                     "requirements_status": match["status"],
                     "requirements_unmet": [r["value"] for r in match["unmet"]],
@@ -2638,6 +2933,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "description_preview": final_desc[:400],
                 "kept_previous_description": kept_old,
                 "jd_is_stub": is_stub,
+                "description_fetch_attempts": extra.get("description_fetch_attempts"),
                 "requirements_status": match["status"],
                 "requirements_unmet": [r["value"] for r in match["unmet"]],
                 "posted_by": pb,
@@ -2649,6 +2945,27 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "closed_checked_at": checked_at,
                 "cv_used": cv_pick,
             }
+
+        async def _bump_fetch_attempt(jid: str, reason: str) -> None:
+            try:
+                async with db.connect(settings.db_path) as bconn:
+                    cur_b = await bconn.execute("SELECT extra FROM jobs WHERE id=?", (jid,))
+                    rb = await cur_b.fetchone()
+                    ex_b = {}
+                    if rb and rb["extra"]:
+                        try:
+                            ex_b = json.loads(rb["extra"] or "{}")
+                        except (TypeError, ValueError):
+                            ex_b = {}
+                    ex_b["description_fetch_attempts"] = int(ex_b.get("description_fetch_attempts") or 0) + 1
+                    ex_b["last_description_fetch_error"] = reason[:120]
+                    await bconn.execute(
+                        "UPDATE jobs SET extra=? WHERE id=?",
+                        (json.dumps(ex_b, ensure_ascii=False), jid),
+                    )
+                    await bconn.commit()
+            except Exception:  # noqa: BLE001 - attempt accounting must never break the batch
+                pass
 
         for idx, job in enumerate(jobs):
             elapsed = time.monotonic() - batch_start
@@ -2676,6 +2993,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 eval_res = await asyncio.wait_for(_do_fetch(), timeout=timeout_s)
             except asyncio.TimeoutError:
                 retryable_ids.append(job["id"])
+                await _bump_fetch_attempt(job["id"], f"timeout after {timeout_s:.1f}s")
                 results.append({
                     "job_id": job["id"], "ok": False, "status": "timeout",
                     "error": {
@@ -2689,6 +3007,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 continue
             except Exception as exc:  # noqa: BLE001 - one item never blanks the batch
                 retryable_ids.append(job["id"])
+                await _bump_fetch_attempt(job["id"], f"{type(exc).__name__}: {str(exc)[:100]}")
                 results.append({
                     "job_id": job["id"], "ok": False, "status": "error",
                     "error": {
@@ -2922,11 +3241,17 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "discovered_via": extra.get("discovered_via"),
                     "canonical_url_key": extra.get("canonical_url_key"),
                 })
+            # History enrichment is only needed for the records returned on this
+            # page (not for all 500 candidates scanned by the query).
+            candidate_page = filtered[offset:offset + limit]
             try:
-                list_hist = await db.history_summaries(conn, list(hist_input.values()))
+                list_hist = await db.history_summaries(
+                    conn,
+                    [hist_input[it["job_id"]] for it in candidate_page if it["job_id"] in hist_input],
+                )
             except Exception:  # noqa: BLE001
                 list_hist = {}
-            for item in filtered:
+            for item in candidate_page:
                 h = list_hist.get(item["job_id"])
                 if h:
                     item["app_status"] = h.get("application_status") or item.get("app_status")
@@ -2935,7 +3260,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     item["possible_matches_count"] = h.get("possible_count", 0)
             if compact:
                 total = len(filtered)
-                candidates = [_compact_stored_record(item) for item in filtered[offset:offset + limit]]
+                candidates = [_compact_stored_record(item) for item in candidate_page]
                 out: dict[str, Any] = {
                     "jobs": [],
                     "count": 0,
@@ -2957,6 +3282,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
                 def _render_stored(visible_jobs: list[dict[str, Any]], cut: bool) -> int:
                     next_off = offset + len(visible_jobs) if offset + len(visible_jobs) < total else None
+                    if not visible_jobs and next_off == offset:
+                        next_off = (offset + 1) if (out.get("page_error") and offset + 1 < total) else None
                     out["jobs"] = visible_jobs
                     out["count"] = len(visible_jobs)
                     out["returned"] = len(visible_jobs)
@@ -2981,8 +3308,19 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     )
                     return wire
 
+                def _shrink_stored_optional(visible_now: list[dict[str, Any]], cut_now: bool) -> None:
+                    while _wire_bytes(_compact_json(out)) > COMPACT_PAGE_BYTES:
+                        for key in ("diagnostics_hint", "detail_hint", "diagnostics_omitted"):
+                            if key in out:
+                                out.pop(key, None)
+                                break
+                        else:
+                            break
+                        _render_stored(visible_now, cut_now)
+
                 visible_jobs: list[dict[str, Any]] = []
                 cut = False
+                overflow = False
                 for rec in candidates:
                     trial = visible_jobs + [rec]
                     wire = _render_stored(trial, False)
@@ -3000,17 +3338,53 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         minimal["rationale"] = _clip_text(minimal.get("rationale"), 120)
                         wire = _render_stored([minimal], True)
                         if wire > COMPACT_PAGE_BYTES:
-                            out.pop("detail_hint", None)
+                            _shrink_stored_optional([minimal], True)
                             wire = _render_stored([minimal], True)
                         if wire <= COMPACT_PAGE_BYTES:
                             visible_jobs = [minimal]
+                            out["records_compacted"] = 1
+                        else:
+                            overflow = True
                     cut = True
                     break
+                if overflow:
+                    rec0 = candidates[0] if candidates else {}
+                    skipped_id = str(rec0.get("job_id") or rec0.get("id") or "") or None
+                    next_off = offset + 1 if offset + 1 < total else None
+                    out["jobs"] = []
+                    out["count"] = 0
+                    out["returned"] = 0
+                    out["has_more"] = next_off is not None
+                    out["next_offset"] = next_off
+                    out["next_cursor"] = (
+                        _encode_cursor({
+                            "offset": next_off, "compact": True,
+                            "limit": limit, **cursor_scope,
+                        })
+                        if next_off is not None else None
+                    )
+                    out["page_limited_by_budget"] = True
+                    out["page_error"] = {
+                        "code": "page_budget_exceeded",
+                        "message": "Even the minimal stored-job record exceeds the page byte budget",
+                        "job_id": skipped_id,
+                        "next_action": (
+                            "call get_job(job_ids=[job_id], include_description=true) for this "
+                            "vacancy and continue with next_cursor/next_offset"
+                        ),
+                    }
+                    out["skipped_job_ids"] = [skipped_id] if skipped_id else []
+                    for key in ("detail_hint", "diagnostics_hint", "diagnostics_omitted"):
+                        out.pop(key, None)
+                        _render_stored([], True)
+                        if _wire_bytes(_compact_json(out)) <= COMPACT_PAGE_BYTES:
+                            break
+                    _render_stored([], True)
+                    return _budgeted_result(out)
                 if len(visible_jobs) < len(candidates):
                     cut = True
                 _render_stored(visible_jobs, cut)
                 return _budgeted_result(out)
-            candidate_page = filtered[offset:offset + limit]
             page, cut_by_budget = _fit_items(candidate_page)
             next_offset = offset + len(page) if offset + len(page) < len(filtered) else None
             return {
@@ -3116,6 +3490,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 source=obs.source, source_job_id=obs.source_job_id,
                 url=obs.url, title=obs.title, description=obs.description,
             )
+            if obs.requisition_id and not ext_id.get("requisition_id"):
+                ext_id["requisition_id"] = obs.requisition_id.strip().lower()
             salary_source = obs.salary_source
             if salary_source is None and obs.salary_raw:
                 raw_sal_low = obs.salary_raw.strip().lower()
@@ -3138,6 +3514,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 extra_obs["observed_at_future_ignored"] = True
             if salary_source:
                 extra_obs["salary_source"] = salary_source
+            if obs.requisition_id:
+                extra_obs["requisition_id"] = obs.requisition_id.strip()
             if obs.work_mode:
                 extra_obs["work_mode"] = obs.work_mode
                 extra_obs["work_mode_source"] = "observed_payload"
@@ -3169,27 +3547,75 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             page_limit = max(1, min(int(limit), 100)) if limit is not None else (20 if compact else max(1, total_errors))
             if compact:
                 compact_errors = [_compact_observation_record(it, None, None) for it in errors]
-                page = compact_errors[offset_eff: offset_eff + page_limit]
-                next_off = offset_eff + len(page) if offset_eff + len(page) < total_errors else None
+                candidates = compact_errors[offset_eff: offset_eff + page_limit]
                 out: dict[str, Any] = {
                     "stored": 0,
                     "invalid": len(errors),
                     "duplicates_merged": 0,
                     "search_id": search_id,
-                    "items": page,
+                    "items": [],
                     "items_total": total_errors,
-                    "items_returned": len(page),
-                    "items_truncated": next_off is not None,
+                    "items_returned": 0,
+                    "items_truncated": False,
                     "total": total_errors,
                     "offset": offset_eff,
                     "limit": page_limit,
-                    "has_more": next_off is not None,
-                    "next_offset": next_off,
-                    "has_more_items": next_off is not None,
+                    "has_more": False,
+                    "next_offset": None,
+                    "has_more_items": False,
                     "truncated": False,
                     "compact": True,
+                    "page_limited_by_budget": False,
                 }
-                return _budgeted_result(out, limit_bytes=COMPACT_PAGE_BYTES)
+
+                def _render_invalid(visible: list[dict[str, Any]], cut: bool) -> int:
+                    next_off = offset_eff + len(visible) if offset_eff + len(visible) < total_errors else None
+                    if not visible and next_off == offset_eff:
+                        next_off = None
+                    out["items"] = visible
+                    out["items_returned"] = len(visible)
+                    out["items_truncated"] = bool(cut or next_off is not None)
+                    out["has_more"] = next_off is not None
+                    out["next_offset"] = next_off
+                    out["has_more_items"] = next_off is not None
+                    out["page_limited_by_budget"] = bool(cut)
+                    _, wire = _finish_budgeted(
+                        out, trimmed=bool(cut),
+                        omitted=["items_after_page_budget"] if cut else None,
+                        details=True,
+                        page={"returned": len(visible), "total": total_errors,
+                              "offset": offset_eff, "hasMore": next_off is not None},
+                        limit_bytes=COMPACT_PAGE_BYTES,
+                    )
+                    return wire
+
+                visible: list[dict[str, Any]] = []
+                cut = False
+                for rec in candidates:
+                    trial = visible + [rec]
+                    if _render_invalid(trial, False) <= COMPACT_PAGE_BYTES:
+                        visible = trial
+                        continue
+                    if not visible:
+                        next_off = offset_eff + 1 if offset_eff + 1 < total_errors else None
+                        out["page_error"] = {
+                            "code": "page_budget_exceeded",
+                            "message": "Even the minimal invalid-observation record exceeds the page byte budget",
+                            "index": rec.get("index"),
+                            "next_action": "continue with next_offset/offset",
+                        }
+                        out["has_more"] = next_off is not None
+                        out["next_offset"] = next_off
+                        out["next_cursor"] = None
+                        out["page_limited_by_budget"] = True
+                        _render_invalid([], True)
+                        return _budgeted_result(out)
+                    cut = True
+                    break
+                if len(visible) < len(candidates):
+                    cut = True
+                _render_invalid(visible, cut)
+                return _budgeted_result(out)
             page = errors[offset_eff: offset_eff + page_limit] if (limit is not None or offset_eff) else errors
             return {
                 "stored": 0,
@@ -3394,6 +3820,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     offset_eff + len(visible_items)
                     if offset_eff + len(visible_items) < total_items else None
                 )
+                if not visible_items and next_off == offset_eff:
+                    next_off = (
+                        (offset_eff + 1)
+                        if (out.get("page_error") and offset_eff + 1 < total_items) else None
+                    )
                 out["items"] = visible_items
                 out["items_returned"] = len(visible_items)
                 out["items_truncated"] = bool(cut)
@@ -3416,6 +3847,22 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 )
                 return wire
 
+            def _shrink_obs_optional(visible_now: list[dict[str, Any]], cut_now: bool) -> None:
+                while _wire_bytes(_compact_json(out)) > COMPACT_PAGE_BYTES:
+                    removed = False
+                    for key in (
+                        "diagnostics_hint", "source_summary", "diagnostics_omitted",
+                        "source_statuses", "source_coverage", "coverage_summary",
+                        "unique_jobs_by_channel", "detail_hint",
+                    ):
+                        if key in out:
+                            out.pop(key, None)
+                            removed = True
+                            break
+                    if not removed:
+                        break
+                    _render_obs(visible_now, cut_now)
+
             def _attach_obs_diag(visible_now: list[dict[str, Any]], cut_now: bool) -> None:
                 omitted = False
                 for key in (
@@ -3437,11 +3884,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     )
                 _render_obs(visible_now, cut_now)
                 if _wire_bytes(_compact_json(out)) > COMPACT_PAGE_BYTES:
-                    out.pop("diagnostics_hint", None)
-                    _render_obs(visible_now, cut_now)
+                    _shrink_obs_optional(visible_now, cut_now)
 
             visible_items: list[dict[str, Any]] = []
             cut_by_budget = False
+            overflow = False
             for rec in candidates:
                 trial = visible_items + [rec]
                 wire = _render_obs(trial, False)
@@ -3459,12 +3906,42 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     minimal["rationale"] = _clip_text(minimal.get("rationale"), 120)
                     wire = _render_obs([minimal], True)
                     if wire > COMPACT_PAGE_BYTES:
-                        out.pop("detail_hint", None)
+                        _shrink_obs_optional([minimal], True)
                         wire = _render_obs([minimal], True)
                     if wire <= COMPACT_PAGE_BYTES:
                         visible_items = [minimal]
+                        out["records_compacted"] = 1
+                    else:
+                        overflow = True
                 cut_by_budget = True
                 break
+            if overflow:
+                rec0 = candidates[0] if candidates else {}
+                skipped_id = str(rec0.get("job_id") or rec0.get("id") or "") or None
+                next_off = offset_eff + 1 if offset_eff + 1 < total_items else None
+                out["items"] = []
+                out["items_returned"] = 0
+                out["has_more"] = next_off is not None
+                out["next_offset"] = next_off
+                out["has_more_items"] = next_off is not None
+                out["page_limited_by_budget"] = True
+                out["page_error"] = {
+                    "code": "page_budget_exceeded",
+                    "message": "Even the minimal observation record exceeds the page byte budget",
+                    "job_id": skipped_id,
+                    "next_action": (
+                        "call get_job(job_ids=[job_id]) for this vacancy and continue with "
+                        "next_offset/offset"
+                    ),
+                }
+                out["skipped_job_ids"] = [skipped_id] if skipped_id else []
+                for key in ("detail_hint", "diagnostics_hint", "diagnostics_omitted"):
+                    out.pop(key, None)
+                    _render_obs([], True)
+                    if _wire_bytes(_compact_json(out)) <= COMPACT_PAGE_BYTES:
+                        break
+                _render_obs([], True)
+                return _budgeted_result(out)
             if len(visible_items) < len(candidates):
                 cut_by_budget = True
             _attach_obs_diag(visible_items, cut_by_budget)
@@ -4514,6 +4991,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "potential_match": m.get("potential_match"),
                     "match_status": m.get("match_status"),
                     "opportunity_value": c.get("opportunity_value"),
+                    "opportunity_confirmed": c.get("opportunity_confirmed", c.get("opportunity_value")),
+                    "opportunity_potential": c.get("opportunity_potential"),
+                    "opportunity_confidence": c.get("opportunity_confidence"),
+                    "practical_group": c.get("practical_group"),
+                    "practical_group_reason": c.get("practical_group_reason"),
                     "match_confidence": c.get("match_confidence"),
                     "match_category": c.get("match_category"),
                     "recommendation_tier": c.get("recommendation_tier"),
@@ -4584,7 +5066,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "Strategic 80-89 only with Opportunity Value >= threshold, compensable gaps and acceptable confidence."
                 ),
                 "evidence_validation": True,
-                "match_engine_version": "evidence-match-v0.5.4",
+                "match_engine_version": "evidence-match-v0.5.5",
             }
             cv_info = {
                 "cv_id": chosen_cv_id, "filename": cv_filename,
@@ -4601,6 +5083,27 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         "group": gname,
                         "gates": {g.get("gate"): g.get("status") for g in (card.get("gates") or [])},
                     })
+            practical_groups: dict[str, list[dict[str, Any]]] = {
+                "recommended": [], "promising_verification_required": [], "not_recommended": [],
+            }
+            for gname in ("suitable_now", "needs_clarification", "excluded"):
+                for card in groups.get(gname) or []:
+                    pg = str(card.get("practical_group") or "not_recommended")
+                    practical_groups.setdefault(pg, []).append({
+                        "job_id": card.get("job_id"),
+                        "title": card.get("title"),
+                        "company": card.get("company"),
+                        "location": card.get("location_text"),
+                        "url": card.get("url"),
+                        "candidate_match": card.get("candidate_match"),
+                        "opportunity_confirmed": card.get("opportunity_confirmed", card.get("opportunity_value")),
+                        "opportunity_potential": card.get("opportunity_potential"),
+                        "opportunity_confidence": card.get("opportunity_confidence"),
+                        "match_category": card.get("match_category"),
+                        "recommended": card.get("recommended"),
+                        "reason": _clip_text(card.get("practical_group_reason"), 240),
+                    })
+            practical_group_counts = {k: len(v) for k, v in practical_groups.items()}
             snapshot: dict[str, Any] = {
                 "search_id": search_id,
                 "cv": cv_info,
@@ -4625,6 +5128,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "errors": errors,
                 "counts": counts,
                 "groups": groups,
+                "practical_groups": practical_groups,
+                "practical_group_counts": practical_group_counts,
                 "recommendations": recommendations_summary,
                 "priority_clarification": priority_clarification,
                 "assessment_validation": {
@@ -4671,6 +5176,69 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 flat.append((gname, card))
         total = len(flat)
 
+        limit_bytes = COMPACT_PAGE_BYTES if compact else RESULT_BUDGET_BYTES
+
+        def _overflow_eval(compact_mode: bool, record_id: str | None) -> dict[str, Any]:
+            """Explicit diagnostic page when even a minimal card cannot fit."""
+            nxt = offset + 1 if offset + 1 < total else None
+            payload: dict[str, Any] = {
+                "search_id": snapshot.get("search_id"),
+                "cv": snapshot.get("cv"),
+                "constraints_used": snapshot.get("constraints_used") or {},
+                "evaluated": snapshot.get("evaluated", total),
+                "total": total,
+                "total_cards": total,
+                "returned": 0,
+                "offset": offset,
+                "limit": page_limit if page_limit is not None else (12 if compact_mode else None),
+                "has_more": nxt is not None,
+                "next_offset": nxt,
+                "next_cursor": (
+                    _encode_cursor({
+                        "evaluation_id": snap_id, "offset": nxt,
+                        "compact": bool(compact_mode),
+                        **({"limit": page_limit} if page_limit is not None else {}),
+                    })
+                    if nxt is not None and snap_id else None
+                ),
+                "compact": bool(compact_mode),
+                "evaluationRun": {"id": snap_id, "reused": bool(reused)},
+                "groups": {"suitable_now": [], "needs_clarification": [], "excluded": []},
+                "page_limited_by_budget": True,
+                "details_available": True,
+                "page_error": {
+                    "code": "page_budget_exceeded",
+                    "message": "Even a minimal evaluation card exceeds the page byte budget",
+                    "job_id": record_id,
+                    "next_action": (
+                        "call get_job(job_ids=[job_id], include_description=true) for this "
+                        "vacancy and continue with next_cursor/next_offset"
+                    ),
+                },
+                "skipped_job_ids": [record_id] if record_id else [],
+            }
+            for key in (
+                "rules", "verdicts", "priority_clarification", "recommendations",
+                "assessment_validation", "coverage_summary", "source_coverage",
+                "unique_jobs_by_channel", "constraints_split", "evaluated_job_ids",
+                "match_thresholds", "recommendation_counts", "counts", "errors",
+                "detail_hint", "diagnostics_hint", "diagnostics_omitted",
+            ):
+                payload.pop(key, None)
+                _finish_budgeted(
+                    payload, trimmed=True, omitted=["page_budget_exceeded"], details=True,
+                    page={"returned": 0, "total": total, "offset": offset, "hasMore": nxt is not None},
+                    limit_bytes=limit_bytes,
+                )
+                if _wire_bytes(_compact_json(payload)) <= limit_bytes:
+                    break
+            _finish_budgeted(
+                payload, trimmed=True, omitted=["page_budget_exceeded"], details=True,
+                page={"returned": 0, "total": total, "offset": offset, "hasMore": nxt is not None},
+                limit_bytes=limit_bytes,
+            )
+            return payload
+
         if compact:
             page_limit = max(1, min(int(page_limit or 12), 20))
             out: dict[str, Any] = {
@@ -4697,6 +5265,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "compact": True,
                 "evaluationRun": {"id": snap_id, "reused": bool(reused)},
                 "groups": {"suitable_now": [], "needs_clarification": [], "excluded": []},
+                "practical_group_counts": snapshot.get("practical_group_counts") or {},
                 "recommendations": [],
                 "recommendation_counts": snapshot.get("recommendation_counts") or {},
                 "match_thresholds": snapshot.get("match_thresholds") or {},
@@ -4729,6 +5298,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 for gname, rec in visible_records:
                     page_groups[gname].append(rec)
                 nxt = offset + len(visible_records) if offset + len(visible_records) < total else None
+                if not visible_records and nxt == offset:
+                    nxt = None
                 out["groups"] = page_groups
                 out["returned"] = len(visible_records)
                 out["has_more"] = nxt is not None
@@ -4772,6 +5343,27 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 )
                 return wire
 
+            def _shrink_eval_optional(
+                visible_records: list[tuple[str, dict[str, Any]]], cut: bool,
+                render_fn: Any, limit: int,
+            ) -> None:
+                while _wire_bytes(_compact_json(out)) > limit:
+                    removed = False
+                    for key in (
+                        "diagnostics_hint", "source_summary", "diagnostics_omitted",
+                        "diagnostics_compacted", "truncated_job_ids", "assessment_validation",
+                        "unique_jobs_by_channel", "coverage_summary", "source_coverage",
+                        "detail_hint", "recommendation_counts", "match_thresholds",
+                        "constraints_used", "counts",
+                    ):
+                        if key in out:
+                            out.pop(key, None)
+                            removed = True
+                            break
+                    if not removed:
+                        break
+                    render_fn(visible_records, cut)
+
             def _attach_eval_diag(visible_records: list[tuple[str, dict[str, Any]]], cut: bool) -> None:
                 omitted = False
                 for key in (
@@ -4793,11 +5385,13 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     )
                 _render_compact(visible_records, cut)
                 if _wire_bytes(_compact_json(out)) > COMPACT_PAGE_BYTES:
-                    out.pop("diagnostics_hint", None)
-                    _render_compact(visible_records, cut)
+                    _shrink_eval_optional(visible_records, cut, _render_compact, COMPACT_PAGE_BYTES)
 
             if total == 0 or offset >= total:
                 out["note"] = "no evaluation cards at this offset" if total else "no jobs evaluated"
+                out["has_more"] = False
+                out["next_offset"] = None
+                out["next_cursor"] = None
                 _attach_eval_diag([], False)
                 return out
 
@@ -4807,6 +5401,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             ]
             visible_records: list[tuple[str, dict[str, Any]]] = []
             cut = False
+            overflow = False
             for item in records:
                 trial = visible_records + [item]
                 wire = _render_compact(trial, False)
@@ -4824,10 +5419,19 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     }
                     minimal["rationale"] = _clip_text(minimal.get("rationale"), 120)
                     wire = _render_compact([(item[0], minimal)], True)
+                    if wire > COMPACT_PAGE_BYTES:
+                        _shrink_eval_optional([(item[0], minimal)], True, _render_compact, COMPACT_PAGE_BYTES)
+                        wire = _render_compact([(item[0], minimal)], True)
                     if wire <= COMPACT_PAGE_BYTES:
                         visible_records = [(item[0], minimal)]
+                        out["records_compacted"] = 1
+                    else:
+                        overflow = True
                 cut = True
                 break
+            if overflow:
+                rec0 = records[0][1] if records else {}
+                return _overflow_eval(True, str(rec0.get("job_id") or rec0.get("id") or "") or None)
             if len(visible_records) < len(records):
                 cut = True
             _attach_eval_diag(visible_records, cut)
@@ -4890,8 +5494,78 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 c["match"] = m
             return c
 
+        eval_diag_full: dict[str, Any] = {
+            "practical_groups": snapshot.get("practical_groups") or {},
+            "recommendations": snapshot.get("recommendations") or [],
+            "priority_clarification": snapshot.get("priority_clarification") or [],
+            "assessment_validation": snapshot.get("assessment_validation") or {},
+            "rules": snapshot.get("rules") or {},
+            "verdicts": snapshot.get("verdicts") or [],
+            "truncated_job_ids": snapshot.get("truncated_job_ids") or [],
+            "constraints_split": snapshot.get("constraints_split") or {},
+            "evaluated_job_ids": snapshot.get("evaluated_job_ids") or [],
+        }
+        if snapshot.get("search_id"):
+            src_cov = snapshot.get("source_coverage") or []
+            eval_diag_full["coverage_summary"] = snapshot.get("coverage_summary")
+            eval_diag_full["source_coverage"] = src_cov if include_details else _compact_source_coverage(src_cov)
+            eval_diag_full["unique_jobs_by_channel"] = snapshot.get("unique_jobs_by_channel")
+        def _compact_recommendation(r: dict[str, Any]) -> dict[str, Any]:
+            out_r: dict[str, Any] = {}
+            keep = (
+                "rank", "job_id", "title", "company", "employer", "location_text",
+                "candidate_match", "candidate_match_exact", "potential_match", "match_status",
+                "opportunity_value", "opportunity_confirmed", "opportunity_potential",
+                "opportunity_confidence", "match_confidence", "match_category",
+                "recommendation_tier", "recommended", "practical_group", "ranking_score",
+                "category", "confidence", "chosen_cv", "cv_id", "reason", "ranking_reason",
+                "matches", "key_confirmed_matches", "missing", "substantive_gaps",
+                "compensable", "compensability", "unknown_conditions", "unknowns",
+                "direct_url", "url", "salary", "salary_source", "semantic_used", "group",
+            )
+            for k in keep:
+                if k not in r:
+                    continue
+                v = r.get(k)
+                if isinstance(v, str) and len(v) > 140:
+                    v = v[:139] + "…"
+                elif isinstance(v, list):
+                    v = v[:2]
+                elif isinstance(v, dict):
+                    v = {kk: vv for kk, vv in list(v.items())[:2]}
+                out_r[k] = v
+            return out_r
+
+        eval_diag_compact: dict[str, Any] = {
+            "practical_groups": {
+                k: [{"job_id": x.get("job_id"), "title": x.get("title"),
+                     "candidate_match": x.get("candidate_match"),
+                     "opportunity_confirmed": x.get("opportunity_confirmed"),
+                     "opportunity_potential": x.get("opportunity_potential"),
+                     "opportunity_confidence": x.get("opportunity_confidence"),
+                     "practical_group": k, "reason": _clip_text(x.get("reason"), 120)}
+                    for x in (v or [])[:8]]
+                for k, v in (snapshot.get("practical_groups") or {}).items()
+            },
+            "recommendations": [
+                _compact_recommendation(r)
+                for r in (snapshot.get("recommendations") or [])[:10]
+            ],
+            "priority_clarification": (snapshot.get("priority_clarification") or [])[:10],
+            "assessment_validation": snapshot.get("assessment_validation") or {},
+            "rules": snapshot.get("rules") or {},
+            "verdicts": (snapshot.get("verdicts") or [])[:20],
+            "truncated_job_ids": (snapshot.get("truncated_job_ids") or [])[:20],
+            "constraints_split": snapshot.get("constraints_split") or {},
+            "evaluated_job_ids": (snapshot.get("evaluated_job_ids") or [])[:30],
+        }
+        if snapshot.get("search_id"):
+            eval_diag_compact["coverage_summary"] = snapshot.get("coverage_summary")
+            eval_diag_compact["source_coverage"] = _lean_source_coverage(snapshot.get("source_coverage") or [])
+            eval_diag_compact["unique_jobs_by_channel"] = snapshot.get("unique_jobs_by_channel")
+
         def _build(snapshot_id_val: str | None) -> dict[str, Any]:
-            out: dict[str, Any] = {
+            return {
                 "search_id": snapshot.get("search_id"),
                 "cv": snapshot.get("cv"),
                 "constraints_used": snapshot.get("constraints_used") or {},
@@ -4900,8 +5574,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "requested": snapshot.get("requested"),
                 "unique_requested": snapshot.get("unique_requested"),
                 "duplicates_removed": snapshot.get("duplicates_removed", 0),
-                "truncated_job_ids": snapshot.get("truncated_job_ids") or [],
-                "errors": snapshot.get("errors") or [],
+                "truncated_job_ids": [],
+                "errors": (snapshot.get("errors") or [])[:10],
                 "counts": snapshot.get("counts") or {},
                 "total": total,
                 "total_cards": total,
@@ -4916,24 +5590,18 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "compact": False,
                 "evaluationRun": {"id": snapshot_id_val, "reused": bool(reused)},
                 "groups": {"suitable_now": [], "needs_clarification": [], "excluded": []},
-                "recommendations": snapshot.get("recommendations") or [],
-                "priority_clarification": snapshot.get("priority_clarification") or [],
+                "practical_groups": {},
+                "practical_group_counts": snapshot.get("practical_group_counts") or {},
+                "recommendations": [],
+                "priority_clarification": [],
                 "recommendation_counts": snapshot.get("recommendation_counts") or {},
                 "match_thresholds": snapshot.get("match_thresholds") or {},
-                "assessment_validation": snapshot.get("assessment_validation") or {},
+                "assessment_validation": {},
                 "verdicts": snapshot.get("verdicts") or [],
-                "rules": snapshot.get("rules") or {},
+                "rules": {},
+                "constraints_split": snapshot.get("constraints_split") or {},
                 "details_available": True,
             }
-            if snapshot.get("search_id"):
-                out["coverage_summary"] = snapshot.get("coverage_summary")
-                src_cov = snapshot.get("source_coverage") or []
-                out["source_coverage"] = src_cov if include_details else _compact_source_coverage(src_cov)
-                out["unique_jobs_by_channel"] = snapshot.get("unique_jobs_by_channel")
-            for extra_key in ("constraints_split", "evaluated_job_ids"):
-                if extra_key in snapshot:
-                    out[extra_key] = snapshot.get(extra_key)
-            return out
 
         out = _build(snap_id)
 
@@ -4944,6 +5612,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             for gname, card in visible:
                 page_groups[gname].append(card)
             nxt = offset + len(visible) if offset + len(visible) < total else None
+            if not visible and nxt == offset:
+                nxt = None
             out["groups"] = page_groups
             out["returned"] = len(visible)
             out["has_more"] = nxt is not None
@@ -4965,16 +5635,83 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             )
             return wire
 
+        def _shrink_eval_full(visible_now: list[tuple[str, dict[str, Any]]], cut_now: bool) -> None:
+            while _wire_bytes(_compact_json(out)) > RESULT_BUDGET_BYTES:
+                removed = False
+                for key in (
+                    "diagnostics_hint", "diagnostics_compacted", "diagnostics_omitted",
+                    "truncated_job_ids", "evaluated_job_ids",
+                    "unique_jobs_by_channel", "source_coverage", "coverage_summary",
+                    "priority_clarification", "assessment_validation",
+                    "rules", "recommendations", "details_available",
+                ):
+                    if key in out:
+                        out.pop(key, None)
+                        removed = True
+                        break
+                if not removed:
+                    break
+                _render(visible_now, cut_now)
+
+        def _attach_eval_full_diag(visible_now: list[tuple[str, dict[str, Any]]], cut_now: bool) -> None:
+            omitted = False
+            compacted: list[str] = []
+            for key in (
+                "recommendations", "priority_clarification", "practical_groups", "rules",
+                "assessment_validation", "coverage_summary",
+                "unique_jobs_by_channel", "source_coverage",
+                "evaluated_job_ids", "truncated_job_ids",
+            ):
+                val = eval_diag_full.get(key)
+                if val in (None, {}, []):
+                    continue
+                out[key] = val
+                if _render(visible_now, cut_now) <= RESULT_BUDGET_BYTES:
+                    continue
+                fb = eval_diag_compact.get(key)
+                if fb not in (None, {}, []) and fb != val:
+                    out[key] = fb
+                    if _render(visible_now, cut_now) <= RESULT_BUDGET_BYTES:
+                        compacted.append(key)
+                        continue
+                if key in (
+                    "recommendations", "priority_clarification", "verdicts",
+                    "evaluated_job_ids", "truncated_job_ids",
+                ):
+                    out[key] = []
+                elif key == "practical_groups":
+                    out[key] = {}
+                elif key == "assessment_validation":
+                    out[key] = {}
+                elif key == "rules":
+                    out[key] = {}
+                else:
+                    out.pop(key, None)
+                omitted = True
+            if compacted:
+                out["diagnostics_compacted"] = compacted
+            if omitted:
+                out["diagnostics_omitted"] = True
+                out["diagnostics_hint"] = (
+                    "Full evaluation diagnostics exceeded the response budget and were trimmed; "
+                    "job cards are complete. Use include_details=true on a smaller page or "
+                    "get_job/fetch_job_description for full detail."
+                )
+            _render(visible_now, cut_now)
+            if _wire_bytes(_compact_json(out)) > RESULT_BUDGET_BYTES:
+                _shrink_eval_full(visible_now, cut_now)
+
         if total == 0 or offset >= total:
             out["note"] = "no evaluation cards at this offset" if total else "no jobs evaluated"
-            _finish_budgeted(
-                out, trimmed=False, details=True,
-                page={"returned": 0, "total": total, "offset": offset, "hasMore": False},
-            )
+            out["has_more"] = False
+            out["next_offset"] = None
+            out["next_cursor"] = None
+            _attach_eval_full_diag([], False)
             return out
 
         visible: list[tuple[str, dict[str, Any]]] = []
         cut = False
+        overflow = False
         for pair in flat[offset:]:
             trial = visible + [pair]
             wire = _render(trial, False)
@@ -4989,12 +5726,34 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     wire2 = _render([(pair[0], card_compact)], True)
                     if wire2 <= RESULT_BUDGET_BYTES:
                         break
+                if wire2 > RESULT_BUDGET_BYTES:
+                    _shrink_eval_full([(pair[0], card_compact)], True)
+                    wire2 = _render([(pair[0], card_compact)], True)
                 if wire2 <= RESULT_BUDGET_BYTES:
                     visible = [(pair[0], card_compact)]
+                    out["records_compacted"] = 1
+                else:
+                    overflow = True
                 cut = True
                 break
+            # Keep more records on the page by compacting the already chosen
+            # cards instead of returning a one-card page.
+            compacted_ok = False
+            for lvl in (1, 2):
+                trial_compact = [(g, _compact_card(c, lvl)) for g, c in trial]
+                if _render(trial_compact, True) <= RESULT_BUDGET_BYTES:
+                    visible = trial_compact
+                    out["records_compacted"] = len(visible)
+                    cut = True
+                    compacted_ok = True
+                    break
+            if compacted_ok:
+                continue
             cut = True
             break
+        if overflow:
+            rec0 = flat[offset][1] if offset < len(flat) else {}
+            return _overflow_eval(False, str(rec0.get("job_id") or "") or None)
         if len(visible) < len(flat) - offset:
             cut = True
         final_wire = _render(visible, cut)
@@ -5008,6 +5767,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             visible = [(gname, more)]
             cut = True
             final_wire = _render(visible, cut)
+        _attach_eval_full_diag(visible, cut)
         return out
 
     @mcp.tool()

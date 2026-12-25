@@ -783,8 +783,12 @@ async def _gate_location(
         loc_title + " " + desc_low, re.I,
     ))
     offshore_role = work_mode == "offshore" or (offshore_context and mobile_work)
+    rotation_pattern = geo.classify_rotation_pattern(
+        job.get("title") or "", job.get("description") or ""
+    )
+    rotational_role = rotation_pattern in ("rotation", "fifo")
     if (
-        offshore_role
+        (offshore_role or rotational_role)
         and loc_policy not in ("commute_only", "local_only", "onsite_only")
         and not re.search(r"\boffice[-\s]?based\b", loc_title + " " + desc_low[:300], re.I)
         and not (field_travel and constraints.get("field_min_salary") is not None)
@@ -794,10 +798,37 @@ async def _gate_location(
             "Offshore/international rotational or mobile role — daily commute limit from home does not apply; confirm travel/rotation terms",
             source=source_url, checked_at=checked_at,
             facts={"work_mode": work_mode or "field", "international_rotational": True,
-                   "rotation_pattern": geo.classify_rotation_pattern(
-                       job.get("title") or "", job.get("description") or ""
-                   ),
+                   "rotation_pattern": rotation_pattern or ("rotation" if work_mode == "offshore" else None),
+                   "willing_to_relocate": bool(constraints.get("willing_to_relocate", False)),
                    "note": "Daily commute limits are not applied to rotational/offshore/mobile roles"},
+        )
+
+    non_uk_countries = (
+        r"australia|canada|united\s+states|\busa\b|united\s+arab\s+emirates|\buae\b|saudi\s+arabia|"
+        r"norway|denmark|netherlands|germany|france|malaysia|indonesia|brazil|argentina|ghana|"
+        r"ivory\s+coast|c[oô]te\s+d['’]ivoire|qatar|oman|kuwait|bahrain|iraq|india|singapore|"
+        r"new\s+zealand|south\s+africa|angola|namibia|guyana|mexico|romania|turkey|t[uü]rkiye|"
+        r"egypt|nigeria|kenya|tanzania|mozambique|thailand|vietnam|philippines|china|japan|"
+        r"korea|azerbaijan|kazakhstan|trinidad|suriname|algeria|tunisia|libya|colombia|peru|chile"
+    )
+    international_location = bool(
+        re.search(r"\b(?:" + non_uk_countries + r")\b", job.get("location_text") or "", re.I)
+        or re.search(r"\b(?:" + non_uk_countries + r")\b", desc_low[:400], re.I)
+    )
+    if international_location and work_mode not in ("remote", "offshore") and not rotational_role:
+        # A non-rotational international on-site role requires relocation/visa;
+        # Blackpool daily-commute distance must not turn it into a false mismatch.
+        willing = bool(constraints.get("willing_to_relocate", False))
+        return _gate(
+            "location_commute", UNKNOWN,
+            f"International non-rotational role ({job.get('location_text') or 'abroad'}) — "
+            f"relocation/visa/mobility terms must be confirmed; daily commute limits from "
+            f"{constraints.get('home_location') or 'home'} do not apply "
+            f"(willing_to_relocate={willing})",
+            source=source_url, checked_at=checked_at,
+            facts={"work_mode": work_mode, "international": True,
+                   "willing_to_relocate": willing,
+                   "note": "Confirm relocation/visa/sponsorship; UK right to work does not grant local work rights"},
         )
     home_location = (
         constraints.get("home_location")
@@ -1713,9 +1744,9 @@ def _salary_opportunity_points(annual: float | None) -> float:
     # Confirmed GBP salary remains the largest single confirmed factor, but
     # modest early-career pay no longer dominates the whole opportunity score.
     table = [
-        (18000, 34), (25000, 47), (30000, 55), (35000, 62), (40000, 67),
-        (45000, 69), (50000, 76), (55000, 82), (60000, 88), (70000, 93),
-        (85000, 97), (100000, 100),
+        (15000, 10), (20000, 25), (25000, 36), (30000, 50), (35000, 60),
+        (40000, 68), (45000, 78), (50000, 86), (55000, 91), (60000, 95),
+        (70000, 98), (85000, 100), (100000, 100),
     ]
     if not annual:
         return 45.0
@@ -1730,152 +1761,547 @@ def _salary_opportunity_points(annual: float | None) -> float:
     return 45.0
 
 
-def _opportunity_value(
-    describe: str,
+_OPP_NEG_RE = re.compile(
+    r"\b(?:not|no|never|without|unpaid|isn'?t|aren'?t|won'?t|cannot|can'?t|"
+    r"unknown|tbd|tbc|to\s+be\s+confirmed|not\s+stated|not\s+specified|"
+    r"not\s+disclosed|not\s+published|not\s+provided|not\s+included|"
+    r"not\s+mentioned|not\s+offered|unable\s+to\s+offer)\b",
+    re.I,
+)
+
+
+def _opp_find(pattern: str, text: str) -> re.Match[str] | None:
+    """First match whose immediate context does not negate it."""
+    for m in re.finditer(pattern, text, re.I):
+        pre = text[max(0, m.start() - 55):m.start()]
+        post = text[m.end():m.end() + 75]
+        if _OPP_NEG_RE.search(pre + " " + post):
+            continue
+        return m
+    return None
+
+
+def _opp_factor_text(text: str, m: re.Match[str], limit: int = 150) -> str:
+    start = max(0, m.start() - 35)
+    end = min(len(text), m.end() + 55)
+    return re.sub(r"\s+", " ", text[start:end]).strip()[:limit]
+
+
+def _opp_direction_rating(title: str | None, desc: str) -> tuple[int, str, str]:
+    """Confirmed career-direction/transferable-domain signal from the advert."""
+    text = f"{title or ''} {desc or ''}"
+    low = text.lower()
+    geo_pat = (
+        r"\b(?:geolog\w*|geoscience|geophysical|subsurface|geotechnical|seabed|"
+        r"ground\s+investigation|soil\s+sampling|earth\s+scienc\w*|petrophysic\w*|"
+        r"reservoir|well\s+planning|drilling|mwd|lwd|measurement[-\s]?while[-\s]?drilling|"
+        r"logging[-\s]?while[-\s]?drilling|directional\s+drilling|mud\s+logging|"
+        r"wellsite|wireline|oilfield|drillops|offshore\s+(?:geotechnical|surveys?|"
+        r"investigations?|wind)|subsea|\brov\b)\b"
+    )
+    data_pat = (
+        r"\b(?:software\s+(?:engineer|developer|development|platforms?|products?)|"
+        r"data\s+(?:engineer|engineering|analytics|platforms?|science)|cloud[-\s]native|"
+        r"saas|machine\s+learning|agentic\s+ai|\bai\b|automation|programming|"
+        r"developer|devops|aws|azure|python|sql|modern\s+technologies)\b"
+    )
+    geo = _opp_find(geo_pat, low)
+    data = _opp_find(data_pat, low)
+    if geo and data:
+        return 100, text[max(0, geo.start() - 20): geo.end() + 30].strip()[:120], (
+            "explicit geology/subsoil + data/software domain synergy"
+        )
+    if geo:
+        gm = geo.group(0).lower()
+        if re.search(r"mwd|lwd|drilling|well|drillops|wireline|mud\s+logging|oilfield|reservoir|petrophysic", gm):
+            return 85, gm, "oil & gas drilling/well-services career direction"
+        if re.search(r"offshore|seabed|geotechnical|subsea|rov|survey", gm):
+            return 82, gm, "offshore geotechnical/marine career direction"
+        return 78, gm, "geoscience career direction"
+    if data:
+        return 80, data.group(0), "data/software career direction"
+    field_match = _opp_find(
+        r"\b(?:field\s+(?:specialist|engineer|professional|technician)|trainee|graduate|"
+        r"engineering\s+technician|technician)\b", low,
+    )
+    if field_match:
+        return 70, field_match.group(0), "field technical services / graduate entry direction"
+    return 45, "", "general role — no confirmed target-domain career direction"
+
+
+def _opportunity_assessment(
+    *,
+    title: str | None,
+    desc: str,
     salary: dict[str, Any],
     work_mode: str | None,
     location_status: str | None,
     is_full: bool,
     constraints: dict[str, Any] | None = None,
     rotation_pattern: str | None = None,
-) -> tuple[int, list[str], str]:
-    """Opportunity Value 0..100 using only explicit job facts.
+    desc_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Confirmed / Potential Opportunity + Opportunity Confidence.
 
-    Salary-unknown is a neutral base (45), never zero and never high (capped
-    below the strategic opportunity threshold). Confirmed benefits/conditions
-    are scored separately so career attractiveness is not inflated by brand
-    alone or missed when pay is undisclosed.
+    Confirmed Opportunity uses only explicit, non-negated job facts (pay,
+    benefits, training/growth, work arrangement, verified location fit, domain
+    direction). Unknown conditions are excluded from confirmed attractiveness
+    and lower Opportunity Confidence instead of being scored as low.
+    Potential Opportunity adds justified career-direction/training/transferable
+    value plus bounded scenarios that still require confirmation; it never
+    claims a future salary. Compatible `opportunity_value` stays equal to
+    Confirmed Opportunity.
     """
-    desc = describe or ""
-    low = desc.lower()
-    factors: list[str] = []
-    score = 0.0
+    text = desc or ""
+    low = f"{title or ''} {text}".lower()
     src = salary.get("source")
     amin = salary.get("annual_min")
     amax = salary.get("annual_max")
     currency = salary.get("currency")
-    gbp_salary_confirmed = bool(src == "advertised" and amin and currency == "GBP")
-    foreign_salary_confirmed = bool(src == "advertised" and amin and currency and currency != "GBP")
-    if gbp_salary_confirmed:
+    gbp_confirmed = bool(src == "advertised" and amin and currency == "GBP")
+    foreign_confirmed = bool(src == "advertised" and amin and currency and currency != "GBP")
+    estimate_only = bool(src == "aggregator_estimate" and amin)
+    factors: list[str] = []
+    details: list[dict[str, Any]] = []
+    unknowns: list[str] = []
+
+    def _add(status: str, label: str, evidence: str = "", contribution: str = "") -> None:
+        if len(details) >= 9:
+            return
+        details.append({
+            "factor": label[:110], "status": status,
+            "evidence": (evidence[:80] if evidence else None),
+            "contribution": contribution or None,
+        })
+
+    # --- confirmed pay ------------------------------------------------------
+    pay_known = False
+    pay_rating = 0.0
+    if gbp_confirmed:
         mid = (float(amin) + float(amax or amin)) / 2.0
-        pts = _salary_opportunity_points(mid)
-        score += pts
-        factors.append(
+        pay_rating = _salary_opportunity_points(mid)
+        pay_known = True
+        label = (
             f"advertised salary £{int(amin):,}"
             + (f"-£{int(amax):,}" if amax and amax != amin else "")
-            + f" ({int(round(pts))}/100)"
+            + f" (pay rating {int(round(pay_rating))}/100)"
         )
-    elif foreign_salary_confirmed:
-        # Confirmed pay in a foreign currency is real evidence, but without an
-        # explicit FX conversion it cannot be scored on the GBP scale or treated
-        # as high; keep it below the Strategic opportunity cap.
-        score += 50.0
-        factors.append(
+        factors.append(f"confirmed advantage: {label}")
+        _add("confirmed_advantage", label, str(salary.get("evidence") or ""))
+    elif foreign_confirmed:
+        pay_rating = 55.0
+        pay_known = True
+        label = (
             f"advertised salary in {currency} ({int(amin):,}"
             + (f"-{int(amax):,}" if amax and amax != amin else "")
-            + ") — confirmed but not converted to GBP"
+            + ") — confirmed but not converted to GBP; confirm package"
         )
-    elif src == "aggregator_estimate" and amin:
-        pts = min(55.0, _salary_opportunity_points(float(amin)) * 0.65)
-        score += pts
-        factors.append("only aggregator salary estimate - not treated as confirmed")
+        factors.append(f"confirmed advantage: {label}")
+        _add("confirmed_advantage", label, str(salary.get("evidence") or ""))
+    elif estimate_only:
+        label = "only aggregator salary estimate — unconfirmed, not treated as advertised pay"
+        factors.append(f"unknown: {label}")
+        _add("unknown", label, str(salary.get("evidence") or ""))
+        unknowns.append(label)
     else:
-        score += 45.0
-        factors.append("salary not stated/currency not confirmed - neutral base (neither zero nor high)")
+        label = "salary not stated/disclosed — unknown (not treated as low or high)"
+        factors.append(f"unknown: {label}")
+        _add("unknown", label)
+        unknowns.append("salary not stated")
 
-    benefit_groups = [
-        (r"offshore uplift|offshore allowance|offshore premium", "offshore uplift", 5.0),
-        (r"door-to-door|travel allowance|paid travel|expenses paid|paid subsistence|paid accommodation|travel allowances", "paid travel/expenses", 4.0),
-        (r"relocation (?:assistance|package|support)|visa sponsorship|sponsorship (?:available|provided)|relocation support", "relocation/visa support", 4.0),
-        (r"\b(?:annual|yearly|performance|discretionary|company|joining|signing)\s+bonus\b|"
-         r"\bbonus\s+(?:scheme|package|potential|opportunity)\b|"
-         r"\b(?:company|share|equity)\s+(?:scheme|plan|award|package|compensation)\b|stock options", "bonus/equity", 3.0),
-        (r"pension|healthcare|health insurance|private medical|bupa|life assurance|life insurance", "pension/health benefits", 2.0),
-        (r"training (?:will be )?(?:provided|programme|program|opportunities|and development|and career)|"
-         r"full training|structured training|boskalis academy|chartership support|professional development|"
-         r"learning opportunities|learning at all levels|work closely with experienced engineers|"
-         r"mentoring|mentor|funded training|certifications?|gain hands-on experience|explore new technologies|"
-         r"develop your (?:technical )?skills|developing and demonstrating proficiency", "training/development", 6.0),
-        (r"progression|career opportunities|career development|career progression|career growth|growth and development|"
-         r"development opportunities|excellent career|long-term career|progression opportunities|clear career path|"
-         r"grow into|grow your career|help shape|shape how we|real ownership of solutions|"
-         r"considered for higher level|employee growth", "career progression/opportunities", 6.0),
-        (r"\boffshore\b|\bworldwide\b|\binternational\b|\boverseas\b|\bexpat\b|locations around the world|"
-         r"global projects|global (?:energy|industry|market|company|platform)|multi-role survey vessels",
-         "international/offshore career exposure", 7.0),
-        (r"\brotation\b|\brotational\b|three weeks on|weeks on|sea days?|offshore days?|12-hour shifts|"
-         r"extended periods|survey vessels?|project-dependent offshore", "rotation/offshore working pattern", 3.0),
-        (r"\bgraduate scheme\b|graduate programme|graduate program|graduate developer|early careers|"
-         r"early[-\s]career|graduate role|recent graduates|no previous professional experience|"
-         r"new graduates|kick[-\s]start your career", "early-career/graduate pathway", 8.0),
-        (r"\b(?:cloud|data\s+engineering|data\s+analytics|data\s+platforms?|software development|"
-         r"agentic\s+ai|generative\s+ai|\bai\b|machine learning|devops|aws|azure|gcp|"
-         r"modern technologies|emerging technologies)\b", "high-growth tech/data exposure", 7.0),
-        (r"\b(?:30|33|25|28)\s+days?\s+(?:bookable\s+)?(?:annual\s+)?leave\b|\bholiday entitlements?\b", "annual leave", 2.0),
-        (r"flexible ways? of working|flexible working|flexible working patterns?", "flexible working", 2.0),
-        (r"long-term projects?|strong pipeline|long-term program(?:me)?s?|year-on-year expansion|growing team|fast-growing",
-         "long-term project pipeline/growth", 2.0),
+    # --- confirmed benefits / allowances -----------------------------------
+    benefit_specs = [
+        ("offshore uplift/allowance", r"\boffshore\s+(?:uplift|allowance|premium|day\s*rate|bonus|pay)\b", 50),
+        ("paid travel/expenses/door-to-door", r"(?:door[-\s]?to[-\s]?door(?:\s+pay)?|travel\s+allowances?|paid\s+travel|travel\s+(?:and\s+)?expenses?|expenses\s+paid|paid\s+subsistence|paid\s+accommodation|paid\s+flights?|flights?\s+(?:paid|provided))", 40),
+        ("bonus/equity", r"\b(?:annual|yearly|performance|discretionary|company|joining|signing)\s+bonus\b|\bbonus\s+(?:scheme|package|potential|opportunity)\b|\b(?:company|share|equity)\s+(?:scheme|plan|award|package)\b|stock options", 30),
+        ("pension/health/life benefits", r"\bpension\b|healthcare|health insurance|private medical|\bbupa\b|life insurance|life assurance|disability programs?", 20),
+        ("flexible working", r"flexible ways? of working|flexible working(?: patterns?)?|remote[-\s]?first", 40),
+        ("annual leave", r"\b(?:2[5-9]|3[0-9]|40)\s+days?\s+(?:bookable\s+)?(?:annual\s+)?leave\b|\bholiday entitlements?\b", 12),
+        ("relocation/visa support", r"relocation (?:assistance|package|support)|visa sponsorship|sponsorship (?:available|provided)|relocation support", 20),
     ]
-    # The candidate's rare combination of geology + data/software skills is a
-    # stated preference; count it only when the advert explicitly spans both.
-    if re.search(r"\b(?:geolog\w*|geoscience|geophysical|subsurface|reservoir|petrophysic\w*|drilling|well planning)\b", low) and re.search(
-        r"\b(?:software\s+(?:engineer|developer|development|platform|products?)|"
-        r"data\s+(?:engineer|engineering|platforms?|science|analytics)|cloud[-\s]native|saas|"
-        r"machine\s+learning|agentic\s+ai|digital\s+operations|subsurface\s+(?:software|interpretation)|"
-        r"reservoir\s+simulation|ai\s+analytics)\b", low
-    ):
-        score += 15.0
-        factors.append("geology + data/software domain synergy (+15)")
-    for pattern, label, pts in benefit_groups:
-        if re.search(pattern, low):
-            score += pts
-            factors.append(f"{label} (+{int(pts)})")
-    if work_mode == "remote":
-        score += 6.0
-        factors.append("remote (+6)")
-    elif work_mode == "hybrid":
-        score += 3.0
-        factors.append("hybrid (+3)")
-    elif work_mode == "offshore":
-        score += 4.0
-        factors.append("offshore working arrangement (+4)")
-    if rotation_pattern in ("rotation", "fifo") and not any(
-        "rotation/offshore" in f for f in factors
-    ):
-        score += 2.0
-        factors.append(f"{rotation_pattern.upper()} rotation pattern (+2)")
-    elif rotation_pattern == "residential" and not any("rotation/offshore" in f for f in factors):
-        score += 1.0
-        factors.append("residential local role (+1)")
-    if location_status in ("ok", "verified_match", MATCH):
-        score += 3.0
-        factors.append("location/offshore travel basis verified (+3)")
-    elif location_status in ("caution", UNKNOWN):
-        score += 1.0
-        factors.append("location/work-mode needs confirmation (+1)")
-    if constraints and (constraints.get("preferences") or {}).get("prefer_remote") and work_mode == "remote":
-        score += 2.0
-        factors.append("matches remote preference (+2)")
-    # Unknown/non-GBP salary: neutral base (45) and no artificial below-strategic
-    # cap — strong confirmed non-salary factors (growth, training, domain
-    # synergy) may still justify high opportunity. Cap at 92 so unconfirmed pay
-    # can never look like maximum opportunity; generic roles stay near the base.
-    if not gbp_salary_confirmed:
-        score = min(score, 92.0 if src != "aggregator_estimate" else 88.0)
-        factors.append("GBP salary not confirmed - scored only from confirmed non-salary factors")
-    if not is_full:
-        score = min(score, 55.0)
-        factors.append("incomplete description - opportunity capped")
-    score = round(max(0.0, min(100.0, score)), 1)
-    if not is_full:
-        conf = "low"
-    elif gbp_salary_confirmed and len(factors) >= 2:
-        conf = "high"
-    elif src == "advertised":
-        conf = "medium"
+    benefit_rating = 0.0
+    benefit_labels: list[str] = []
+    for label, pat, pts in benefit_specs:
+        m = _opp_find(pat, text)
+        if m:
+            benefit_rating += pts
+            benefit_labels.append(label)
+            factors.append(f"confirmed advantage: {label}")
+            _add("confirmed_advantage", label, _opp_factor_text(text, m), f"+{pts} rating")
+    unpaid_m = _opp_find(
+        r"(?:travel\s+(?:expenses?|time)|flights?|accommodation|expenses?)\s+(?:are\s+|is\s+)?"
+        r"(?:not\s+(?:paid|provided|covered|reimbursed)|unpaid)|"
+        r"(?:no|without)\s+(?:paid\s+)?(?:travel|expenses|accommodation|flights?)(?:\s+(?:pay|paid|provided))?",
+        text,
+    )
+    benefit_negative = bool(unpaid_m)
+    if unpaid_m:
+        benefit_rating = max(5.0, benefit_rating - 50.0)
+        label = "travel/expenses explicitly unpaid — confirmed drawback"
+        factors.append(f"confirmed drawback: {label}")
+        _add("confirmed_drawback", label, _opp_factor_text(text, unpaid_m), "-50 rating")
+    benefit_rating = min(100.0, benefit_rating)
+    benefits_known = bool(benefit_labels or benefit_negative)
+    if not benefits_known:
+        # Explicit statements that benefits are not described are still unknown.
+        label = "benefits/allowances not stated — unknown"
+        factors.append(f"unknown: {label}")
+        _add("unknown", label)
+        unknowns.append("benefits/allowances not stated")
+
+    # --- confirmed career development / growth -----------------------------
+    career_parts: list[tuple[str, int]] = []
+    training_strong = _opp_find(
+        r"(?:intensive|formal|technical|advanced|structured|comprehensive|full)\s+"
+        r"(?:technical\s+)?training|training\s+(?:programme|program|courses?)|"
+        r"graduate\s+(?:scheme|programme|program)|\b(?:boskalis\s+)?academy\b|"
+        r"well\s+site\s+development\s+programs?|dedicated\s+mentor|structured\s+mentoring|"
+        r"training\s+will\s+be\s+provided",
+        text,
+    )
+    if training_strong:
+        career_parts.append(("structured/intensive training or graduate programme", 45))
     else:
-        conf = "medium" if is_full else "low"
-    return int(round(score)), factors[:10], conf
+        training_basic = _opp_find(
+            r"\btraining\b|training\s+(?:provided|opportunities|and\s+development|and\s+career)|"
+            r"mentored|dedicated\s+mentor|mentoring\s+(?:programme|support|provided)|"
+            r"learning\s+opportunities|develop\s+your\s+(?:technical\s+)?skills|"
+            r"skill\s+development|certifications?|learn\s+(?:the\s+)?job\s+role",
+            text,
+        )
+        if training_basic:
+            pts = 25 if re.search(r"learn\s+(?:the\s+)?job\s+role", training_basic.group(0), re.I) else 30
+            career_parts.append(("training/mentoring/learning pathway", pts))
+            label = "training/development pathway"
+            factors.append(f"confirmed advantage: {label}")
+            _add("confirmed_advantage", label, _opp_factor_text(text, training_basic), f"+{pts} rating")
+        else:
+            alongside = _opp_find(
+                r"work\s+alongside\s+experienced\s+(?:project\s+managers|engineers|scientists|specialists)", text,
+            )
+            if alongside:
+                career_parts.append(("working alongside experienced senior staff (informal mentoring)", 15))
+                label = "working alongside experienced senior staff (informal development)"
+                factors.append(f"confirmed advantage: {label}")
+                _add("confirmed_advantage", label, _opp_factor_text(text, alongside), "+15 rating")
+    if training_strong:
+        label = "structured/intensive training or graduate programme"
+        factors.append(f"confirmed advantage: {label}")
+        _add("confirmed_advantage", label, _opp_factor_text(text, training_strong), "+45 rating")
+
+    progression_m = _opp_find(
+        r"career\s+(?:opportunities|development|progression|growth)|progression\s+opportunities?|"
+        r"excellent\s+(?:training\s+and\s+)?progression|opportunity\s+to\s+[^.]{0,45}\bprogress\b|"
+        r"develop\s+your\s+career|long[- ]term\s+career\s+development|employee\s+growth|"
+        r"considered\s+for\s+higher\s+level|grow\s+(?:into|your\s+career)|clear\s+career\s+path|"
+        r"development\s+opportunities|growth\s+and\s+development|real\s+ownership\s+of\s+solutions|"
+        r"help\s+shape", text,
+    )
+    if progression_m:
+        career_parts.append(("career progression/development", 25))
+        factors.append("confirmed advantage: career progression/development")
+        _add("confirmed_advantage", "career progression/development", _opp_factor_text(text, progression_m), "+25 rating")
+
+    early_m = _opp_find(
+        r"\b(?:entry[- ]level|graduate\s+(?:role|programme|program|scheme|developer|software|"
+        r"engineer|geologist|project|trainee)|trainee\b|no\s+previous\s+(?:professional\s+|industry\s+)?"
+        r"experience|fresh\s+graduates?\s+(?:are\s+)?welcome|recent\s+graduates?|new\s+graduates?|"
+        r"early[- ]career|fresh\s+graduates?)\b", low,
+    )
+    if early_m:
+        career_parts.append(("early-career/graduate/trainee pathway", 25))
+        factors.append("confirmed advantage: early-career/graduate/trainee pathway")
+        _add("confirmed_advantage", "early-career/graduate/trainee pathway", _opp_factor_text(low, early_m), "+25 rating")
+
+    longterm_m = _opp_find(
+        r"long[- ]term\s+(?:projects?|program(?:me)?s?|pipeline|career)|strong\s+pipeline|"
+        r"year[- ]on[- ]year\s+expansion|growing\s+(?:team|business|company)|rapidly\s+expanding|"
+        r"fast[- ]growing|continual\s+technical\s+development", text,
+    )
+    if longterm_m:
+        career_parts.append(("long-term pipeline/growth", 10))
+        factors.append("confirmed advantage: long-term pipeline/growth")
+        _add("confirmed_advantage", "long-term pipeline/growth", _opp_factor_text(text, longterm_m), "+10 rating")
+
+    international_m = _opp_find(
+        r"locations?\s+around\s+the\s+world|worldwide\s+offshore|\bworldwide\b|\boverseas\b|"
+        r"\bexpat(?:riate)?\b|international\s+(?:projects?|assignments?|mobility|opportunities?|"
+        r"rotation|exposure)|work(?:ing)?\s+offshore|offshore\s+(?:environment|rotation|role|work|"
+        r"projects?|operations?|assignments?|surveys?|investigations?)|"
+        r"rotational\s+(?:schedule|work|basis|roster|shift)|field\s+rotations?|"
+        r"work\s+on\s+(?:various\s+)?field\s+rotations?", text,
+    )
+    if not international_m and work_mode == "offshore":
+        international_m = _opp_find(r"\boffshore\b", low)
+    if international_m:
+        career_parts.append(("international/offshore career exposure", 15))
+        factors.append("confirmed advantage: international/offshore career exposure")
+        _add("confirmed_advantage", "international/offshore career exposure", _opp_factor_text(text, international_m), "+15 rating")
+
+    career_rating = float(min(100, sum(p for _, p in career_parts)))
+    career_known = bool(career_parts)
+
+    # --- domain direction / transferable value -----------------------------
+    direction_rating, direction_evidence, direction_label = _opp_direction_rating(title, text)
+    factors.append(
+        f"confirmed role direction: {direction_label} (direction rating {direction_rating}/100)"
+    )
+    _add("confirmed_advantage", f"role direction: {direction_label}", direction_evidence or "", f"{direction_rating}/100")
+
+    # --- work arrangement / rotation ---------------------------------------
+    arr_known = False
+    arr_rating = 0.0
+    if work_mode == "remote":
+        arr_known, arr_rating = True, 95.0
+        label = "remote work arrangement confirmed"
+        factors.append(f"confirmed advantage: {label} (95/100)")
+        _add("confirmed_advantage", label, contribution="95/100")
+    elif work_mode == "hybrid":
+        arr_known, arr_rating = True, 75.0
+        label = "hybrid work arrangement confirmed"
+        factors.append(f"confirmed advantage: {label} (75/100)")
+        _add("confirmed_advantage", label, contribution="75/100")
+    elif work_mode == "offshore":
+        arr_known, arr_rating = True, 80.0
+        label = "offshore working arrangement confirmed"
+        factors.append(f"confirmed advantage: {label} (80/100)")
+        _add("confirmed_advantage", label, contribution="80/100")
+    elif work_mode == "field":
+        arr_known, arr_rating = True, 55.0
+        label = "field-based work confirmed"
+        factors.append(f"confirmed condition: {label} (55/100)")
+        _add("confirmed_neutral", label, contribution="55/100")
+    elif work_mode == "on_site":
+        arr_known, arr_rating = True, 50.0
+        label = "on-site work confirmed"
+        factors.append(f"confirmed condition: {label} (50/100)")
+        _add("confirmed_neutral", label, contribution="50/100")
+    if rotation_pattern in ("rotation", "fifo"):
+        arr_known = True
+        arr_rating = max(arr_rating, 75.0)
+        label = (
+            f"{rotation_pattern.upper()} rotation schedule confirmed"
+            if rotation_pattern == "fifo" else "rotation schedule confirmed"
+        )
+        factors.append(f"confirmed advantage: {label} (75/100)")
+        _add("confirmed_advantage", label, contribution="75/100")
+    elif rotation_pattern == "residential":
+        arr_known = True
+        arr_rating = max(arr_rating, 55.0)
+        label = "residential (non-rotational) role confirmed"
+        _add("confirmed_neutral", label, contribution="55/100")
+    if not arr_known:
+        label = "work arrangement/rotation not stated — unknown"
+        factors.append(f"unknown: {label}")
+        _add("unknown", label)
+        unknowns.append("work arrangement/rotation not stated")
+
+    # --- verified location fit ---------------------------------------------
+    loc_known = False
+    loc_rating = 0.0
+    if location_status in ("ok", "verified_match", "match", MATCH):
+        loc_known, loc_rating = True, 85.0
+        factors.append("confirmed advantage: location/offshore travel basis verified (85/100)")
+        _add("confirmed_advantage", "location/offshore travel basis verified", contribution="85/100")
+    elif location_status in ("caution", "unknown", UNKNOWN, "verified_fail", FAIL):
+        # A known caution/failure is a confirmed drawback; plain UNKNOWN stays uncertain.
+        if location_status in ("caution", "verified_fail", FAIL):
+            loc_known, loc_rating = True, 40.0
+            factors.append("confirmed drawback: location/work-mode condition requires confirmation (40/100)")
+            _add("confirmed_drawback", "location/work-mode condition caution", contribution="40/100")
+        else:
+            unknowns.append("location/commute fit not verified")
+    else:
+        unknowns.append("location/commute fit not verified")
+    if "location/commute fit not verified" in unknowns:
+        factors.append("unknown: location/commute fit not verified")
+        _add("unknown", "location/commute fit not verified")
+
+    # --- explicit unknown conditions (negated mentions) --------------------
+    unk_patterns = [
+        ("rotation/allowance/flights", r"(?:rotation(?:\s+length|\s+pattern)?|offshore\s+(?:allowance|uplift)|allowance|flights?|accommodation|visa|sponsorship)[^.;]{0,55}(?:not\s+(?:stated|specified|disclosed|published|mentioned|provided)|unknown|tbd|tbc|to\s+be\s+confirmed)|(?:not\s+(?:stated|specified|disclosed|published)|unknown)[^.;]{0,35}(?:rotation|allowance|flights?|accommodation|visa|sponsorship)"),
+        ("salary", r"salary[^.;]{0,35}(?:not\s+(?:stated|specified|disclosed|published)|unknown|competitive|negotiable)|(?:not\s+(?:stated|specified|disclosed|published)|competitive|negotiable)[^.;]{0,25}salary"),
+        ("work arrangement", r"(?:hybrid\s+days?|remote|work\s+mode|working\s+arrangement)[^.;]{0,35}(?:not\s+(?:stated|specified|disclosed)|unknown|tbd)"),
+    ]
+    for label, pat in unk_patterns:
+        m = re.search(pat, text, re.I)
+        if not m:
+            continue
+        if label == "salary" and (pay_known or any("salary" in u for u in unknowns)):
+            continue
+        if label == "work arrangement" and (arr_known or any("work arrangement" in u for u in unknowns)):
+            continue
+        if label == "rotation/allowance/flights":
+            key = "rotation/allowance/flights not stated"
+        else:
+            key = f"{label} details not stated"
+        if key not in unknowns:
+            unknowns.append(key)
+            factors.append(f"unknown: {key} — unknown (confirm before relying on it)")
+            _add("unknown", key, _opp_factor_text(text, m), "confirm")
+
+    # sponsorship restriction is an eligibility condition, not an opportunity boost
+    sponsor_restrict = _opp_find(
+        r"(?:unable|not\s+able)\s+to\s+(?:offer\s+)?sponsor|(?:no|without)\s+(?:visa\s+)?sponsorship|"
+        r"sponsorship\s+(?:is\s+)?not\s+(?:available|offered|provided)", text,
+    )
+    if sponsor_restrict:
+        label = "visa sponsorship not offered — eligibility condition (not scored)"
+        factors.append(f"confirmed restriction: {label}")
+        _add("confirmed_restriction", label, _opp_factor_text(text, sponsor_restrict))
+
+    # --- confirmed score = weighted average over KNOWN dimensions ----------
+    weights = {
+        "pay": 30.0, "benefits": 10.0, "career": 25.0,
+        "arrangement": 15.0, "location": 5.0, "direction": 15.0,
+    }
+    components: dict[str, dict[str, Any]] = {
+        "pay": {"known": pay_known, "rating": round(pay_rating, 1), "weight": weights["pay"]},
+        "benefits": {"known": benefits_known, "rating": round(benefit_rating, 1), "weight": weights["benefits"]},
+        "career": {"known": career_known, "rating": round(career_rating, 1), "weight": weights["career"]},
+        "arrangement": {"known": arr_known, "rating": round(arr_rating, 1), "weight": weights["arrangement"]},
+        "location": {"known": loc_known, "rating": round(loc_rating, 1), "weight": weights["location"]},
+        "direction": {"known": True, "rating": float(direction_rating), "weight": weights["direction"]},
+    }
+    known_weight = sum(weights[k] for k, v in components.items() if v["known"])
+    confirmed = (
+        sum(v["rating"] * weights[k] for k, v in components.items() if v["known"]) / known_weight
+        if known_weight else 40.0
+    )
+    # Sparse information cannot produce a high *confirmed* score from a single
+    # non-pay dimension (e.g. boilerplate career prose with no pay data).
+    if not pay_known:
+        if known_weight < 50:
+            confirmed = min(confirmed, 65.0)
+        elif known_weight < 60:
+            confirmed = min(confirmed, 70.0)
+        elif known_weight < 70:
+            confirmed = min(confirmed, 82.0)
+    if pay_known and pay_rating >= 75 and benefit_rating >= 80 and career_rating >= 65:
+        # Confirmed strong pay + benefits + development package is worth more
+        # than the arithmetic average of its parts; explainable as one factor.
+        confirmed = min(100.0, confirmed + 2.5)
+    # Partial/stub descriptions cannot yield a fully confirmed attractiveness score.
+    if not is_full:
+        confirmed = min(confirmed, 55.0)
+    elif desc_info and (
+        desc_info.get("truncated") or desc_info.get("heading_truncated")
+    ):
+        confirmed = min(confirmed, 80.0)
+    confirmed = round(max(0.0, min(100.0, confirmed)), 1)
+
+    # --- Potential Opportunity ---------------------------------------------
+    career_direction = min(
+        100.0,
+        max(career_rating, 0.85 * direction_rating) + 0.15 * direction_rating,
+    )
+    upside = 0.0
+    potential_basis: list[str] = []
+    if not gbp_confirmed:
+        if career_direction >= 70 and direction_rating >= 70:
+            upside += 10.0
+            potential_basis.append(
+                "compensation package not published; role/level may support a competitive package — confirm"
+            )
+        elif career_direction >= 45:
+            upside += 6.0
+            potential_basis.append(
+                "compensation/benefits not published; reasonable package must be confirmed"
+            )
+        if foreign_confirmed:
+            upside += 2.0
+            potential_basis.append("foreign-currency pay needs GBP/package confirmation")
+        if estimate_only:
+            upside += 2.0
+            potential_basis.append("aggregator estimate only — confirm employer-stated pay")
+    role_offshore_or_field = bool(
+        work_mode in ("offshore", "field") or rotation_pattern in ("rotation", "fifo")
+    )
+    if role_offshore_or_field and any(
+        "rotation/allowance/flights" in u for u in unknowns
+    ):
+        upside += 4.0
+        potential_basis.append("rotation/allowance/flight terms not stated — confirm")
+    if role_offshore_or_field and "rotation/allowance/flights not stated" not in unknowns and not (
+        any(lbl == "offshore uplift/allowance" for lbl in benefit_labels)
+    ):
+        upside += 2.0
+        potential_basis.append("offshore/field package terms (uplift, rotation, travel) need confirmation")
+    if (not is_full or (desc_info and (desc_info.get("truncated") or desc_info.get("heading_truncated")))) and career_direction >= 55:
+        upside += 5.0
+        potential_basis.append("description is partial/truncated; missing requirements need verification")
+    upside = min(15.0, upside)
+    potential = max(confirmed, 0.45 * confirmed + 0.55 * career_direction + upside)
+    potential_cap = 100.0 if gbp_confirmed else 92.0
+    potential = round(max(0.0, min(potential_cap, potential)), 1)
+    if not is_full:
+        # Stub/short advert: justified potential cannot be high without evidence.
+        potential = max(confirmed, min(potential, 65.0))
+
+    # --- Opportunity Confidence --------------------------------------------
+    coverage = known_weight / 100.0
+    completeness = 0.35
+    if desc_info:
+        if desc_info.get("complete") and desc_info.get("is_full"):
+            completeness = 1.0
+        elif desc_info.get("is_full") and not desc_info.get("truncated"):
+            completeness = 0.8
+        elif desc_info.get("is_full"):
+            completeness = 0.6
+    elif is_full:
+        completeness = 0.8
+    reliability = {"high": 1.0, "medium": 0.9, "low": 0.75}.get(
+        str((desc_info or {}).get("source_reliability") or "medium"), 0.9,
+    )
+    conf_score = round(100.0 * (0.6 * coverage + 0.25 * completeness + 0.15 * reliability), 1)
+    conf = "high" if conf_score >= 80 else ("medium" if conf_score >= 55 else "low")
+    if not pay_known:
+        # Unconfirmed pay is a material information gap: confidence cannot be high.
+        conf_score = min(conf_score, 79.0)
+        if conf == "high":
+            conf = "medium"
+    conf_factors = [
+        f"information coverage {int(round(coverage * 100))}% of weighted attractiveness dimensions",
+        f"description completeness {int(round(completeness * 100))}%",
+        f"source reliability {str((desc_info or {}).get('source_reliability') or 'medium')}",
+    ]
+
+    # Explainable summary factors (compatible list of strings)
+    if potential > confirmed:
+        factors.append(
+            f"potential scenario: {registered_round(potential)}/100 from confirmed career direction/training "
+            f"and unconfirmed package terms (not confirmed income or conditions)"
+        )
+        for b in potential_basis:
+            _add("potential_scenario", b)
+    if confirmed < 85 and potential >= 85:
+        factors.append(
+            "high Potential Opportunity is NOT yet confirmed attractiveness — clarify missing conditions before ranking"
+        )
+    details.append({
+        "factor": f"confirmed opportunity {registered_round(confirmed)}/100; "
+                  f"potential {registered_round(potential)}/100; confidence {conf} ({conf_score}/100)",
+        "status": "summary", "evidence": None, "contribution": None,
+    })
+    return {
+        "confirmed": int(round(confirmed)),
+        "confirmed_exact": confirmed,
+        "potential": int(round(potential)),
+        "potential_exact": potential,
+        "confidence": conf,
+        "confidence_score": conf_score,
+        "confidence_factors": conf_factors,
+        "factors": factors[:12],
+        "factor_details": details[:10],
+        "unknown_conditions": list(dict.fromkeys(unknowns))[:10],
+        "potential_basis": potential_basis[:6],
+        "components": components,
+    }
+
+
+def registered_round(value: float) -> int:
+    """Round a 0..100 score to the nearest integer (half up)."""
+    return int(float(value) + 0.5)
 
 
 def build_recommendations(groups: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -1907,6 +2333,165 @@ def build_recommendations(groups: dict[str, list[dict[str, Any]]]) -> list[dict[
     for i, card in enumerate(cards, 1):
         card["recommendation_rank"] = i
     return cards
+
+
+def _practical_group_decision(
+    *,
+    category: str,
+    recommended: bool,
+    rec_reason: str,
+    hard_block: bool,
+    match_status: str,
+    match_confidence: str,
+    candidate_match: float | None,
+    opp_value: int,
+    opp_potential: int,
+    opp_conf: str,
+    group: str,
+    failed: list[dict[str, Any]],
+    unknowns: list[dict[str, Any]],
+    rec: dict[str, Any],
+) -> tuple[str, str]:
+    """Map existing verdicts to the three actionable groups.
+
+    Recommended — thresholds met and mandatory conditions sufficiently verified.
+    Promising — Verification Required — could become recommendable after salary,
+    rotation, certificates, visa, education or other significant conditions are
+    clarified; never presented as ready to apply.
+    Not Recommended — confirmed critical obstacle, substantial professional
+    drawback or low confirmed/potential attractiveness.
+    """
+    hard_reasons = rec.get("hard_block_reasons") or []
+    if hard_block:
+        return (
+            "not_recommended",
+            "Not Recommended — подтверждённый Hard Block: " + "; ".join(str(x) for x in hard_reasons[:2]),
+        )
+    if group == "excluded" or failed:
+        reasons = [f"{g.get('gate')}: {g.get('reason')}" for g in failed[:3]]
+        return (
+            "not_recommended",
+            "Not Recommended — подтверждённое препятствие/условие не выполнено: "
+            + ("; ".join(reasons) or rec_reason),
+        )
+    unknown_gate_names = [str(g.get("gate") or "") for g in unknowns]
+    unknown_non_req = [g for g in unknown_gate_names if g != "requirements"]
+    desc_info = rec.get("description_completeness") or {}
+    incomplete = bool(
+        (not desc_info.get("is_full"))
+        or desc_info.get("truncated")
+        or desc_info.get("heading_truncated")
+        or (
+            desc_info.get("is_full")
+            and not desc_info.get("has_requirements_section")
+            and (desc_info.get("length") or 0) < 800
+        )
+    )
+    preliminary = match_status in ("insufficient_evidence", "preliminary_match")
+    cm = candidate_match
+    unknown_conditions = rec.get("unknown_conditions") or []
+    opp_gap = opp_potential - opp_value
+
+    if recommended and category in ("excellent", "strong", "strategic"):
+        if group == "suitable_now":
+            return "recommended", "Recommended — " + rec_reason
+        # Strategic with only compensable requirement-gate uncertainty and
+        # adequate confidence remains actionable; everything else with unknown
+        # mandatory conditions is deliberately left in verification.
+        if (
+            category == "strategic"
+            and not unknown_non_req
+            and match_confidence != "low"
+            and set(unknown_gate_names) <= {"requirements"}
+        ):
+            return (
+                "recommended",
+                "Recommended (Strategic) — " + rec_reason
+                + "; компенсируемые пробелы требований подтвердить перед подачей",
+            )
+        missing = (
+            [str(g.get("reason") or "") for g in unknowns[:2]]
+            + [str(x) for x in unknown_conditions[:2]]
+        )
+        return (
+            "promising_verification_required",
+            "Promising — Verification Required: " + rec_reason
+            + " — но обязательные условия ещё не подтверждены: "
+            + ("; ".join(m for m in missing if m) or "требуется проверка обязательных условий")
+            + ". Не подавать до уточнения.",
+        )
+
+    # Confirmed non-compensable core gaps are a substantial professional drawback.
+    if rec.get("uncompensable_gaps"):
+        return (
+            "not_recommended",
+            "Not Recommended — подтверждённые непреодолимые профессиональные пробелы: "
+            + "; ".join(str(x) for x in (rec.get("uncompensable_gaps") or [])[:3]),
+        )
+
+    promising = False
+    why: list[str] = []
+    if cm is not None:
+        if cm >= 80 and opp_potential >= 80:
+            promising = True
+            why.append(
+                f"Candidate Match {cm:.1f}% при высоком Potential Opportunity {opp_potential} "
+                f"(Confirmed Opportunity {opp_value})"
+            )
+        elif cm >= 70:
+            high_potential = (
+                (cm >= 75 and opp_potential >= 85)
+                or (cm >= 78 and opp_potential >= 80)
+                or (
+                    cm >= 70 and opp_potential >= 85 and opp_gap >= 10
+                    and (opp_conf != "high" or match_confidence != "high" or unknown_conditions)
+                )
+                or (
+                    (incomplete or preliminary or match_confidence == "low" or unknown_conditions)
+                    and (opp_potential >= 78 or (opp_gap >= 8 and opp_potential >= 70)
+                         or (preliminary and opp_potential >= 70))
+                )
+            )
+            if high_potential:
+                promising = True
+                why.append(
+                    f"Candidate Match {cm:.1f}% может обоснованно измениться после уточнения "
+                    f"недостающих данных (Potential Opportunity {opp_potential}, "
+                    f"Confirmed {opp_value}, confidence {match_confidence})"
+                )
+    else:
+        if preliminary and opp_potential >= 78:
+            promising = True
+            why.append(
+                f"Недостаточно доказательств для окончательного Candidate Match, но сильный "
+                f"Potential Opportunity {opp_potential} требует проверки"
+            )
+        elif incomplete and opp_potential >= 70 and opp_gap >= 8:
+            promising = True
+            why.append(
+                f"Неполное описание вакансии при сильных подтверждённых карьерных сигналах "
+                f"(Potential Opportunity {opp_potential})"
+            )
+
+    if promising:
+        missing: list[str] = []
+        missing.extend(str(g.get("reason") or "") for g in unknowns[:3])
+        missing.extend(str(x) for x in unknown_conditions[:3])
+        if desc_info and not desc_info.get("is_full"):
+            missing.append("full job description not loaded")
+        if not missing:
+            missing.append("salary/benefits/rotation/eligibility conditions need confirmation")
+        return (
+            "promising_verification_required",
+            "Promising — Verification Required: " + "; ".join(why)
+            + ". Требуется уточнить: " + "; ".join(dict.fromkeys(m for m in missing if m))[:260]
+            + ". Не считается готовой к подаче.",
+        )
+
+    reason = rec_reason or "низкое соответствие/привлекательность"
+    if cm is not None:
+        reason = f"{reason}; Confirmed Opportunity {opp_value}, Potential Opportunity {opp_potential}"
+    return "not_recommended", "Not Recommended — " + reason
 
 
 async def evaluate_job(
@@ -2313,29 +2898,37 @@ async def evaluate_job(
         if constraints.get(th_key) is not None:
             thresholds[th_key] = constraints[th_key]
     loc_gate = next((g for g in gates if g.get("gate") == "location_commute"), None)
-    opp_value, opp_factors, opp_conf = _opportunity_value(
-        desc, salary, work_mode,
-        loc_gate.get("status") if loc_gate else None,
-        is_full, cmeta, rotation_pattern,
+    opp = _opportunity_assessment(
+        title=job.get("title"),
+        desc=desc,
+        salary=salary,
+        work_mode=work_mode,
+        location_status=loc_gate.get("status") if loc_gate else None,
+        is_full=is_full,
+        constraints=cmeta,
+        rotation_pattern=rotation_pattern,
+        desc_info=match.get("description_completeness"),
     )
+    opp_value = opp["confirmed"]
+    opp_potential = opp["potential"]
+    opp_conf = opp["confidence"]
+    opp_factors = opp["factors"]
     category, tier, recommended, rec_reason = evidence_mod.categorize(match, opp_value, thresholds)
     ranking_score = round(
         0.5 * float(match.get("candidate_match") or 0) + 0.5 * opp_value, 1
-    )
-    salary_confirmed_gbp = bool(
-        salary.get("source") == "advertised" and salary.get("annual_min")
-        and salary.get("currency") == "GBP"
-    )
-    opp_potential = min(
-        100,
-        opp_value + (0 if salary_confirmed_gbp else 12) + (0 if is_full else 5),
     )
     match.update({
         "opportunity_value": opp_value,
         "opportunity_confirmed": opp_value,
         "opportunity_potential": opp_potential,
         "opportunity_confidence": opp_conf,
+        "opportunity_confidence_score": opp["confidence_score"],
+        "opportunity_confidence_factors": opp["confidence_factors"],
         "opportunity_factors": opp_factors,
+        "opportunity_factor_details": opp["factor_details"],
+        "opportunity_unknowns": opp["unknown_conditions"],
+        "opportunity_potential_basis": opp["potential_basis"],
+        "opportunity_components": opp["components"],
         "match_category": category,
         "recommendation_tier": tier,
         "recommended": recommended,
@@ -2381,6 +2974,133 @@ async def evaluate_job(
         group = "needs_clarification"
     else:
         group = "suitable_now"
+
+    practical_group, practical_reason = _practical_group_decision(
+        category=category,
+        recommended=bool(recommended),
+        rec_reason=rec_reason,
+        hard_block=bool(match.get("hard_block")),
+        match_status=str(match.get("match_status") or "evaluated"),
+        match_confidence=str(match.get("confidence") or "low"),
+        candidate_match=match.get("candidate_match_exact"),
+        opp_value=opp_value,
+        opp_potential=opp_potential,
+        opp_conf=opp_conf,
+        group=group,
+        failed=failed,
+        unknowns=unknowns,
+        rec=match,
+    )
+    # Mandatory additional verification for promising/incomplete cases before
+    # final exclusion. Confirmed Hard Blocks and confirmed failed gates (e.g.
+    # mandatory salary below threshold) are never overridden here.
+    desc_info = match.get("description_completeness") or {}
+    match_status = str(match.get("match_status") or "evaluated")
+    incomplete_desc = bool(
+        desc_info.get("description_status") not in (None, "full")
+        or not desc_info.get("is_full")
+    )
+    low_conf = match.get("confidence") == "low"
+    potential_value = int(opp_potential)
+    verification_required = bool(
+        not match.get("hard_block")
+        and not failed
+        and (
+            match_status in ("insufficient_evidence", "preliminary_match")
+            or (
+                (incomplete_desc or low_conf)
+                and category in ("low", "insufficient_evidence", "preliminary_match")
+                and potential_value >= 75
+            )
+        )
+    )
+    if verification_required and practical_group == "not_recommended":
+        practical_group = "promising_verification_required"
+        practical_reason = (
+            "Promising — Verification Required: привлекательность/соответствие оценены по "
+            "неполным или низкодостоверным данным; перед окончательным исключением требуется "
+            "целевая проверка полного официального описания, требований, актуальности кеша, "
+            "разделения обязанностей и требований, альтернативных квалификаций и компенсируемости. "
+            "Не считается готовой к подаче."
+        )
+    practical_reason = practical_reason[:280]
+    match["practical_group"] = practical_group
+    match["practical_group_reason"] = practical_reason
+    if verification_required:
+        attempts = int(extra.get("description_fetch_attempts") or 0)
+        fetched_dt = parse_dt(job.get("fetched_at")) if job.get("fetched_at") else None
+        if fetched_dt is not None and fetched_dt.tzinfo is None:
+            fetched_dt = fetched_dt.replace(tzinfo=UTC)
+        cache_fresh = bool(fetched_dt is not None and (now - fetched_dt).days <= 14)
+        source_rel = str(desc_info.get("source_reliability") or "unknown")
+        cls_counts = match.get("classification_summary") or {}
+        duty_excluded = int(cls_counts.get("future_duty") or 0) + int(cls_counts.get("service_info") or 0)
+        has_alt = any(
+            (r.get("status") in ("PARTIAL_MATCH", "TRANSFERABLE_MATCH"))
+            or re.search(r"\bor\s+equivalent\b|\brelated\s+(?:field|discipline)\b", str(r.get("requirement") or ""), re.I)
+            for r in (match.get("evidence_matrix") or [])
+        )
+        has_comp = bool(match.get("compensable"))
+        checks = [
+            {
+                "step": "full_job_description",
+                "status": "complete" if (desc_info.get("is_full") and desc_info.get("description_status") == "full" and not desc_info.get("truncated")) else "missing",
+                "action": "read/fetch the full official job description (fetch_job_description or browser_open)",
+            },
+            {
+                "step": "official_source",
+                "status": "confirmed" if source_rel == "high" else "verify",
+                "action": "verify on the employer's official careers page / ATS",
+            },
+            {
+                "step": "requirements_not_lost",
+                "status": "complete" if (desc_info.get("has_requirements_section") and match.get("semantic_used")) else "verify",
+                "action": "re-extract every essential/preferred requirement from the full JD",
+            },
+            {
+                "step": "cache_freshness",
+                "status": "fresh" if cache_fresh else "review",
+                "action": "re-check that stored description/cache is current; refetch if older than 14 days",
+            },
+            {
+                "step": "duties_vs_prerequisites",
+                "status": "reviewed" if duty_excluded else "verify",
+                "action": "ensure future duties/responsibilities are not treated as prerequisites",
+            },
+            {
+                "step": "alternative_qualification",
+                "status": "identified" if has_alt else "review",
+                "action": "check whether 'or equivalent' / related-field / transferable qualification is acceptable",
+            },
+            {
+                "step": "compensable_deficiency",
+                "status": "identified" if has_comp else "review",
+                "action": "distinguish compensable/trainable gaps from hard requirements",
+            },
+        ]
+        max_attempts = 2
+        if attempts >= max_attempts:
+            next_action = (
+                "Do not retry the same unavailable description; keep the vacancy in the "
+                "verification/clarification queue and report the missing data honestly."
+            )
+        else:
+            next_action = (
+                "Perform up to 2 targeted checks (full official advert + requirements/source) "
+                "before final exclusion; if still unavailable keep it in the verification queue."
+            )
+        match["verification_required"] = True
+        match["verification"] = {
+            "required": True,
+            "fetch_attempts": attempts,
+            "max_attempts": max_attempts,
+            "checks": checks,
+            "next_action": next_action,
+        }
+        if practical_group == "promising_verification_required":
+            match["priority_clarification"] = True
+    else:
+        match["verification_required"] = False
 
     questions = []
     for g in unknowns:
@@ -2520,6 +3240,7 @@ async def evaluate_job(
         "opportunity_confirmed": opp_value,
         "opportunity_potential": match.get("opportunity_potential"),
         "opportunity_confidence": opp_conf,
+        "opportunity_confidence_score": opp["confidence_score"],
         "opportunity_factors": opp_factors,
         "match_confidence": match.get("confidence"),
         "match_category": category,
@@ -2557,6 +3278,12 @@ async def evaluate_job(
             ) if extra.get(k) is not None
         },
         "group": group,
+        "practical_group": practical_group,
+        "practical_group_reason": practical_reason,
+        "verification_required": bool(match.get("verification_required")),
+        "verification": match.get("verification"),
+        "preliminary_match_range": match.get("preliminary_match_range"),
+        "description_status": desc_info.get("description_status"),
         "rank_points_components": rank_reasons,
         "rank_reasons": rank_reasons,
         "rank_basis": rank_basis,

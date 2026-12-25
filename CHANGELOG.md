@@ -2,6 +2,36 @@
 
 All notable changes to Work Researcher MCP are documented here.
 
+## [0.5.5] - 2026-12-25
+
+### Changed
+- **Pagination/budget hardening:** records always win the byte budget in search/evaluate/
+  list/observations/browser_extract_cards; diagnostics attach only when they fit with explicit
+  `diagnostics_compacted`/`diagnostics_omitted`; no empty stalled pages (minimal-record fallback,
+  explicit `page_budget_exceeded` with advancing cursor, incompatible/unknown cursor errors);
+  search metadata exposes `overall_total` vs `scope_total`; `get_job` packs wide description
+  batches with `remaining_job_ids`; `list_stored_jobs` enriches history only for the returned page.
+- **Opportunity Value v0.5.5:** Confirmed Opportunity, Potential Opportunity and Opportunity
+  Confidence; non-negated fact extraction; package/domain/training/rotation factors; unknown
+  salary neutral for Confirmed and lowers Confidence; practical groups `recommended` /
+  `promising_verification_required` / `not_recommended` with per-card reasons; hard-block and
+  mandatory-salary guards preserved; calibration 22 cases (95.5% category agreement, 100%
+  potential/confidence in range, 3.8/3.0pp mean deviation).
+- **Extraction fixes:** Workday labelled `remote type On Site` → `onsite`; multi-format
+  `work_modes`, `rotation_pattern`; Workday/Rigzone/Halliburton/Baker Hughes/SLB metadata, IDs and
+  canonical URLs; official-portal employer inference; MWD vs German m/w/d relevance; token-boundary
+  term coverage with geography/engineering synonyms; zero-relevance filter never drops partial
+  matches; detail pages inherit official employer/location/IDs; ObservationIn accepts
+  `requisition_id` and broader rotation/work-mode values.
+- **Candidate Match uncertainty:** partial/truncated JD → `preliminary_match` with range, no
+  final numeric; `description_status` + missing data; 7-check `verification` object with bounded
+  2-attempt fetch tracking; vague Advanced/Fluent English vs formal CEFR; HND "or equivalent"
+  conditional PARTIAL_MATCH; certificate timing fix (`certificates?`); cross-dimension duplicate
+  degree reconciliation; specialist years (MWD/LWD, mud logging) not credited by general tenure;
+  rotational/international location handling; UK RTW not inferred for foreign roles.
+- **Verification:** 263 pytest tests pass on Windows and WSL; real-data artifacts and live bounded
+  three-direction search checks recorded; release v0.5.5 tagged and pinned in Agent Workspace.
+
 ## [0.5.4] - 2026-12-25
 
 ### Changed

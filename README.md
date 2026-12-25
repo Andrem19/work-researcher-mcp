@@ -1,4 +1,4 @@
-# Work Researcher MCP v0.5.4
+# Work Researcher MCP v0.5.5
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -173,6 +173,44 @@ drive_file_id = "1pLauXGAd-Z9SGsacZisp0BXj6qhpaYnJ"
   warning; never delete working files or corrupt the index. A local file that
   is missing/corrupt while Drive is unreachable is marked unavailable and the
   MCP refuses to start/record an application with an unverified CV.
+
+## v0.5.5: Reliability & production acceptance — pagination, Opportunity, extraction, uncertainty
+
+- **Pagination/budget:** in every paged tool (`search_jobs`, `evaluate_jobs`, `list_stored_jobs`,
+  `submit_job_observations`, `browser_extract_cards`, `get_job`) useful records always win the
+  byte budget; diagnostics attach only when they fit and are marked `diagnostics_compacted` /
+  `diagnostics_omitted`. Empty pages with a stalled cursor are impossible: records are compacted
+  to fit, and if even a minimal record cannot fit an explicit `page_budget_exceeded` error page
+  advances the cursor. `overall_total`/`scope_total` clarify search vs delta scopes; incompatible
+  cursors return explicit errors; `get_job` packs long-description batches with `remaining_job_ids`.
+- **Opportunity Value:** Confirmed Opportunity (explicit, non-negated facts only), Potential
+  Opportunity (career direction/training/transferable value + bounded scenarios requiring
+  confirmation) and Opportunity Confidence (information coverage/completeness/source quality)
+  replace the single score logic; unknown salary is neutral for Confirmed and lowers Confidence,
+  never auto-low/auto-high. Three practical groups: `recommended`, `promising_verification_required`,
+  `not_recommended` with reasons; confirmed Hard Blocks and failed mandatory gates are never
+  overridden. Opportunity calibration: 22 independent cases — potential in range 100%, category
+  agreement 95.5%, confidence 100%, mean absolute deviation 3.8pp confirmed / 3.0pp potential.
+- **Card extraction:** labelled values are parsed instead of labels (`remote type On Site` →
+  `onsite`, not remote); Remote/Hybrid/On-site/Offshore/Onshore/Field/Rotational/FIFO/Residential
+  and Multiple Locations are distinguished (`work_modes`, `rotation_pattern`); Workday, Rigzone,
+  Halliburton, Baker Hughes and SLB company/location/requisition/source IDs are extracted with
+  portal-ownership inference only for official careers hosts; canonical URLs drop listing
+  tracking params; MWD no longer matches German `m/w/d` adverts; zero-relevance filtering never
+  drops a partial-keyword match.
+- **Candidate Match uncertainty:** partial/short/truncated JDs return `preliminary_match` (or
+  `insufficient_evidence`) with `candidate_match=null`, `preliminary_match_range`, missing data and
+  `verification_required` 7-check checklist (bounded max 2 fetch attempts); vague
+  "Advanced/Fluent English" without CEFR/test is `UNKNOWN` (not a Hard Block) for B2 while formal
+  C1/test requirements remain strict; HND/engineering "or equivalent" stays conditional
+  `PARTIAL_MATCH`; safety certificates with unknown timing never Hard Block; rotational roles
+  ignore Blackpool commute limits and international on-site roles are not false commute mismatches;
+  UK right-to-work never proves foreign work rights; specialist experience gaps (MWD/LWD, mud
+  logging) are not satisfied by general/data experience.
+- **Verification:** 263 tests pass on Windows and WSL (19 new v0.5.5 test modules); real-data
+  calibration/control artifacts under `data/backups/calibration_v055/` and
+  `data/backups/acceptance_v055/`; fresh-session MCP `get_status` reports 0.5.5/34 tools. Real
+  applications remain `awaiting_user_selection` (no vacancy was selected by the user).
 
 ## v0.5.4: Final stabilization — Candidate Match, Opportunity, pagination, browser & schemas
 
