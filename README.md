@@ -1,4 +1,4 @@
-# Work Researcher MCP v0.5.8
+# Work Researcher MCP v0.5.9
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -38,7 +38,7 @@ record_application ──► SQLite memory: never apply to the same job twice
   Jooble via free API keys); Totaljobs is browser-first and anti-bot
   protected boards (Indeed, CV-Library, Glassdoor, LinkedIn, GOV.UK Work
   Hub) feed into the same store through `submit_job_observations` using the
-  paced visible-Edge policy (v0.5.8).
+  paced visible-Edge policy (v0.5.8+) with verified Glassdoor/CV-Library extraction and full-JD workflows (v0.5.9).
 - **Cross-board deduplication** — the same vacancy posted on several boards
   merges into one canonical job (exact hash + fuzzy title/company matching).
 - **Paid-training-ad guard** — course marketing dressed up as "trainee"
@@ -175,6 +175,15 @@ drive_file_id = "1pLauXGAd-Z9SGsacZisp0BXj6qhpaYnJ"
   warning; never delete working files or corrupt the index. A local file that
   is missing/corrupt while Drive is unreachable is marked unavailable and the
   MCP refuses to start/record an application with an unverified CV.
+
+## v0.5.9: Glassdoor and CV-Library end-to-end extraction
+
+- **Glassdoor UK verified workflow:** `browser_open("https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=data+analyst&sc.location=Blackpool")` resolves the UK location via Glassdoor's public autocomplete to the canonical SEO SERP URL (`.../Job/blackpool-data-analyst-jobs-SRCH_IL.0,9_IC3527387_KO10,22.htm`) and opens it in one paced visible-Edge navigation (Blackpool test: HTTP 200, title "15 data analyst jobs in Blackpool"). `browser_extract_cards` now reads Glassdoor's real DOM (12 cards with title, company, location, salary, posted age, source_job_id=`jl`, source_page_url); "Show more" is correctly treated as a JD-pane expander, not pagination.
+- **Glassdoor full descriptions without Cloudflare detail pages:** direct `/job-listing/...` URLs still return Cloudflare 403 and are never opened by `fetch_job_description`. Instead each Glassdoor card carries `source_page_url`; `submit_job_observations` persists it (also auto-filled from the active SERP tab), and `fetch_job_description` reopens that SERP URL with `?jl=<source_job_id>` to extract the full JD from the selected detail pane (`JobDetails_jobDescription`; verified 5,232 chars for Perch Capital's Strategy Analyst).
+- **CV-Library direct URL & structured cards:** provider fallback now builds the working SEO URL `https://www.cv-library.co.uk/<query>-jobs-in-<place>?distance=<radius>` (verified 82 vacancies, HTTP 200, no challenge; generic `search-jobs?keywords=` was replaced). Extraction now returns company, cleaned location, `work_mode` (from "Hybrid in ..." or "Mode of working: ..."), salary + period, contract type, posted date, description snippet, source_job_id and `pagination.next_url` (`?page_number=2`). Full JDs come from HTTP 200 detail pages (`JobView_jobDescription`; verified 3,369 chars for Snowflake Data Analyst).
+- **Observation/report integrity:** `ObservationIn` accepts relative Glassdoor ages (`30d+`, `17d`) as approximate `posted_at`; `source_page_url` is persisted/exposed via `get_job`; CV-Library canonical card links drop ephemeral `search_id`/`locationHash`; provider coverage fallbacks now use working direct URLs.
+- **Skill/instructions v0.5.9:** adds mandatory Glassdoor and CV-Library verified workflows (location resolution, `source_page_url`, never opening Glassdoor `/job-listing/` directly, SERP-pane JD fetch, CV-Library pagination/direct-employer saving).
+- **Verification:** 305 tests pass on Windows and WSL Linux (7 new v0.5.9 tests covering URL builders, real DOM fixtures via Playwright routing, observation source_page_url and Glassdoor SERP fetch). Evaluation engine unchanged (`evidence-match-v0.5.7`); no real applications submitted.
 
 ## v0.5.8: Paced anti-bot browser architecture for protected job boards
 

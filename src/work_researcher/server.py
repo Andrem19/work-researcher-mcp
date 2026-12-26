@@ -37,7 +37,12 @@ from . import applicant_profile as profile_mod
 from . import persistence as db
 from . import statement as statement_mod
 from . import tracker as tracker_mod
-from .browser import pacing_config
+from .browser import (
+    glassdoor_base_serp_url,
+    glassdoor_select_job_url,
+    is_glassdoor_serp_url,
+    pacing_config,
+)
 from .config import Settings, ensure_dirs, load_settings, set_active_profile
 from .domain import JobCard, SearchParams
 from .providers import BROWSER_ONLY_NOTES, run_search
@@ -80,6 +85,7 @@ INSTRUCTIONS = (
     "pass structured arguments as JSON objects/arrays (never JSON strings). State persists after compaction: reuse search_id / "
     "cv_pinning / coverage / list_stored_jobs; retry a failed operation at most once with a different approach, "
     "then report an honest blocker.\n"
+    "V0.5.9 GLASSDOOR & CV-LIBRARY (MANDATORY): Glassdoor UK search uses browser_open('https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=<q>&sc.location=<place>') — MCP resolves the UK location to the canonical location SERP URL; browser_extract_cards returns Glassdoor cards with source_page_url (never treat 'Show more' show-more-cta as pagination; it expands the JD pane). Pass source_page_url to submit_job_observations (auto-filled from the active SERP if omitted); NEVER open /job-listing/ directly (Cloudflare 403) — fetch_job_description (ONE Glassdoor job per call) automatically reopens source_page_url with ?jl=<source_job_id> and extracts the full JD from the selected SERP pane (5k+ chars); relative ages like 30d+/17d are accepted. CV-Library uses the direct SEO URL https://www.cv-library.co.uk/<query-slug>-jobs-in-<place-slug>?distance=<radius> (provided in browser fallback; not the generic search-jobs page); extract_cards returns company/location/work_mode/salary/contract/posted/snippet + pagination.next_url (?page_number=2); read all card pages then next_url, save relevant direct-employer cards even when most are agencies, and report partial/empty honestly; fetch_job_description (one job per call) extracts JobView_jobDescription from HTTP 200 detail pages. "
     "V0.5.8 PACED ANTI-BOT POLICY (MANDATORY): Indeed, Totaljobs, Glassdoor, CV-Library, LinkedIn and learned/configured blocked hosts run in the real headed Edge profile with engine pacing (random 1-2s action delay, 2-4s navigation delay, max 3 consecutive navigations then 10-20s cooldown); do NOT pass headless=true, manually reopen pages in a burst, bypass delays, or open multiple protected pages in one call. get_status().browser_pacing shows the active policy; extra hosts are learned and persisted after the first challenge. On status/code=challenge_required or Cloudflare/Akamai/403/429: STOP automatic retries for that source immediately, keep already fetched data, ask the user to complete verification in the visible Edge window, then call browser_snapshot/browser_wait to confirm the real page; retry ONLY pending_challenge_job_ids once if needed. Never bypass CAPTCHA/MFA/paywall or automatically reopen a challenged URL. Use manual_review_url/direct link or the original employer/ATS posting when manual verification is unavailable. fetch_job_description processes at most ONE protected job per call (fast official ATS jobs stay batched) and returns challenge_required_job_ids, pending_challenge_job_ids and manual_review_urls; record browser-pass statuses honestly (challenge_required|manual_review|blocked...). "
     "V0.5.6 WORKFLOW (MANDATORY): search_jobs/browser_extract_cards/submit_job_observations are PRELIMINARY only. "
     "Pin explicit cv_id+role_domain on the first search_jobs and every NEW browser context; an existing search_id inherits its stored CV/domain and rejects conflicts "
@@ -835,6 +841,8 @@ _EXTRACT_JD_JS = r"""
     '[data-testid="job-description"]',
     '[data-at="job-ad-content"]',
     '#jobDescriptionText',
+    '[class*="JobDetails_jobDescription" i]',
+    '[class*="JobView_jobDescription" i]',
     '.job-description',
     '[class*="jobDescription" i]',
     '[class*="job-description" i]',
@@ -857,7 +865,8 @@ _EXTRACT_JD_JS = r"""
     if (t.length >= 200 && t.length > best.length) {
       best = t;
       bestSel = sel;
-      if (t.length >= 600 && sel !== 'main' && sel !== 'article') break;
+      // First specific JD container with real content wins over broad main/article/body.
+      if (sel !== 'main article' && sel !== 'article' && sel !== 'main') break;
     }
   }
   if (!best) {
@@ -1739,8 +1748,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             })
         for bname, note in (
             ("indeed", "paced visible Edge browser_open uk.indeed.com → submit_job_observations"),
-            ("cv-library", "paced visible Edge browser_open www.cv-library.co.uk → submit_job_observations"),
-            ("glassdoor", "paced visible Edge browser_open www.glassdoor.co.uk → submit_job_observations"),
+            ("cv-library", "paced visible Edge: open https://www.cv-library.co.uk/<query>-jobs-in-<place>?distance=<radius> → browser_extract_cards → submit_job_observations; one job per fetch_job_description"),
+            ("glassdoor", "paced visible Edge: browser_open https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=<q>&sc.location=<place> (MCP resolves canonical SERP) → extract_cards → submit with source_page_url; full JD via fetch_job_description (SERP ?jl= pane)"),
             ("linkedin", "careful/manual only (ToS); save links via submit_job_observations"),
         ):
             source_plan.append({
@@ -3090,6 +3099,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "external_identity": extra.get("external_identity"),
                     "verification_status": extra.get("verification_status"),
                     "attractiveness_reasons": extra.get("attractiveness_reasons"),
+                    "source_page_url": extra.get("source_page_url"),
                     "manual_review_required": bool(extra.get("manual_review_required")),
                     "manual_review_reason": extra.get("manual_review_reason"),
                     "manual_review_url": extra.get("manual_review_url"),
@@ -3328,6 +3338,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         "error_message": "unknown job_id", "retryable": False,
                     })
                 else:
+                    try:
+                        job["_extra_parsed"] = json.loads(job.get("extra") or "{}")
+                    except (TypeError, ValueError):
+                        job["_extra_parsed"] = {}
                     jobs.append(job)
         if jobs:
             paced_mode = any(
@@ -3532,11 +3546,26 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "error_message": "no URL", "retryable": False,
                 })
                 continue
+            fetch_url = url
+            if source_for_url(url, settings) == "glassdoor":
+                extra = job.get("_extra_parsed") or {}
+                serp = extra.get("source_page_url")
+                gd_id = job.get("source_job_id")
+                if not gd_id:
+                    try:
+                        from urllib.parse import parse_qs as _pqs, urlsplit as _urlsplit
+                        gd_id = (_pqs(_urlsplit(url).query).get("jl") or [None])[0]
+                    except Exception:  # noqa: BLE001
+                        gd_id = None
+                if serp and gd_id and is_glassdoor_serp_url(serp):
+                    # Full JD lives in the SERP detail pane selected by ?jl=;
+                    # direct /job-listing/ URLs are Cloudflare-protected.
+                    fetch_url = glassdoor_select_job_url(serp, gd_id) or url
             job_paced = is_paced_url(settings, url)
             item_timeout_s = FETCH_PACED_ITEM_TIMEOUT_S if job_paced else FETCH_ITEM_TIMEOUT_S
             timeout_s = min(item_timeout_s, max(2.0, remaining_budget))
 
-            async def _do_fetch(target_url: str = url) -> dict[str, Any]:
+            async def _do_fetch(target_url: str = fetch_url) -> dict[str, Any]:
                 # Keep the single-argument call contract used by test doubles and
                 # existing wrappers; BrowserSession.open returns the challenge
                 # payload directly when the protected page is blocked.
@@ -4164,6 +4193,21 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 extra_obs["verification_status"] = obs.verification_status
             if obs.attractiveness_reasons:
                 extra_obs["attractiveness_reasons"] = list(obs.attractiveness_reasons)
+            source_page_url = obs.source_page_url
+            if not source_page_url and obs.source.strip().lower() == "glassdoor":
+                try:
+                    from .browser import get_session as _get_browser_session
+                    _bs = _get_browser_session(settings)
+                    if _bs.running and _bs._page is not None:
+                        cur_u = _bs._page.url
+                        if is_glassdoor_serp_url(cur_u):
+                            source_page_url = glassdoor_base_serp_url(cur_u) or None
+                except Exception:  # noqa: BLE001
+                    source_page_url = None
+            if source_page_url:
+                spu = str(source_page_url).strip()
+                if spu.startswith(("http://", "https://")) and len(spu) <= 600:
+                    extra_obs["source_page_url"] = spu
             if obs.work_mode:
                 extra_obs["work_mode"] = obs.work_mode
                 extra_obs["work_mode_source"] = "observed_payload"

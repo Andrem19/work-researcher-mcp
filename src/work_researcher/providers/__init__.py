@@ -30,11 +30,11 @@ BROWSER_BOARDS: dict[str, dict[str, str]] = {
     },
     "cv-library": {
         "status": "browser_required",
-        "fallback": "paced visible Edge: browser_open https://www.cv-library.co.uk/search-jobs?keywords=<keywords> → submit_job_observations(search_id=...); stop on challenge",
+        "fallback": "paced visible Edge: browser_open https://www.cv-library.co.uk/<query>-jobs-in-<place>?distance=<radius> → extract_cards (all offsets + next_url) → submit_job_observations(search_id=...); full JD via fetch_job_description; stop on challenge",
     },
     "glassdoor": {
         "status": "browser_required",
-        "fallback": "paced visible Edge: browser_open https://www.glassdoor.co.uk → select UK country/region → search → submit_job_observations(search_id=...); stop on challenge",
+        "fallback": "paced visible Edge: browser_open https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=<q>&sc.location=<place> (MCP resolves canonical SERP) → extract_cards → submit with source_page_url; full JD via fetch_job_description (SERP ?jl= pane, never direct /job-listing/); stop on challenge",
     },
     "linkedin": {
         "status": "skipped_by_domain",
@@ -56,8 +56,10 @@ BROWSER_ONLY_NOTES = {
     "cv-library": "CV-Library blocks non-browser clients. Use paced visible Edge; stop on challenge.",
     "linkedin": "LinkedIn aggressively blocks automation and its ToS forbid it. "
                 "Manual or careful browser use only.",
-    "glassdoor": "Glassdoor blocks non-browser clients. Browser only — select the UK "
-                 "country/region (default may be US → 0 results); never bypass CAPTCHA/paywall.",
+    "glassdoor": "Glassdoor blocks non-browser clients. Use paced visible Edge with "
+                 "browser_open https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=<q>&sc.location=<place> "
+                 "(MCP resolves the UK location to the canonical SERP URL); never open /job-listing/ "
+                 "directly (Cloudflare 403) — full JDs come from fetch_job_description via selected SERP pane.",
     "findajob": "GOV.UK Work Hub (jobs.service.gov.uk/jobs/search?keywords=...) renders results as "
                 "a JS SPA — HTTP returns a shell. Search with browser_open on "
                 "https://www.jobs.service.gov.uk/jobs/search?keywords=<query>&locationId=&location=<place> "
@@ -84,7 +86,43 @@ def _method_for(name: str, settings: Settings) -> str:
     return "html"
 
 
+def _cv_library_search_url(query: SearchQuery) -> str:
+    from urllib.parse import quote_plus
+
+    from ..textutils import slugify
+
+    kw = slugify(query.query) or "jobs"
+    loc = (query.location or "").strip()
+    distance = int(query.radius_miles or 50)
+    if loc and loc.lower() not in ("uk", "united kingdom", "remote", "anywhere", "nationwide"):
+        loc_slug = slugify(loc)
+        if loc_slug:
+            return f"https://www.cv-library.co.uk/{quote_plus(kw)}-jobs-in-{loc_slug}?distance={distance}"
+    return f"https://www.cv-library.co.uk/{quote_plus(kw)}-jobs?distance={distance}"
+
+
+def _glassdoor_search_url(query: SearchQuery) -> str:
+    from urllib.parse import quote_plus
+
+    kw = quote_plus((query.query or "").strip())
+    loc = (query.location or "").strip()
+    url = f"https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword={kw}"
+    if loc and loc.lower() not in ("uk", "united kingdom", "remote", "anywhere", "nationwide"):
+        url += f"&sc.location={quote_plus(loc)}"
+    return url
+
+
 def _fallback_for(name: str, query: SearchQuery) -> str | None:
+    if name == "glassdoor":
+        return (
+            f"paced visible Edge: browser_open {_glassdoor_search_url(query)} "
+            "→ browser_extract_cards → submit_job_observations(search_id=...)"
+        )
+    if name == "cv-library":
+        return (
+            f"paced visible Edge: browser_open {_cv_library_search_url(query)} "
+            "→ browser_extract_cards → submit_job_observations(search_id=...)"
+        )
     if name in BROWSER_BOARDS:
         return BROWSER_BOARDS[name]["fallback"]
     if name == "findajob":

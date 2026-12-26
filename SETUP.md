@@ -81,7 +81,26 @@ candidate even if another task changes the default profile in `config.toml`.
 Without keys the server still searches Reed(HTML) + Earthworks and provides the
 browser-first paced Totaljobs pass; `get_status` shows missing credentials.
 
-## 2b. Anti-bot protected job boards (v0.5.8)
+## 2b. Anti-bot protected job boards (v0.5.8+; Glassdoor/CV-Library v0.5.9)
+
+**Glassdoor:** use `browser_open("https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=<query>&sc.location=<place>")`
+— the MCP resolves the UK location to the canonical SERP URL (e.g. Blackpool `IC3527387`)
+and opens it in the paced visible Edge profile. `browser_extract_cards` returns real cards
+with `source_page_url`; save them with `submit_job_observations`. Never open `/job-listing/`
+directly (Cloudflare 403). Call `fetch_job_description` with one Glassdoor job per call:
+it reopens the saved SERP URL with `?jl=<source_job_id>` and reads the full JD from the
+selected detail pane. If location resolution ever falls back to UK-wide, use
+`browser_type("#searchBar-location", "<place>")`, `browser_wait(selector='li[role="option"]')`,
+then `browser_click("li[role='option']:has-text('<place>')")`.
+
+**CV-Library:** use the direct SEO URL returned by the provider fallback:
+`https://www.cv-library.co.uk/<query-slug>-jobs-in-<place-slug>?distance=<radius>`
+(never rely on generic `search-jobs?keywords=`). Read every `browser_extract_cards` page
+via `has_more`/`next_offset`, then follow `pagination.next_url` (`?page_number=2`);
+extract includes company, location, work_mode, salary+period, contract_type, posted_at,
+snippet and source_job_id. Save relevant direct-employer cards even if the page is
+agency-heavy; `fetch_job_description` (one job per call) reads full `JobView_jobDescription`.
+
 
 Indeed, Totaljobs, Glassdoor, CV-Library, LinkedIn and configured/learned blocked
 hosts always use the real headed Edge profile with engine pacing: random 1-2s

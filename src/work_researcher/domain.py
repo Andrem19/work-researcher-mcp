@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -125,6 +125,7 @@ class ObservationIn(BaseModel):
     discovered_via: str | None = None
     verification_status: str | None = None
     attractiveness_reasons: list[str] | None = None
+    source_page_url: str | None = None
 
     @field_validator("attractiveness_reasons", mode="before")
     @classmethod
@@ -136,6 +137,22 @@ class ObservationIn(BaseModel):
         if isinstance(value, (list, tuple)):
             return [str(x).strip() for x in value if str(x).strip()][:10]
         raise ValueError("attractiveness_reasons must be a list of strings or a ';'-separated string")
+
+    @field_validator("posted_at", mode="before")
+    @classmethod
+    def _parse_relative_posted_at(cls, value: Any) -> Any:
+        if value is None or isinstance(value, datetime):
+            return value
+        if isinstance(value, str):
+            raw = value.strip().lower()
+            if not raw:
+                return None
+            m = re.match(r"^(\d+)\s*d\+?$", raw) or re.search(r"(\d+)\s+days?\s+ago", raw)
+            if m:
+                return datetime.now(UTC) - timedelta(days=int(m.group(1)))
+            if raw in ("today", "just posted", "new"):
+                return datetime.now(UTC)
+        return value
 
     @field_validator("verification_status")
     @classmethod
@@ -176,6 +193,7 @@ class ObservationIn(BaseModel):
         _merge("rotation_pattern", "rotationPattern", "work_pattern", "rotation")
         _merge("source_job_id", "sourceJobId", "external_id")
         _merge("requisition_id", "requisitionId", "req_id")
+        _merge("source_page_url", "search_url", "source_search_url")
         # Known metadata emitted by browser extraction (derived/provenance only).
         for meta in ("canonical_url_key", "external_identity", "frame_url", "extraction"):
             d.pop(meta, None)

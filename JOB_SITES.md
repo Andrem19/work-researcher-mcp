@@ -1,4 +1,4 @@
-# UK Job Boards — Coverage Map (v0.5.8)
+# UK Job Boards — Coverage Map (v0.5.9)
 
 Support tiers used by Work Researcher MCP:
 
@@ -16,8 +16,8 @@ Support tiers used by Work Researcher MCP:
 | [Jooble](https://www.jooble.org) | api-key | When unconfigured returns `status="not_configured"` (no repeated error spam) |
 | [GOV.UK Work Hub](https://www.jobs.service.gov.uk/jobs) | browser | JS SPA (`status="browser_required"` in HTTP). Results URL is `/jobs/search?keywords=<q>&locationId=&location=<place>` (old `/jobs?keywords=` lands on homepage with 0 cards). Hosts BOTH Civil Service and non-CS employers — check the actual employer before treating as Civil Service |
 | [Indeed UK](https://uk.indeed.com) | browser (paced) | High-volume board; preserves `jk`/`vjk` identity while stripping tracking params; Cloudflare/403 -> `challenge_required`, stop and use `manual_review_url` |
-| [CV-Library](https://www.cv-library.co.uk) | browser (paced) | Akamai-protected; paced visible Edge only; 403 -> `challenge_required`/manual review |
-| [Glassdoor](https://www.glassdoor.co.uk) | browser (paced) | Browser only — select the UK country/region first (default region can yield 0 results); detail-page 403 -> `challenge_required`/manual review; never bypass CAPTCHA/paywall |
+| [CV-Library](https://www.cv-library.co.uk) | browser (paced) | Direct SEO URL `/<query>-jobs-in-<place>?distance=<radius>` (fallback-provided); `extract_cards` returns company/location/work_mode/salary/contract/snippet + `pagination.next_url`; detail pages HTTP 200 with `fetch_job_description` |
+| [Glassdoor](https://www.glassdoor.co.uk) | browser (paced) | `browser_open .../jobs.htm?sc.keyword=<q>&sc.location=<place>` resolves to canonical SERP; `extract_cards` reads cards + `source_page_url`; full JD via `fetch_job_description` using SERP `?jl=` pane; direct `/job-listing/` remains Cloudflare 403 and is never opened |
 | [LinkedIn Jobs](https://www.linkedin.com/jobs) | manual/restricted | ToS restrict automation; save links and follow external employer ATS URLs (Oracle/Taleo/SelectMinds ≠ Easy Apply) |
 | [Civil Service Jobs](https://www.jobsearch.civilservicejobs.service.gov.uk) | browser | Statement-assessed applications; `check_statement` mandatory before submission |
 | [NHS Jobs](https://www.jobs.nhs.uk) | browser | Employer portal for NHS roles |

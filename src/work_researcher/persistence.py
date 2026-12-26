@@ -493,6 +493,11 @@ async def upsert_jobs(
                         elif not merged_extra.get("salary_source"):
                             merged_extra[k] = v
                         continue
+                    if k == "source_page_url":
+                        # A newer observation's current SERP context immediately
+                        # supersedes a stale/old glassdoor search URL.
+                        merged_extra[k] = v
+                        continue
                     if k == "observed_at":
                         dt = parse_dt(v if isinstance(v, str) else str(v))
                         if dt is not None:

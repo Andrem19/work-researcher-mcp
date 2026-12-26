@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "work-researcher-mcp"
-version = "0.5.8"
+version = "0.5.9"
 description = "Local MCP server for UK job search, CV management and job applications"
 readme = "README.md"
 requires-python = ">=3.12"

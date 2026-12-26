@@ -103,6 +103,14 @@ get_status / manage_profiles list
   `actual_cv_id`/`actual_cv_filename`. Unknown/ambiguous result → `pending_verification`
   (never submit, never resubmit); repeats are idempotent; foreign/mismatched confirmations
   are refused.
+- **Glassdoor/CV-Library extraction (v0.5.9):** Glassdoor friendly search URLs with
+  `sc.location` resolve to the canonical SERP URL; cards include `source_page_url` and
+  `source_job_id` (`jl`), and full JDs are fetched from the SERP `?jl=` detail pane (never
+  direct `/job-listing/`, which remains Cloudflare 403). CV-Library uses direct SEO URLs
+  `/<query>-jobs-in-<place>?distance=<radius>`, extracts company/location/work_mode/salary/
+  contract/snippet + `pagination.next_url`, and reads full `JobView_jobDescription` from
+  HTTP 200 detail pages. Relative ages (`30d+`) are accepted; `source_page_url` persists in
+  job extras and is auto-filled from the active Glassdoor SERP tab.
 - **Paced anti-bot browser (v0.5.8):** anti-bot protected sources (Indeed, Totaljobs,
   Glassdoor, CV-Library, LinkedIn + configured/learned blocked hosts) always use the
   real headed Edge profile with engine pacing (1-2s action delay, 2-4s navigation delay,

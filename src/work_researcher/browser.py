@@ -27,10 +27,10 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote_plus, urlencode, urlparse, urlsplit, urlunsplit
 
 from .config import Settings
-from .textutils import detect_currency
+from .textutils import detect_currency, slugify
 
 _TAGGER_JS = r"""
 (offset = 0) => {
@@ -1123,7 +1123,7 @@ _EXTRACT_CARDS_JS = r"""
       const u = new URL(raw, location.href);
       u.hash = '';
       for (const k of ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term',
-                       'utm_content', 'trk', 'from', 'src', 'ref']) {
+                       'utm_content', 'trk', 'from', 'src', 'ref', 'search_id', 'locationHash']) {
         u.searchParams.delete(k);
       }
       return u.href;
@@ -1191,7 +1191,7 @@ _EXTRACT_CARDS_JS = r"""
     try {
       const u = new URL(href);
       const host = u.hostname.toLowerCase();
-      const sourceKeys = ['jk', 'jobId', 'job_id', 'jobid', 'id', 'vacancyId', 'vacancy_id', 'gh_jid', 'ashby_jid'];
+      const sourceKeys = ['jk', 'jobId', 'job_id', 'jobid', 'jl', 'id', 'vacancyId', 'vacancy_id', 'gh_jid', 'ashby_jid'];
       for (const k of sourceKeys) {
         const v = u.searchParams.get(k);
         if (v && !sourceId) sourceId = clean(v, 60);
@@ -1270,7 +1270,7 @@ _EXTRACT_CARDS_JS = r"""
     const explicitAttr = attrOf(card, a, ['data-work-mode', 'data-workmode', 'data-remote']);
     const text = textOf(card, 1600) || '';
     const labeled = extractLabeledValue(text, [
-      'remote\\s+type', 'work\\s+mode', 'workplace\\s+type', 'work\\s+arrangement', 'location\\s+type',
+      'remote\\s+type', 'work\\s+mode', 'mode\\s+of\\s+working', 'workplace\\s+type', 'work\\s+arrangement', 'location\\s+type',
     ]);
     let parsed;
     if (explicitAttr) {
@@ -1384,18 +1384,22 @@ _EXTRACT_CARDS_JS = r"""
     for (const pair of patterns) if (pair[1].test(raw)) return pair[0];
     return null;
   };
-  const strongCardSel = '[data-job-id],[data-jobkey],[data-jk],[data-requisition-id],'
-    + '[data-qa*="job-card" i],[data-testid*="job-card" i],[class*="job-card" i],'
+  const strongCardSel = '[data-job-id],[data-jobid],[data-jobkey],[data-jk],[data-requisition-id],'
+    + '[data-qa*="job-card" i],[data-testid*="job-card" i],[data-test="jobListing"],'
+    + '[class*="JobCard_jobCard" i],[class*="JobsList_jobListItem" i],[class*="job-card" i],'
     + '[class*="job-result" i],[class*="job-listing" i],[class*="job-item" i],'
     + '[class*="vacancy-card" i],[class*="search-result" i],[class*="result-card" i],'
     + 'article,li,[role="listitem"]';
   const cardContainers = strongCardSel;
   const strongCardLike = (el) => {
     if (!el) return false;
-    if (el.hasAttribute('data-job-id') || el.hasAttribute('data-jobkey') || el.hasAttribute('data-jk')
+    if (el.hasAttribute('data-job-id') || el.hasAttribute('data-jobid') || el.hasAttribute('data-jobkey') || el.hasAttribute('data-jk')
         || el.hasAttribute('data-requisition-id')) return true;
+    if (/^joblisting$/i.test(el.getAttribute('data-test') || '')) return true;
     const cls = ' ' + [el.getAttribute('class') || '', el.getAttribute('data-qa') || '',
       el.getAttribute('data-testid') || ''].join(' ') + ' ';
+    if (/^job-card-/i.test(el.getAttribute('data-qa') || '')) return true;
+    if (/JobCard_jobCard|JobsList_jobListItem/i.test(cls)) return true;
     // Token-aware: c-card-job-item matches, but BEM children such as
     // c-card-job-item__title and c-footer__job-item do NOT (so Airswift's
     // article is the card container, never only its title paragraph/footer).
@@ -1441,6 +1445,14 @@ _EXTRACT_CARDS_JS = r"""
     }
     if (/(?:^|\.)linkedin\.com$/.test(host)) {
       return /\/jobs\/view\/\d+/.test(path) || /^\d{4,}$/.test(u.searchParams.get('currentJobId') || '');
+    }
+    if (/(?:^|\.)glassdoor\.(?:co\.uk|com|ie)$/.test(host)) {
+      // Glassdoor job cards use /job-listing/<slug>...?jl=<id>; the hidden
+      // /partner/jobListing.htm overlay and nav links are not job cards.
+      return /^\/job-listing\/[a-z0-9]/i.test(path);
+    }
+    if (/(?:^|\.)cv-library\.co\.uk$/.test(host)) {
+      return /^\/job\/\d{5,}(?:\/|$)/i.test(path);
     }
     if (/(?:^|\.)rigzone\.com$/.test(host)) return /\/oil\/jobs\/postings\/\d+/.test(path);
     if (/myworkdayjobs\.com$|\.wd\d+\.myworkdayjobs\.com$/.test(host)) {
@@ -1508,21 +1520,26 @@ _EXTRACT_CARDS_JS = r"""
           && !/\d{4,}/.test(href)) continue;
       const container = card || a.parentElement || a;
       let company = fieldText(container, [
-        '[data-company]', '[itemprop="hiringOrganization"]', '[class*="company" i]',
-        '[class*="employer" i]', '[class*="recruiter" i]', '[data-qa*="company" i]',
-        '[data-testid*="company" i]',
+        '[data-company]', '[data-qa*="company" i]', '[data-testid*="employerName" i]',
+        '[class*="compactEmployerName" i]', '[class*="employerName" i]',
+        '[itemprop="hiringOrganization"]', '[class*="company" i]',
+        '[class*="employer" i]', '[class*="recruiter" i]', '[data-testid*="company" i]',
       ]) || null;
       let locationText = fieldText(container, [
-        '[data-location]', '[itemprop="jobLocation"]', '[class*="location" i]',
-        '[class*="place" i]', '[data-qa*="location" i]', '[data-testid*="location" i]',
+        '[data-location]', '[data-qa*="location" i]', '[data-testid="emp-location"]',
+        '[itemprop="jobLocation"]', '[class*="JobCard_location" i]',
+        '[class*="location" i]', '[class*="place" i]', '[data-testid*="location" i]',
       ]) || null;
       const salaryRaw = fieldText(container, [
-        '[data-salary]', '[itemprop*="salary" i]', '[class*="salary" i]',
-        '[class*="pay" i]', '[data-qa*="salary" i]', '[data-testid*="salary" i]',
+        '[data-salary]', '[data-qa*="salary" i]', '[data-testid="detailSalary"]',
+        '[itemprop*="salary" i]', '[class*="salaryEstimate" i]',
+        '[class*="salary" i]', '[class*="pay" i]', '[data-testid*="salary" i]',
       ]) || null;
       let posted = null;
       for (const sel of [
-        'time[datetime]', '[data-posted]', '[data-posted-at]',
+        'time[datetime]', 'time[data-qa*="posted" i]', '[data-qa*="posted" i]',
+        '[data-testid="job-age"]', '[class*="listingAge" i]',
+        '[data-posted]', '[data-posted-at]',
         '[class*="posted" i]', '[class*="date" i]', '[data-testid*="date" i]',
       ]) {
         const el = pick(container, sel);
@@ -1547,12 +1564,54 @@ _EXTRACT_CARDS_JS = r"""
       const portalMeta = parsePortalMeta(container, rawText, href, frameId, title);
       company = company || portalMeta.company || null;
       locationText = locationText || portalMeta.location || null;
+      let hostForMeta = '';
+      try { hostForMeta = new URL(href).hostname.toLowerCase(); } catch (e) {}
+      // CV-Library prefixes the location line with the work mode
+      // ("Hybrid in Manchester, Greater Manchester (40 miles)") and appends a
+      // distance; split it into structured work_mode + a clean place name.
+      let locMode = null;
+      if (locationText) {
+        const lm = String(locationText).match(/^(Hybrid|Remote|On[- ]?site|Onsite|Field|Offshore)\s+in\s+(.+)$/i);
+        if (lm) {
+          const rawMode = lm[1].toLowerCase().replace(/[^a-z]/g, '');
+          locMode = rawMode === 'onsite' ? 'onsite' : rawMode;
+          locationText = clean(lm[2], 140);
+        }
+        if (/(?:^|\.)(?:cv-library\.co\.uk|glassdoor\.(?:co\.uk|com|ie))$/.test(hostForMeta)) {
+          locationText = clean(String(locationText).replace(/\s*\(\d+(?:\.\d+)?\s*miles?\)\s*$/i, ''), 140);
+        }
+      }
       const ids = parseIds(container, a, href, rawText);
       const workInfo = detectWorkMode(container, a);
+      let explicitMode = null;
+      // CV-Library also states the mode inside the description snippet
+      // ("Mode of working: Hybrid /2 days in office"); only this host uses the
+      // override because Workday's labelled "remote type" values are already
+      // handled precisely by detectWorkMode.
+      if (/(?:^|\.)cv-library\.co\.uk$/.test(hostForMeta)) {
+        const em = String(rawText || '').match(/(?:work\s*mode|mode\s+of\s+working)\s*[:\-]?\s*(hybrid|remote|on[- ]?site|onsite|field|offshore)\b/i);
+        if (em) {
+          const rawM = em[1].toLowerCase().replace(/[^a-z]/g, '');
+          explicitMode = rawM === 'onsite' ? 'onsite' : rawM;
+        }
+      }
+      if (explicitMode || locMode) {
+        // A labelled mode ("Mode of working: Hybrid", "Hybrid in <place>")
+        // is authoritative over generic phrase guesses (e.g. "in office").
+        workInfo.work_mode = explicitMode || locMode;
+        workInfo.work_modes = null;
+      }
       const contractType = detectContract(container, a);
-      let snippet = rawText || textOf(container, 900);
-      for (const p of [title, company, locationText, salaryRaw, posted]) {
-        if (p) snippet = snippet.split(p).join(' ');
+      const descSnippet = fieldText(container, [
+        '[data-test="descSnippet"]', '[class*="jobDescriptionSnippet" i]',
+        '[data-qa*="description" i]', '[class*="descText" i]',
+        '[class*="desktopDescription" i]',
+      ]);
+      let snippet = descSnippet || rawText || textOf(container, 900);
+      if (!descSnippet) {
+        for (const p of [title, company, locationText, salaryRaw, posted]) {
+          if (p) snippet = snippet.split(p).join(' ');
+        }
       }
       snippet = clean(snippet, 220);
       const cardObj = {
@@ -1701,6 +1760,8 @@ _EXTRACT_CARDS_JS = r"""
       const dt = ((el.getAttribute('data-testid') || '') + ' '
         + (el.getAttribute('data-qa') || '') + ' '
         + (el.getAttribute('data-automation-id') || '')).toLowerCase();
+      // Glassdoor's data-test="show-more-cta" is a job-detail panel expand
+      // toggle ("Show more"/"Show less"), NOT result pagination.
       const navMeta = `${label} ${aria} ${titleAttr} ${cls} ${dt}`;
       // Never mistake First / Previous / Last ("»", ">>", "Last Page") for Next.
       if (/\b(?:last|first|prev|previous)\b/i.test(navMeta) && !/\bnext\b/i.test(navMeta)) continue;
@@ -1847,6 +1908,7 @@ def _canonical_card_href(raw: str | None) -> str | None:
         drop = {
             "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
             "trk", "from", "src", "ref", "q", "s", "sk", "sl", "search", "page",
+            "search_id", "locationHash",
         }
         query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in drop]
         return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
@@ -2353,6 +2415,172 @@ def source_for_host(host: str) -> str:
             if h == suffix or h.endswith("." + suffix):
                 return source
     return h
+
+
+_GLASSDOOR_HOSTS = ("glassdoor.co.uk", "glassdoor.com", "glassdoor.ie")
+_GLASSDOOR_LOCATION_CACHE: dict[tuple[str, str], list[dict[str, Any]]] = {}
+_GLASSDOOR_UK_WORDS = {"", "uk", "united kingdom", "remote", "anywhere", "nationwide"}
+
+
+def glassdoor_base_serp_url(url: str | None) -> str:
+    """Canonical Glassdoor search-results URL (without ?jl= selection)."""
+    try:
+        p = urlsplit(str(url or "").strip())
+        host = (p.hostname or "").lower()
+        if not any(host == h or host.endswith("." + h) for h in _GLASSDOOR_HOSTS):
+            return ""
+        path = p.path or ""
+        low = path.lower()
+        if not low.startswith("/job/") or low.startswith("/job-listing"):
+            return ""
+        return urlunsplit((p.scheme or "https", p.netloc, path, "", ""))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def is_glassdoor_serp_url(url: str | None) -> bool:
+    return bool(glassdoor_base_serp_url(url))
+
+
+def glassdoor_select_job_url(serp_url: str | None, job_listing_id: str | int | None) -> str:
+    """Add ?jl=<jobListingId> to a Glassdoor SERP URL to select its detail pane."""
+    base = glassdoor_base_serp_url(serp_url) or str(serp_url or "")
+    if not base or not job_listing_id:
+        return base
+    try:
+        p = urlsplit(base)
+        q = parse_qs(p.query, keep_blank_values=True)
+        q["jl"] = [str(job_listing_id)]
+        flat = {k: (v[0] if isinstance(v, list) and v else "") for k, v in q.items()}
+        return urlunsplit((p.scheme, p.netloc, p.path, urlencode(flat), ""))
+    except Exception:  # noqa: BLE001
+        return base
+
+
+def build_glassdoor_search_url(host: str | None, keyword: str,
+                               location_slug: str | None, location_id: str | int | None) -> str:
+    """Build the canonical Glassdoor SEO SERP URL from keyword + location."""
+    host = str(host or "www.glassdoor.co.uk").strip()
+    if "://" in host:
+        try:
+            hp = urlsplit(host)
+            host = hp.netloc or hp.path
+        except Exception:  # noqa: BLE001
+            pass
+    host = host.strip("/")
+    loc_slug = slugify(location_slug or "")
+    kw_slug = slugify(keyword or "")
+    try:
+        loc_id = int(location_id)
+    except (TypeError, ValueError):
+        return ""
+    if not host or not loc_slug or not kw_slug or loc_id <= 0:
+        return ""
+    start = len(loc_slug) + 1
+    end = start + len(kw_slug)
+    return (
+        f"https://{host}/Job/{loc_slug}-{kw_slug}-jobs-"
+        f"SRCH_IL.0,{len(loc_slug)}_IC{loc_id}_KO{start},{end}.htm"
+    )
+
+
+def _pick_glassdoor_location(candidates: list[dict[str, Any]], location: str) -> dict[str, Any] | None:
+    if not candidates:
+        return None
+    target = str(location or "").strip().lower().split(",")[0].strip()
+
+    def _score(c: dict[str, Any]) -> int:
+        score = 0
+        iso = str(c.get("country2LetterIso") or "").upper()
+        country = str(c.get("countryName") or "").lower()
+        if iso == "GB" or "united kingdom" in country:
+            score += 10
+        name = str(c.get("cityName") or c.get("locationName") or "").strip().lower()
+        if target and (name == target or target in name or name in target):
+            score += 5
+        if str(c.get("locationType") or "").upper() == "C":
+            score += 2
+        if c.get("locationId") or c.get("id"):
+            score += 1
+        return score
+
+    return max(candidates, key=_score)
+
+
+async def _fetch_glassdoor_locations(host: str, term: str) -> list[dict[str, Any]]:
+    """Resolve a Glassdoor UK location name to its locationId via the public
+    autocomplete JSON endpoint used by the search form (cached in memory)."""
+    key = (str(host).lower().removeprefix("www."), str(term).strip().lower())
+    if key in _GLASSDOOR_LOCATION_CACHE:
+        return _GLASSDOOR_LOCATION_CACHE[key]
+    result: list[dict[str, Any]] = []
+    try:
+        import httpx
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+            ),
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-GB,en;q=0.9",
+            "Referer": f"https://{host}/Job/jobs.htm",
+        }
+        params = {
+            "locationTypeFilters": "CITY,STATE,COUNTRY",
+            "caller": "jobs",
+            "term": str(term).strip(),
+        }
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+            resp = await client.get(f"https://{host}/autocomplete/location",
+                                    params=params, headers=headers)
+        if resp.status_code == 200:
+            raw = resp.json()
+            if isinstance(raw, list):
+                result = [x for x in raw if isinstance(x, dict)][:10]
+                _GLASSDOOR_LOCATION_CACHE[key] = result
+    except Exception:  # noqa: BLE001 - resolver failure falls back to UK-wide URL
+        result = []
+    return result
+
+
+async def resolve_glassdoor_search_url(url: str) -> str:
+    """Turn a friendly Glassdoor URL such as
+    https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=data+analyst&sc.location=Blackpool
+    into the canonical location-aware SEO SERP URL (one visible-Edge navigation).
+    """
+    raw = str(url or "")
+    try:
+        p = urlsplit(raw)
+        host = (p.hostname or "").lower()
+        if not any(host == h or host.endswith("." + h) for h in _GLASSDOOR_HOSTS):
+            return raw
+        path_low = (p.path or "").lower()
+        if path_low.startswith(("/job-listing", "/partner")):
+            return raw
+        q = parse_qs(p.query, keep_blank_values=True)
+        keyword = str((q.get("sc.keyword") or q.get("keyword") or [""])[0]).strip()
+        location = str((q.get("sc.location") or q.get("location") or [""])[0]).strip()
+        if not keyword:
+            return raw
+        if not location or location.lower() in _GLASSDOOR_UK_WORDS:
+            if "sc.location" in q or "location" in q:
+                return f"https://{p.netloc}/Job/jobs.htm?sc.keyword={quote_plus(keyword)}"
+            return raw
+        if path_low not in ("/job/jobs.htm", "/job/jobs"):
+            return raw
+        candidates = await _fetch_glassdoor_locations(p.netloc, location)
+        picked = _pick_glassdoor_location(candidates, location)
+        base = f"https://{p.netloc}/Job/jobs.htm?sc.keyword={quote_plus(keyword)}"
+        if not picked:
+            return base
+        loc_slug = slugify(str(picked.get("cityName") or picked.get("locationName") or location.split(",")[0]))
+        canonical = build_glassdoor_search_url(
+            p.netloc, keyword, loc_slug, picked.get("locationId") or picked.get("id"),
+        )
+        return canonical or base
+    except Exception:  # noqa: BLE001
+        return raw
 
 
 def pacing_config(settings: Settings) -> dict[str, Any]:
@@ -3438,6 +3666,9 @@ class BrowserSession:
                    extract: str | None = None, include_snapshot: bool = True) -> dict:
         if extract not in (None, "jobs", "job"):
             raise BrowserError("extract must be 'jobs', 'job' or omitted")
+        # Friendly Glassdoor search URL with sc.location is resolved to the
+        # canonical SEO location URL before the single paced navigation.
+        url = await resolve_glassdoor_search_url(url)
         paced_requested = self._pacing.is_paced_host(url)
         if paced_requested and self._pacing.force_headed:
             # These boards are always opened in the REAL headed Edge persistent
@@ -4005,6 +4236,10 @@ class BrowserSession:
                 card["rotation_pattern"] = rotation_pattern
             if c.get("shadow_path"):
                 card["shadow_path"] = list(c["shadow_path"])
+            if source == "glassdoor":
+                serp_base = glassdoor_base_serp_url(main_url)
+                if serp_base:
+                    card["source_page_url"] = serp_base
             deduped.append(card)
 
         # Search-relevance layer for an explicit page query (e.g. Rigzone ?sk=MWD):
@@ -4204,7 +4439,14 @@ class BrowserSession:
                 out["next_action"] = {
                     "tool": "browser_click",
                     "arguments": {"ref": pag_out.get("ref")},
-                    "reason": "all cards on this page read; click the next site page and call browser_extract_cards",
+                    "reason": (
+                        "all cards on this page read; click the next control (page/Show more) "
+                        "and call browser_extract_cards"
+                    ),
+                    "then": {
+                        "tool": "browser_extract_cards",
+                        "arguments": {"offset": int(out.get("total") or 0), "limit": limit},
+                    },
                 }
             else:
                 out["next_action"] = None
