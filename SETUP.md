@@ -96,7 +96,11 @@ browser-first paced Totaljobs pass; `get_status` shows missing credentials.
   reconcile on resume, unresolved references are reported explicitly, and application history is
   never moved by title/company similarity.
 - Run pytest only with `WORK_RESEARCHER_TEST_MODE=1` / the pytest isolation guard; tests fail closed
-  on production paths. Evaluation engine version is `evidence-match-v0.5.13-r3`.
+  on production paths. Evaluation engine version is `evidence-match-v0.5.14-r7`.
+- v0.5.14 adds no schema migration; new `search_evaluated_card`/`selection` snapshots and evaluation
+  cache rows use engine `evidence-match-v0.5.14-r7`, so stale v0.5.13 cache is ignored automatically.
+  Owner profile/config/CVs/application history and original search materials remain untouched;
+  user settings in `config.toml` are not rewritten. See `CHANGELOG.md` v0.5.14 for rollback (revert commit).
 
 ## 2a. Learned answers for new application questions (v0.5.12)
 

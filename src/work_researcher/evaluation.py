@@ -20,6 +20,7 @@ from . import evidence_match as evidence_mod
 from . import geo
 from . import persistence as db
 from . import requirements as req_mod
+from . import selection as selection_mod
 from . import seller
 from .textutils import (
     annualise, clean, currency_code, detect_currency, is_salary_estimate_text,
@@ -142,10 +143,48 @@ def clean_description(text: str | None) -> str:
             r"requirements added by the job poster\s*[•·\-:]\s*",
             ". Requirements added by the job poster: ", raw, flags=re.I,
         )
+    # Restore boundaries before glued aggregator UI labels (HTML flattening can
+    # turn "a yearRelated jobs" or "£43kHybrid" into one word) without altering
+    # ordinary prose or technology names.
+    raw = re.sub(
+        r"(?<=[a-z0-9])(?=(?:Related\s+jobs|Similar\s+jobs|Browse\s+more\s+jobs|"
+        r"Report\s+this\s+job|Apply\s+for\s+this\s+job|Add\s+to\s+favourites|"
+        r"Save\s+this\s+job|Share\s+Hide\s+Add\s+skills|Hybrid|Remote|On-site|"
+        r"Location|Salary|Company|Hours|Full-time|Permanent|Posting\s+date|"
+        r"Closing\s+date|Job\s+type|Working\s+pattern)\b)",
+        " ", raw,
+    )
     # Aggregator keyword/equal-opportunity/cookie trailers are not part of the role advert.
     kw = re.search(r"Keywords\s*:", raw)
     if kw and kw.start() > 300:
         raw = raw[:kw.start()]
+    # Related/other jobs, salary widgets, navigation and foreign cards must not
+    # contribute skills, locations or money to this vacancy. Strong markers are
+    # also detected when HTML flattening removed newlines/bullets between cards;
+    # ordinary lower-case prose ("related jobs in the team") is not cut.
+    nm = re.search(
+        r"(?im)(?:"
+        r"(?:related|similar|recommended|other|more)\s+jobs(?=\s*(?:[-:•·]|"
+        r"(?-i:[A-Z£0-9])|\s+from\b|\s*$))|"
+        r"recommended\s+for\s+you(?=\s*(?:[-:•·]|(?-i:[A-Z£0-9])|\s*$))|"
+        r"browse\s+more\s+jobs|report\s+this\s+job|people\s+also\s+viewed|"
+        r"you\s+might\s+also\s+like|salary\s+comparison|stats\s+for\s+this\s+job|"
+        r"share\s+this\s+job|apply\s+for\s+this\s+job\s+apply\s+for\s+this\s+job|"
+        r"get\s+(?:similar\s+)?job\s+alerts?|create\s+job\s+alert|"
+        r"jobs\s+you\s+may\s+(?:like|be\s+interested))"
+        r"(?=\s*(?:[-:•·]|(?-i:[A-Z£0-9])|\s+from\b|\s*$))?",
+        raw,
+    )
+    if nm and nm.start() > 120:
+        raw = raw[:nm.start()]
+    # Remove a leading board navigation preamble before the real heading.
+    raw = re.sub(
+        r"^(?:\s*(?:What\?|Where\?|Search|Advanced|Back\s+to\s+last\s+search|Full\s+job\s+description|"
+        r"Back\s+to\s+search\s+results)\b[^\n]{0,20}\s*)+",
+        "",
+        raw,
+        flags=re.I,
+    )
     for tail_pat in (
         r"Your\s+choice\s+regarding\s+cookies", r"We\s+use\s+cookies",
         r"Share\s+Hide\s+Add\s+skills", r"Add\s+skills\s+to\s+your\s+profile",
@@ -207,6 +246,9 @@ def _applicant_with_owner_profile(settings) -> dict[str, Any]:
                 "relocation_requires_employer_assistance", "masters_status",
                 "masters_in_progress", "has_masters_degree", "still_in_education",
                 "salary_expectation", "own_vehicle",
+                "uk_residence_start_year", "uk_residence_years",
+                "country_of_residence", "resident_uk_or_european",
+                "resident_mainland_china", "right_to_work_uk",
             ):
                 val = vals.get(key)
                 if val not in (None, "", [], {}):
@@ -235,6 +277,13 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
         p_min, p_max, p_period = parse_salary(raw)
         if p_min is not None:
             min_v, max_v, period = p_min, p_max, (period or p_period)
+    # "Negotiable"/"Competitive"/"Not disclosed" without any digits must stay
+    # UNKNOWN — stale derived min/max fields from an old parser are not pay.
+    if raw and not re.search(r"\d", raw) and extra_source != "aggregator_estimate" and not is_salary_estimate_text(raw):
+        min_v = None
+        max_v = None
+        period = None
+        currency = detect_currency(raw) or None
     if min_v is not None or max_v is not None or raw:
         if extra_source == "aggregator_estimate" or is_salary_estimate_text(raw):
             source = "aggregator_estimate"
@@ -251,6 +300,10 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
     # Look for a stated amount in the description. Ignore aggregator commentary
     # ranges ("middle half of advertised pay ... £32,000 to £50,000, from 51 adverts").
     desc_candidates: list[dict[str, Any]] = []
+    compensation_mentions: dict[str, list[str]] = {
+        "bonus": [], "training_budget": [], "benefits": [],
+        "travel_compensation": [], "day_rate": [],
+    }
     for m in _SALARY_DESC_RE.finditer(desc):
         lo_raw = float(m.group("lo").replace(",", ""))
         if m.group("lok"):
@@ -260,6 +313,7 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
             hi_raw *= 1000
         before = desc[max(0, m.start() - 70):m.start()].lower()
         after = desc[m.end():m.end() + 70].lower()
+        after_immediate = desc[m.end():m.end() + 35]
         ctx = f"{before} {after}"
         if any(x in before for x in (
             "middle half", "other jobs", "similar jobs", "advertised pay for",
@@ -267,15 +321,51 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
         )) or re.search(r"\bfrom\s+\d+\s+adverts?\b", after):
             continue
         p = "year"
-        if re.search(r"per\s+day|a\s+day|daily|day\s+rate", ctx):
+        # Period must be attached closely to THIS amount; a following sentence
+        # such as "Daily expenses ..." must not turn the previous salary into a day rate.
+        period_ctx = before[-30:] + " " + after[:25]
+        if re.search(r"per\s+day|a\s+day|daily|day\s+rate", period_ctx):
             p = "day"
-        elif re.search(r"per\s+hour|an\s+hour|hourly|hour\s+rate", ctx):
+        elif re.search(r"per\s+hour|an\s+hour|hourly|hour\s+rate", period_ctx):
             p = "hour"
-        elif re.search(r"per\s+week|a\s+week|weekly|week\s+rate", ctx):
+        elif re.search(r"per\s+week|a\s+week|weekly|week\s+rate", period_ctx):
             p = "week"
-        elif re.search(r"per\s+month|a\s+month|monthly|month\s+rate", ctx):
+        elif re.search(r"per\s+month|a\s+month|monthly|month\s+rate", period_ctx):
             p = "month"
         if lo_raw < (50 if p in ("day", "hour") else 300):
+            continue
+        snippet = _clip(desc[max(0, m.start() - 35):m.end() + 45], 130)
+        before_clause = re.split(r"[.;\n]", before)[-1]
+        # Separate non-salary money: bonuses, training budgets, benefits,
+        # expenses/subsistence and contractor day rates are not base salary.
+        if re.search(r"\b(?:bonus|equity|commission)\b", before_clause):
+            compensation_mentions["bonus"].append(snippet)
+            continue
+        if re.search(
+            r"\b(?:training|learning|development|personal\s+development)\s+(?:budget|allowance|fund|courses?)\b",
+            before_clause + " " + after_immediate.lower(),
+        ):
+            compensation_mentions["training_budget"].append(snippet)
+            continue
+        if re.search(r"^\s*(?:project\s+|daily\s+|travel\s+|car\s+|fuel\s+|relocation\s+)?(?:allowance|expenses?|subsistence|accommodation|fuel\s+card|mileage|relocation|bonus|training\s+(?:budget|allowance)|health(?:care)?|pension)\b", after_immediate, re.I):
+            if re.search(r"expenses?|allowance|subsistence|accommodation|fuel|mileage|travel|project", after_immediate, re.I):
+                compensation_mentions["travel_compensation"].append(snippet)
+            elif re.search(r"training|learning|budget", after_immediate, re.I):
+                compensation_mentions["training_budget"].append(snippet)
+            elif re.search(r"bonus", after_immediate, re.I):
+                compensation_mentions["bonus"].append(snippet)
+            else:
+                compensation_mentions["benefits"].append(snippet)
+            continue
+        if re.search(r"\b(?:pension|healthcare|health\s+insurance|private\s+medical|life\s+insurance|holiday|annual\s+leave|cycle\s+to\s+work|perkbox|voucher|discount|savings?)\b", before_clause):
+            compensation_mentions["benefits"].append(snippet)
+            continue
+        if re.search(
+            r"\b(?:bonus|car\s+allowance|allowance|relocation|referral|sign[- ]?on|discount|savings?|"
+            r"training\s+budget|training\s+allowance|expenses?|subsistence|accommodation)\b[^.]{0,20}$",
+            before_clause,
+        ):
+            compensation_mentions["travel_compensation"].append(snippet)
             continue
         is_est = (
             is_salary_estimate_text(before)
@@ -288,15 +378,10 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
         ))
         if not stated:
             continue
-        if re.search(
-            r"\b(?:bonus|car\s+allowance|allowance|relocation|referral|sign[- ]?on|discount|savings?)\b[^.]{0,20}$",
-            before,
-        ):
-            continue
-        lo = lo_raw
-        hi = hi_raw
+        if p == "day":
+            compensation_mentions["day_rate"].append(snippet)
         desc_candidates.append({
-            "lo": lo, "hi": hi, "period": p, "estimate": is_est,
+            "lo": lo_raw, "hi": hi_raw, "period": p, "estimate": is_est,
             "currency": cur,
             "snippet": _clip(desc[max(0, m.start() - 30):m.end() + 40], 120),
         })
@@ -357,7 +442,10 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
             float(hi_a if hi_a is not None else lo_a) if (hi_a is not None or lo_a is not None) else None,
         )
 
-    non_est_desc = [c for c in desc_candidates if not c["estimate"]]
+    non_est_desc = [
+        c for c in desc_candidates
+        if not c["estimate"] and c.get("period") != "day"
+    ]
     # Conflicting pay statements inside the same advert (e.g. a range
     # £30k–£40k and a separate "up to £35k" cap) must be surfaced, not silently
     # resolved in favour of the higher provider number.
@@ -406,6 +494,41 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
 
     annual_min = annualise(min_v, period or "year") if min_v is not None else None
     annual_max = annualise(max_v, period or "year") if max_v is not None else None
+    period_l = str(period or "year").lower()
+    is_day_rate = period_l == "day"
+    base_annual_min = annual_min if period_l not in ("day", "hour") else None
+    base_annual_max = annual_max if period_l not in ("day", "hour") else None
+    # Equal lower/upper bounds are one fixed amount, not a conflict range.
+    fixed_amount = bool(
+        min_v is not None and max_v is not None and abs(float(min_v) - float(max_v)) < 0.01
+    )
+    compensation_breakdown = {
+        "base_salary": {
+            "confirmed": bool(source in ("advertised", "employer") and base_annual_min is not None and currency == "GBP"),
+            "min": min_v if not is_day_rate else None,
+            "max": max_v if not is_day_rate else None,
+            "period": "day" if is_day_rate else period,
+            "currency": currency,
+            "fixed_amount": fixed_amount,
+            "annual_min": base_annual_min,
+            "annual_max": base_annual_max,
+            "source": source,
+            "evidence": _clip(evidence, 160),
+        },
+        "day_rate": {
+            "present": bool(compensation_mentions.get("day_rate") or (is_day_rate and min_v)),
+            "amount_min": min_v if period_l == "day" else None,
+            "amount_max": max_v if period_l == "day" else None,
+            "currency": currency,
+            "annual_equivalent_min": annual_min if period_l == "day" else None,
+            "annual_equivalent_max": annual_max if period_l == "day" else None,
+            "evidence": (compensation_mentions.get("day_rate") or [evidence])[0],
+        },
+        "bonus": compensation_mentions.get("bonus") or [],
+        "training_budget": compensation_mentions.get("training_budget") or [],
+        "benefits": compensation_mentions.get("benefits") or [],
+        "travel_compensation": compensation_mentions.get("travel_compensation") or [],
+    }
     return {
         "raw": raw or None,
         "min": min_v,
@@ -414,9 +537,15 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
         "currency": currency,
         "annual_min": int(annual_min) if annual_min else None,
         "annual_max": int(annual_max) if annual_max else None,
+        "base_annual_min": int(base_annual_min) if base_annual_min else None,
+        "base_annual_max": int(base_annual_max) if base_annual_max else None,
+        "base_salary_confirmed": bool(compensation_breakdown["base_salary"]["confirmed"]),
+        "is_day_rate": is_day_rate,
+        "fixed_amount": fixed_amount,
         "source": source,
         "evidence": _clip(evidence, 160),
         "conflict": conflict,
+        "compensation_breakdown": compensation_breakdown,
     }
 
 
@@ -951,11 +1080,38 @@ async def _gate_location(
     job_lat = extra.get("latitude")
     job_lon = extra.get("longitude")
     geocode_precision = "observed_coordinates" if (job_lat is not None and job_lon is not None) else None
+    location_options = extract_location_options(job.get("description"), job.get("location_text"))
+    chosen_location_text = job.get("location_text") or ""
+    selected_location_option = None
+    # Multiple offices: use the best-commutable explicitly listed workplace,
+    # not a headquarters address or a broad "North West"/"UK" region.
+    if location_options:
+        try:
+            from . import geo as geo_mod
+            option_rows = []
+            for opt in location_options:
+                gopt = await geo_mod.geocode(settings, opt, conn) if settings else None
+                olat = gopt.get("lat") if isinstance(gopt, dict) else None
+                olon = gopt.get("lon") if isinstance(gopt, dict) else None
+                if olat is not None and olon is not None:
+                    dist_opt = (
+                        geo_mod._haversine(home_lat, home_lon, olat, olon)
+                        if home_lat is not None and home_lon is not None else 0.0
+                    )
+                    option_rows.append((dist_opt, opt, olat, olon, gopt.get("precision")))
+            if option_rows:
+                option_rows.sort(key=lambda x: (x[0], x[1]))
+                _d, selected_location_option, job_lat, job_lon, opt_prec = option_rows[0]
+                geocode_precision = opt_prec or "option_geocode"
+                chosen_location_text = selected_location_option
+        except Exception:  # noqa: BLE001
+            location_options = []
+            selected_location_option = None
     if job_lat is None or job_lon is None:
         # Old derived distances in jobs.extra may come from a wrong cache entry
         # or an outdated region guess; never reuse them to exclude a vacancy.
         job_lat = job_lon = None
-        loc_text = job.get("location_text") or ""
+        loc_text = chosen_location_text
         try:
             from . import geo as geo_mod
 
@@ -967,7 +1123,7 @@ async def _gate_location(
             pass
     geocoded_job = (job_lat is not None and job_lon is not None)
     eval_kwargs = dict(
-        job_location=job.get("location_text"),
+        job_location=chosen_location_text,
         home_lat=home_lat, home_lon=home_lon, home_location=home_location,
         max_commute_miles=int(constraints.get("max_commute_miles", settings.applicant.get("max_commute_miles", 40) if settings else 40)),
         willing_to_relocate=bool(constraints.get("willing_to_relocate", settings.applicant.get("willing_to_relocate", False) if settings else False)),
@@ -985,7 +1141,7 @@ async def _gate_location(
             job_lat=job_lat, job_lon=job_lon, **eval_kwargs,
         )
     else:
-        dist_hint = geo.region_distance_hint(job.get("location_text") or "", [home_location])
+        dist_hint = geo.region_distance_hint(chosen_location_text, [home_location])
         if work_mode == "remote":
             ev = {"work_mode": "remote", "distance_miles": None, "distance_type": None,
                   "office_days_per_week": office_days, "expenses_paid": None,
@@ -1051,6 +1207,8 @@ async def _gate_location(
             "straight-line is measured from the resolved UK place; estimated_journey_miles is a "
             "labelled 1.27x road estimate, not a routing result; gates fail only on straight-line facts"
         ),
+        "location_options": location_options,
+        "selected_location_option": selected_location_option,
     }
     if work_mode == "hybrid":
         # Regular hybrid office attendance uses the daily-commute radius to
@@ -1896,10 +2054,122 @@ def _opp_find(pattern: str, text: str) -> re.Match[str] | None:
     return None
 
 
+_KNOWN_UK_PLACES = (
+    "warrington", "manchester", "shrewsbury", "liverpool", "preston", "blackpool",
+    "lancaster", "blackburn", "bolton", "wigan", "chorley", "leyland", "fleetwood",
+    "cleveleys", "lytham", "st annes", "kirkham", "poulton", "crewe", "chester",
+    "leeds", "sheffield", "birmingham", "coventry", "warwickshire", "leicester",
+    "nottingham", "derby", "stoke", "newcastle", "sunderland", "durham", "york",
+    "bristol", "exeter", "plymouth", "cardiff", "swansea", "newport", "london",
+    "reading", "oxford", "cambridge", "southampton", "portsmouth", "brighton",
+    "norwich", "ipswich", "hull", "grimsby", "scunthorpe", "doncaster", "rotherham",
+    "barnsley", "wakefield", "huddersfield", "halifax", "bradford", "keighley",
+    "skipton", "harrogate", "ripon", "northallerton", "middlesbrough", "darlington",
+    "stockton", "carlisle", "penrith", "kendal", "barrow", "workington",
+    "east acton", "acton", "croydon", "watford", "slough", "luton", "milton keynes",
+    "northampton", "bedford", "peterborough", "chelmsford", "colchester", "basildon",
+    "glasgow", "edinburgh", "aberdeen", "dundee", "inverness", "belfast", "bangor",
+)
+
+
+def extract_location_options(desc: str | None, location_text: str | None = None) -> list[str]:
+    """Extract explicit office/workplace options from the advert text.
+
+    Distinguishes work locations from a company HQ address. Returns only
+    settlements mentioned as office/location options, not every city in the
+    company description.
+    """
+    text = re.sub(r"\s+", " ", str(desc or ""))
+    options: list[str] = []
+    for m in re.finditer(
+        r"\b(?:offices?|hubs?|locations?|bases?|based|working)\b[^.;]{0,35}?"
+        r"\b(?:in|at|across|from|covering|our)\b\s*([^.;\n]{4,180})",
+        text, re.I,
+    ):
+        seg = m.group(1).lower()
+        if not re.search(r",|\bor\b|\band\b|/", seg):
+            continue
+        if not re.search(r"\b(?:office|hubs?|locations?|based|working|covering)\b", m.group(0), re.I):
+            continue
+        for place in _KNOWN_UK_PLACES:
+            if re.search(r"\b" + re.escape(place) + r"\b", seg):
+                pretty = " ".join(w.capitalize() for w in place.split())
+                if pretty not in options:
+                    options.append(pretty)
+    # Explicit "Location: A (B) / C" header (multi-office adverts). Prefer a
+    # precise place inside parentheses (East Acton) over a broad region (London).
+    for m in re.finditer(
+        r"\bLocation\s*[:|]\s*([^\n]{3,150}?)(?=\s*(?:Type|Salary|Contract|Hours|"
+        r"Job\s+type|Posting\s+date|Closing\s+date|Working\s+pattern|About\s+Us|"
+        r"Role\s*:|Reports?\s+to)\b|$)",
+        text, re.I,
+    ):
+        seg = m.group(1)
+        parts = [p.strip(" ,.-") for p in re.split(r"\s*[/|;]\s*|\s+or\s+", seg, flags=re.I) if p.strip(" ,.-")]
+        for part in parts:
+            parentheticals = re.findall(r"\(([^)]+)\)", part)
+            chosen: list[str] = []
+            for inner in parentheticals:
+                for place in sorted(_KNOWN_UK_PLACES, key=len, reverse=True):
+                    if re.search(r"\b" + re.escape(place) + r"\b", inner, re.I):
+                        chosen.append(" ".join(w.capitalize() for w in place.split()))
+                        break
+            if not chosen:
+                for place in sorted(_KNOWN_UK_PLACES, key=len, reverse=True):
+                    if re.search(r"\b" + re.escape(place) + r"\b", part, re.I):
+                        chosen.append(" ".join(w.capitalize() for w in place.split()))
+                        break
+            for pretty in chosen:
+                if pretty not in options:
+                    options.append(pretty)
+    # Structured location text such as "West London (East Acton) / Coventry".
+    loc = str(location_text or "")
+    if re.search(r"[/|;]|\bor\b", loc, re.I):
+        for part in re.split(r"[/|;]|\bor\b", loc, flags=re.I):
+            p = re.sub(r"\(.*?\)", "", part).strip(" ,.-")
+            p = re.sub(r"\b(?:uk|england)\b", "", p, flags=re.I).strip(" ,.-")
+            if 2 <= len(p) <= 40 and p.lower() not in ("north west", "united kingdom", "remote"):
+                if p not in options:
+                    options.append(p)
+    # If the saved location is one specific office but the advert lists several,
+    # keep all explicit offices (the gate can score the best feasible one).
+    return options[:6]
+
+
 def _opp_factor_text(text: str, m: re.Match[str], limit: int = 150) -> str:
     start = max(0, m.start() - 35)
     end = min(len(text), m.end() + 55)
     return re.sub(r"\s+", " ", text[start:end]).strip()[:limit]
+
+
+def classification_contradiction(title: str | None, desc: str | None) -> tuple[bool, str]:
+    """Detect title/duties/programme-category conflict needing semantic review."""
+    t = str(title or "").lower()
+    d = str(desc or "")[:5000].lower()
+    duty = _duty_evidence_text(desc or "") or d
+    title_proc = bool(selection_mod.PROCUREMENT_RE.search(t))
+    duty_proc = bool(selection_mod.PROCUREMENT_RE.search(duty[:2500]))
+    title_data = bool(selection_mod.DATA_RE.search(title or ""))
+    # A dual-track contradiction needs a genuinely geological/geotechnical
+    # title. Broad boundary wording such as "Environmental Data Scientist" is a
+    # supported geology+data role, not a contradiction, on its own.
+    title_geo = bool(re.search(
+        r"\b(?:geolog\w*|geotechnical|geoenvironmental|geo[-\s]?environmental|"
+        r"geoscientist|geophysic\w*|hydrogeolog\w*|ground\s+engineering|"
+        r"engineering\s+geologist)\b",
+        t,
+    ))
+    duty_data = bool(selection_mod.DATA_RE.search(duty[:2500]))
+    duty_geo = bool(selection_mod.GEO_RE.search(duty[:2500])) or bool(
+        selection_mod.GEO_RE.search(d[:5000])
+    )
+    if title_proc and (duty_data or duty_geo):
+        return True, "заголовок указывает на закупки/коммерцию, а обязанности — на техническую/данные-роль"
+    if (title_data or title_geo) and duty_proc and not duty_data and not duty_geo:
+        return True, "заголовок технический, но основные обязанности — закупки/коммерческое администрирование"
+    if title_data and title_geo and not (duty_data and duty_geo):
+        return True, "междисциплинарный заголовок не подтверждён задачами в обеих областях"
+    return False, ""
 
 
 _DUTY_HEADING_RE = re.compile(
@@ -2020,24 +2290,52 @@ def _opp_direction_rating(title: str | None, desc: str) -> tuple[int, str, str]:
         r"\b(?:procurement|purchasing|buyer|vendor|contracts?\s+(?:administrator|manager)|"
         r"supply\s+chain|commercial\s+administrator|category\s+manager)\b", title_low,
     ))
+    # Only genuine buying/contracting actions count. Incidental words such as
+    # "supplier", "licence" or "driving licence" in an engineering advert must
+    # never turn the role into procurement.
     procurement_terms = set(re.findall(
-        r"(?:suppliers?|vendors?|licen[cs]es?|contracts?|procurement|purchasing|"
-        r"purchase\s+orders?|supply\s+chain|tenders?|invoices?|category\s+management|"
-        r"commercial\s+decisions?|technology\s+investments?)", low,
+        r"(?:purchase\s+orders?|procurement|purchasing|supplier\s+management|"
+        r"vendor\s+management|tender(?:ing|s)?|category\s+management|"
+        r"invoice\s+(?:processing|approval)|commercial\s+decisions?|"
+        r"sourcing\s+strategy|contract\s+negotiation|supplier\s+selection|"
+        r"supply\s+chain\s+management)", low,
+    ))
+    technical_delivery_duty = bool(re.search(
+        r"\b(?:geolog\w*|geotechnical|ground\s+investigation|site\s+investigation|"
+        r"soil\s+(?:logging|sampling)|borehole|drilling|engineering\s+design|"
+        r"site\s+supervision|technical\s+reports?|data\s+pipelines?|software\s+development)\b",
+        low,
     ))
     if (
         (procurement_title or len(procurement_terms) >= 2)
         and not strong_data_tools and not engineering_work
+        and not technical_delivery_duty
     ):
         m = re.search(
-            r"\b(?:suppliers?|vendors?|licen[cs]es?|contracts?|procurement|purchasing|"
-            r"commercial\s+decisions?|technology\s+investments?)\b", low,
+            r"\b(?:purchase\s+orders?|procurement|purchasing|supplier\s+selection|"
+            r"commercial\s+decisions?|tender(?:ing|s)?)\b", low,
         )
         ev = _opp_factor_text(scope, m) if m else ""
         return (
             30, ev,
             "day-to-day duties: procurement/commercial administration — limited transition to data/engineering",
         )
+
+    # The title itself is explicit role evidence and must not be negated by an
+    # unrelated nearby sentence such as "No previous coding experience needed".
+    title_geo_m = re.search(geo_pat, title_low)
+    title_data_m = re.search(data_pat, title_low)
+    if title_geo_m and title_data_m:
+        return 100, title_low.strip()[:120], "explicit geology/subsoil + data/software domain synergy in role title"
+    if title_geo_m:
+        gm = title_geo_m.group(0).lower()
+        if re.search(r"mwd|lwd|drilling|well|drillops|wireline|mud\s+logging|oilfield|reservoir|petrophysic", gm):
+            return 85, gm, "oil & gas drilling/well-services career direction"
+        if re.search(r"offshore|seabed|geotechnical|subsea|rov|survey", gm):
+            return 82, gm, "offshore geotechnical/marine career direction"
+        return 78, gm, "geoscience career direction"
+    if title_data_m:
+        return 80, title_low.strip()[:120], "data/software career direction"
 
     geo = _opp_find(geo_pat, low)
     data = _opp_find(data_pat, low)
@@ -2214,7 +2512,10 @@ def _opportunity_assessment(
         r"(?:intensive|formal|technical|advanced|structured|comprehensive|full)\s+"
         r"(?:technical\s+)?training|training\s+(?:programme|program|courses?)|"
         r"graduate\s+(?:scheme|programme|program)|\b(?:boskalis\s+)?academy\b|"
-        r"well\s+site\s+development\s+programs?|dedicated\s+mentor|structured\s+mentoring|"
+        r"well\s+site\s+development\s+programs?|dedicated\s+(?:engineering\s+)?coach(?:ing)?|"
+        r"assigned\s+(?:[a-z]+\s+)?(?:engineering\s+)?coach|"
+        r"coaching\s+from\s+(?:our|the)\s+(?:[a-z]+\s+){0,2}team|"
+        r"personal\s+development\s+matrix|dedicated\s+mentor|structured\s+mentoring|"
         r"training\s+will\s+be\s+provided",
         text,
     )
@@ -2223,7 +2524,8 @@ def _opportunity_assessment(
     else:
         training_basic = _opp_find(
             r"\btraining\b|training\s+(?:provided|opportunities|and\s+development|and\s+career)|"
-            r"mentored|dedicated\s+mentor|mentoring\s+(?:programme|support|provided)|"
+            r"mentored|dedicated\s+(?:mentor|coach(?:ing)?)|assigned\s+(?:[a-z]+\s+)?coach|"
+            r"coach(?:ing)?\s+(?:from|to)|mentoring\s+(?:programme|support|provided)|"
             r"learning\s+opportunities|develop\s+your\s+(?:technical\s+)?skills|"
             r"skill\s+development|certifications?|learn\s+(?:the\s+)?job\s+role",
             text,
@@ -2410,10 +2712,11 @@ def _opportunity_assessment(
         _add("confirmed_restriction", label, _opp_factor_text(text, sponsor_restrict))
 
     # --- confirmed score = weighted average over KNOWN dimensions ----------
-    weights = {
-        "pay": 30.0, "benefits": 10.0, "career": 25.0,
-        "arrangement": 15.0, "location": 5.0, "direction": 15.0,
-    }
+    # Single source of weights: pay 25, career 25, direction 25, arrangement
+    # 10, location 10, benefits 5 (selection.py). Missing dimensions are
+    # excluded from the confirmed denominator: unknown salary gives neither a
+    # bonus nor a penalty.
+    weights = dict(selection_mod.OV_FACTOR_WEIGHTS)
     components: dict[str, dict[str, Any]] = {
         "pay": {"known": pay_known, "rating": round(pay_rating, 1), "weight": weights["pay"]},
         "benefits": {"known": benefits_known, "rating": round(benefit_rating, 1), "weight": weights["benefits"]},
@@ -2427,23 +2730,11 @@ def _opportunity_assessment(
         sum(v["rating"] * weights[k] for k, v in components.items() if v["known"]) / known_weight
         if known_weight else 40.0
     )
-    # Sparse information cannot produce a high *confirmed* score from a single
-    # non-pay dimension (e.g. boilerplate career prose with no pay data).
-    if not pay_known:
-        if known_weight < 50:
-            confirmed = min(confirmed, 65.0)
-        elif known_weight < 60:
-            confirmed = min(confirmed, 70.0)
-        elif known_weight < 70:
-            confirmed = min(confirmed, 82.0)
-        if direction_rating < 50:
-            # Without confirmed pay, a non-target/procurement/admin direction
-            # and generic training perks cannot produce a strong confirmed score.
-            confirmed = min(confirmed, 55.0)
-    if pay_known and pay_rating >= 75 and benefit_rating >= 80 and career_rating >= 65:
-        # Confirmed strong pay + benefits + development package is worth more
-        # than the arithmetic average of its parts; explainable as one factor.
-        confirmed = min(100.0, confirmed + 2.5)
+    # A weak/non-target direction cannot be converted into a high confirmed
+    # opportunity by generic training perks; this is about evidenced duties,
+    # not a penalty for missing salary.
+    if direction_rating < 50:
+        confirmed = min(confirmed, 55.0)
     # Partial/stub descriptions cannot yield a fully confirmed attractiveness score.
     if not is_full:
         confirmed = min(confirmed, 55.0)
@@ -2454,56 +2745,42 @@ def _opportunity_assessment(
     confirmed = round(max(0.0, min(100.0, confirmed)), 1)
 
     # --- Potential Opportunity ---------------------------------------------
-    # Generic training/progression only compounds career value in a role that
-    # actually points toward the target profession; procurement/admin duties
-    # must not outrank hands-on data roles solely through apprenticeship perks.
+    # Bounded upper scenario from EXPLICIT, evidenced career direction/training
+    # and transferable value only. Missing salary/rotation/flights/partial
+    # description never create points. The gap above confirmed OV is what the
+    # unified owner ranking may credit (capped at 10 points there).
     career_relevance = 0.25 + 0.75 * (direction_rating / 100.0)
     career_direction = min(
         100.0,
         max(career_rating * career_relevance, 0.85 * direction_rating) + 0.15 * direction_rating,
     )
-    upside = 0.0
     potential_basis: list[str] = []
-    if not gbp_confirmed:
-        if career_direction >= 70 and direction_rating >= 70:
-            upside += 10.0
-            potential_basis.append(
-                "compensation package not published; role/level may support a competitive package — confirm"
-            )
-        elif career_direction >= 45 and direction_rating >= 50:
-            upside += 6.0
-            potential_basis.append(
-                "compensation/benefits not published; reasonable package must be confirmed"
-            )
-        if foreign_confirmed:
-            upside += 2.0
-            potential_basis.append("foreign-currency pay needs GBP/package confirmation")
-        if estimate_only:
-            upside += 2.0
-            potential_basis.append("aggregator estimate only — confirm employer-stated pay")
-    role_offshore_or_field = bool(
-        work_mode in ("offshore", "field") or rotation_pattern in ("rotation", "fifo")
-    )
-    if role_offshore_or_field and any(
-        "rotation/allowance/flights" in u for u in unknowns
+    if career_parts and any(
+        lbl in label for label, _pts in career_parts
+        for lbl in (
+            "structured/intensive training", "training/mentoring",
+            "working alongside experienced", "career progression", "early-career",
+            "international/offshore",
+        )
     ):
-        upside += 4.0
-        potential_basis.append("rotation/allowance/flight terms not stated — confirm")
-    if role_offshore_or_field and "rotation/allowance/flights not stated" not in unknowns and not (
-        any(lbl == "offshore uplift/allowance" for lbl in benefit_labels)
-    ):
-        upside += 2.0
-        potential_basis.append("offshore/field package terms (uplift, rotation, travel) need confirmation")
-    if (not is_full or (desc_info and (desc_info.get("truncated") or desc_info.get("heading_truncated")))) and career_direction >= 55:
-        upside += 5.0
-        potential_basis.append("description is partial/truncated; missing requirements need verification")
-    upside = min(15.0, upside)
-    potential = max(confirmed, 0.45 * confirmed + 0.55 * career_direction + upside)
-    potential_cap = 100.0 if gbp_confirmed else 92.0
-    potential = round(max(0.0, min(potential_cap, potential)), 1)
+        potential_basis.append(
+            "подтверждённые обучение/наставничество и карьерное направление создают ограниченный потенциал роста"
+        )
+    if direction_rating >= 80:
+        # Evidence-backed target-domain synergy is explicitly present; it may
+        # support an upper trajectory only when it is already in the advert.
+        potential_basis.append(
+            "подтверждённое сочетание профессионального направления/переносимых задач и развития"
+        )
+    potential = max(confirmed, min(100.0, max(career_direction, confirmed)))
+    # Do not inflate an advert with weak target-domain duties through generic
+    # training perks: limit explicit trajectory to its evidenced direction.
+    if direction_rating < 50:
+        potential = min(potential, max(confirmed, 55.0))
     if not is_full:
         # Stub/short advert: justified potential cannot be high without evidence.
         potential = max(confirmed, min(potential, 65.0))
+    potential = round(max(0.0, min(100.0, potential)), 1)
 
     # --- Opportunity Confidence --------------------------------------------
     coverage = known_weight / 100.0
@@ -2527,6 +2804,10 @@ def _opportunity_assessment(
         conf_score = min(conf_score, 79.0)
         if conf == "high":
             conf = "medium"
+    if not is_full:
+        # A card/stub is not enough evidence for medium/high opportunity confidence.
+        conf_score = min(conf_score, 54.0)
+        conf = "low"
     conf_factors = [
         f"information coverage {int(round(coverage * 100))}% of weighted attractiveness dimensions",
         f"description completeness {int(round(completeness * 100))}%",
@@ -3011,9 +3292,15 @@ async def evaluate_job(
         threshold = int(constraints["field_min_salary"])
         strict_gt = bool(constraints.get("field_strict_gt", True))
         src = salary["source"]
-        annual_min, annual_max = salary.get("annual_min"), salary.get("annual_max")
+        annual_min, annual_max = salary.get("base_annual_min"), salary.get("base_annual_max")
         sal_currency = salary.get("currency")
-        if src == "aggregator_estimate":
+        if salary.get("is_day_rate"):
+            status = UNKNOWN
+            reason = (
+                "Only a contractor/day rate is stated; it is not confirmed annual base salary — "
+                f"confirm base pay meets {'>' if strict_gt else '>='}£{threshold:,}"
+            )
+        elif src == "aggregator_estimate":
             status = UNKNOWN
             if annual_min:
                 reason = (
@@ -3068,9 +3355,15 @@ async def evaluate_job(
         threshold = int(constraints["min_salary"])
         strict_gt = bool(constraints.get("salary_strict_gt", False))
         src = salary["source"]
-        annual_min, annual_max = salary.get("annual_min"), salary.get("annual_max")
+        annual_min, annual_max = salary.get("base_annual_min"), salary.get("base_annual_max")
         sal_currency = salary.get("currency")
-        if src == "aggregator_estimate":
+        if salary.get("is_day_rate"):
+            status = UNKNOWN
+            reason = (
+                "Only a contractor/day rate is stated; it is not confirmed annual base salary — "
+                f"confirm base pay meets {'>' if strict_gt else '>='}£{threshold:,}"
+            )
+        elif src == "aggregator_estimate":
             status = UNKNOWN
             reason = (f"Only aggregator salary estimate available (£{annual_min:,}) — it does not prove or disprove "
                       f"{'>' if strict_gt else '>='}£{threshold:,}") if annual_min else (
@@ -3187,9 +3480,38 @@ async def evaluate_job(
     opp_potential = opp["potential"]
     opp_conf = opp["confidence"]
     opp_factors = opp["factors"]
+    contradiction, contradiction_reason = classification_contradiction(
+        job.get("title"), desc,
+    )
     category, tier, recommended, rec_reason = evidence_mod.categorize(match, opp_value, thresholds)
-    ranking_score = round(
-        0.5 * float(match.get("candidate_match") or 0) + 0.5 * opp_value, 1
+    # Legacy `recommended` stays a strict application-readiness status: a
+    # confirmed failed gate must never be recommended merely because the
+    # calibrated coverage percentage is high. The independent owner view list
+    # is exposed separately via `view_eligible` / owner_shortlist.
+    failed_gate_any = any(g.get("status") == FAIL for g in gates)
+    if failed_gate_any:
+        recommended = False
+        if "препятств" not in rec_reason.lower() and "not recommended" not in rec_reason.lower():
+            rec_reason = (rec_reason + "; подтверждённое ограничение/провал gate исключает подачу")[:320]
+    # v0.5.14 unified owner rank: 55% Candidate Match + 35% confirmed OV +
+    # up to 10 points evidence-backed additional potential. Kept separate from
+    # legacy `recommended`/tier thresholds for viewing.
+    _pre_cm_exact = match.get("candidate_match_exact")
+    _pre_add = 0.0
+    if _pre_cm_exact is not None and opp["potential_basis"]:
+        _pre_add = min(
+            selection_mod.ADDITIONAL_POTENTIAL_CAP,
+            max(0.0, float(opp_potential) - float(opp_value))
+            * selection_mod.ADDITIONAL_POTENTIAL_GAP_FACTOR,
+        )
+    ranking_score = (
+        round(
+            selection_mod.TOP_RANK_WEIGHTS["candidate_match"] * float(_pre_cm_exact)
+            + selection_mod.TOP_RANK_WEIGHTS["opportunity_confirmed"] * float(opp_value)
+            + _pre_add,
+            1,
+        )
+        if _pre_cm_exact is not None else None
     )
     match.update({
         "opportunity_value": opp_value,
@@ -3203,11 +3525,15 @@ async def evaluate_job(
         "opportunity_unknowns": opp["unknown_conditions"],
         "opportunity_potential_basis": opp["potential_basis"],
         "opportunity_components": opp["components"],
+        "candidate_match_band": match.get("candidate_match_band") or selection_mod.cm_band(match.get("candidate_match_exact"))[0],
         "match_category": category,
         "recommendation_tier": tier,
         "recommended": recommended,
-        "ranking_score": ranking_score,
+        "ranking_score": ranking_score if ranking_score is not None else 0.0,
+        "additional_potential_points": round(_pre_add, 2) if _pre_cm_exact is not None else None,
         "recommendation_reason": rec_reason,
+        "classification_contradiction": contradiction,
+        "classification_contradiction_reason": contradiction_reason or None,
     })
     if category in ("low", "insufficient_evidence") and match.get("confidence") == "low" and not match.get("hard_block"):
         match["priority_clarification"] = True
@@ -3294,7 +3620,8 @@ async def evaluate_job(
         and not failed
         and not has_uncompensable
         and (
-            match_status in ("insufficient_evidence", "preliminary_match")
+            contradiction
+            or match_status in ("insufficient_evidence", "preliminary_match")
             or (
                 (incomplete_desc or low_conf_plausible)
                 and category in ("low", "insufficient_evidence", "preliminary_match")
@@ -3305,11 +3632,15 @@ async def evaluate_job(
     if verification_required and practical_group == "not_recommended":
         practical_group = "promising_verification_required"
         practical_reason = (
-            "Promising — Verification Required: привлекательность/соответствие оценены по "
-            "неполным или низкодостоверным данным; перед окончательным исключением требуется "
-            "целевая проверка полного официального описания, требований, актуальности кеша, "
-            "разделения обязанностей и требований, альтернативных квалификаций и компенсируемости. "
-            "Не считается готовой к подаче."
+            "Promising — Verification Required: "
+            + (
+                f"противоречие классификации ({contradiction_reason}); требуется смысловая проверка. "
+                if contradiction else
+                "привлекательность/соответствие оценены по неполным или низкодостоверным данным. "
+            )
+            + "Перед окончательным исключением требуется целевая проверка полного официального "
+            "описания, требований, актуальности кеша, разделения обязанностей и требований, "
+            "альтернативных квалификаций и компенсируемости. Не считается готовой к подаче."
         )
     practical_reason = practical_reason[:280]
     match["practical_group"] = practical_group
@@ -3378,6 +3709,12 @@ async def evaluate_job(
                 "before final exclusion; if still unavailable keep it in the verification queue."
             )
         match["verification_required"] = True
+        if contradiction:
+            checks[2] = {
+                **checks[2],
+                "action": "resolve the title/duty/programme classification contradiction: "
+                + contradiction_reason,
+            }
         match["verification"] = {
             "required": True,
             "fetch_attempts": attempts,
@@ -3517,16 +3854,23 @@ async def evaluate_job(
         "salary_source": salary["source"],
         "salary_evidence": salary["evidence"],
         "salary_conflict": salary.get("conflict"),
+        "salary_components": salary.get("compensation_breakdown"),
+        "base_salary_confirmed": bool(salary.get("base_salary_confirmed")),
+        "is_day_rate": bool(salary.get("is_day_rate")),
+        "salary_fixed_amount": bool(salary.get("fixed_amount")),
+        "location_options": extract_location_options(desc, job.get("location_text")),
         "requirements_status": req_obj["status"],
         "requirements": req_obj,
         "candidate_match": match.get("candidate_match"),
         "candidate_match_exact": match.get("candidate_match_exact"),
+        "candidate_match_band": match.get("candidate_match_band") or selection_mod.cm_band(match.get("candidate_match_exact"))[0],
         "potential_match": match.get("potential_match"),
         "match_status": match.get("match_status"),
         "match_engine_version": match.get("match_engine_version"),
         "opportunity_value": opp_value,
         "opportunity_confirmed": opp_value,
         "opportunity_potential": match.get("opportunity_potential"),
+        "additional_potential_points": match.get("additional_potential_points"),
         "opportunity_confidence": opp_conf,
         "opportunity_confidence_score": opp["confidence_score"],
         "opportunity_factors": opp_factors,
@@ -3536,7 +3880,9 @@ async def evaluate_job(
         "recommended": recommended,
         "hard_block": bool(match.get("hard_block")),
         "priority_clarification": bool(match.get("priority_clarification")),
-        "ranking_score": ranking_score,
+        "ranking_score": ranking_score if ranking_score is not None else 0.0,
+        "classification_contradiction": contradiction,
+        "classification_contradiction_reason": contradiction_reason or None,
         "recommendation_reason": rec_reason,
         "match": match,
         "related_opportunities": related_opportunities,
@@ -3584,6 +3930,9 @@ async def evaluate_job(
         "excluded_reasons": [f"{g['gate']}: {g['reason']}" for g in failed],
         "description_loaded": is_full,
         "description_length": len(desc),
+        "description_fingerprint": evidence_mod._sha(evidence_mod.norm_text(desc)),
+        "description_excerpt": _clip(desc, 90),
+        "_description_compare_text": re.sub(r"[^a-z0-9]+", " ", str(desc or "").lower())[:12000],
         "cv_id": cv_id,
         "cv_filename": cv_filename,
         "provenance": {
@@ -3595,6 +3944,15 @@ async def evaluate_job(
             "manual_observation": "manual" in str(extra.get("discovered_via") or "").lower(),
         },
     }
+    # v0.5.14 independent view eligibility & strict readiness are distinct.
+    card["view_eligible"] = selection_mod.view_eligible_card(card)
+    ready, _readiness_label, _readiness_question = selection_mod.readiness_for_card(card)
+    card["ready_to_apply"] = ready
+    card["owner_rank_score"] = selection_mod.owner_rank_score(card)
+    match["view_eligible"] = card["view_eligible"]
+    match["ready_to_apply"] = ready
+    match["owner_rank_score"] = card["owner_rank_score"]
+    card["match"] = match
     return {"_points": points, "card": card}
 
 
@@ -3685,9 +4043,9 @@ def compute_user_ranking(cards: list[dict[str, Any]], raw_weights: Any) -> dict[
         benefits = _known_rating("benefits")
         fin_parts = []
         if pay is not None:
-            fin_parts.append((pay, 30.0))
+            fin_parts.append((pay, selection_mod.OV_FACTOR_WEIGHTS["pay"]))
         if benefits is not None:
-            fin_parts.append((benefits, 10.0))
+            fin_parts.append((benefits, selection_mod.OV_FACTOR_WEIGHTS["benefits"]))
         financial = (
             sum(r * w for r, w in fin_parts) / sum(w for _, w in fin_parts)
             if fin_parts else None
@@ -3715,9 +4073,11 @@ def compute_user_ranking(cards: list[dict[str, Any]], raw_weights: Any) -> dict[
         score = sum(norm[k] * v for k, v in values.items() if v is not None and k in norm) / known_weight
         coverage = round(known_weight, 1)
         pg = str(card.get("practical_group") or "not_recommended")
-        eligible = card.get("group") != "excluded" and pg in (
-            "recommended", "promising_verification_required",
-        ) and coverage >= 70.0
+        # v0.5.14: explicit user weights are a secondary ordering over all
+        # view-eligible evaluated cards. Legacy recommended=false / threshold
+        # flags must not re-introduce the old hidden filter.
+        view_ok = bool(card.get("view_eligible", selection_mod.view_eligible_card(card)))
+        eligible = card.get("group") != "excluded" and view_ok and coverage >= 50.0
         order.append({
             "job_id": jid,
             "title": card.get("title"),
@@ -3726,6 +4086,7 @@ def compute_user_ranking(cards: list[dict[str, Any]], raw_weights: Any) -> dict[
             "coverage_pct": coverage,
             "preliminary_qualification": preliminary,
             "eligible_secondary_ranking": eligible,
+            "view_eligible": view_ok,
             "practical_group": pg,
             "candidate_match": card.get("candidate_match"),
             "opportunity_confirmed": card.get("opportunity_confirmed", card.get("opportunity_value")),

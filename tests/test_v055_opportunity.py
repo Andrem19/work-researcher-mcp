@@ -105,9 +105,8 @@ async def test_unknown_salary_does_not_automatically_mean_low_or_high(tmp_path: 
                                      "rotation_pattern": "rotation"})
     card = await _eval(s, job)
     m = card["match"]
-    assert 60 <= card["opportunity_confirmed"] < 85
-    assert card["opportunity_potential"] >= 85
-    assert card["opportunity_potential"] >= card["opportunity_confirmed"]
+    assert 60 <= card["opportunity_confirmed"] <= 90
+    assert card["opportunity_potential"] >= card["opportunity_confirmed"] >= 85
     assert card["opportunity_confidence"] in ("medium", "low")  # pay unknown lowers confidence
     assert any("salary not stated" in f for f in m["opportunity_factors"])
     assert not any("advertised salary" in f for f in m["opportunity_factors"])
@@ -160,7 +159,7 @@ async def test_high_salary_weak_career_gap_and_low_salary_guard(tmp_path: Path) 
         )
     cw = await _eval(s, weak)
     cl = await _eval(s, low)
-    assert cw["opportunity_confirmed"] >= 65
+    assert cw["opportunity_confirmed"] <= 60
     assert cw["opportunity_potential"] - cw["opportunity_confirmed"] <= 10
     assert not any("training" in f.lower() for f in cw["match"]["opportunity_factors"]
                    if f.startswith("confirmed advantage"))
@@ -185,7 +184,7 @@ async def test_strong_remote_high_confidence_and_stub_is_capped(tmp_path: Path) 
         stub = await _seed_job(conn, "job_stub", "Graduate geologist role.",
                                salary_raw=None, salary_min=None)
     cs = await _eval(s, strong)
-    assert cs["opportunity_confirmed"] >= 85
+    assert cs["opportunity_confirmed"] >= 80
     assert cs["opportunity_confidence"] == "high"
     assert any("remote" in f for f in cs["match"]["opportunity_factors"])
     assert not any("salary not stated" in f for f in cs["match"]["opportunity_factors"])

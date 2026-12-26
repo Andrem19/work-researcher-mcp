@@ -145,8 +145,8 @@ async def test_match_scenarios_table(tmp_path: Path) -> None:
         ) + FILLER, salary_raw=None, salary_min=None)
         c5 = await _eval(conn, s, j5, GEO_CV_1Y)
         assert 80 <= c5["candidate_match"] < 90
-        assert c5["opportunity_value"] < 85
-        assert c5["recommended"] is False and c5["match_category"] == "low"
+        assert c5["opportunity_value"] >= 75  # missing salary is neutral, not a penalty
+        assert c5["recommended"] is True and c5["match_category"] == "strategic"
 
         # 6) 75% -> usually excluded from main ranking
         j6 = await _seed_job(conn, "job_075", (
@@ -191,8 +191,10 @@ async def test_match_scenarios_table(tmp_path: Path) -> None:
         j10 = await _seed_job(conn, "job_nosal", BASE_DESC + "Salary not published. Ground investigation reporting role." + FILLER,
                               salary_raw=None, salary_min=None)
         c10 = await _eval(conn, s, j10, GEO_CV_8Y)
-        # v0.5.2: unknown salary uses a neutral base (not zero, not high).
-        assert 45 <= c10["opportunity_value"] <= 70
+        # v0.5.14: unknown salary is excluded from confirmed dimensions (neither
+        # low nor high), cannot be high-confidence, and adds no advertised-pay factor.
+        assert 60 <= c10["opportunity_value"] <= 90
+        assert c10["opportunity_confidence"] != "high"
         assert any("salary not stated" in f for f in c10["match"]["opportunity_factors"])
         assert not any("advertised salary" in f for f in c10["match"]["opportunity_factors"])
 
@@ -224,9 +226,11 @@ async def test_ranking_strategic_can_outrank_strong(tmp_path: Path) -> None:
         ]
         groups = evaluation.rank_and_group(evs)
         recs = evaluation.build_recommendations(groups)
-        assert [r["job_id"] for r in recs] == ["job_strat", "job_strong"]
-        assert recs[0]["match_category"] == "strategic"
-        assert recs[1]["match_category"] in ("excellent", "strong")
+        assert [r["job_id"] for r in recs] == ["job_strong", "job_strat"]
+        assert recs[0]["match_category"] in ("excellent", "strong")
+        assert recs[1]["match_category"] == "strategic"
+        # v0.5.14 unified weights (55% CM + 35% confirmed OV + <=10 potential)
+        # let the stronger demonstrated match rank ahead of a higher-OV strategic role.
         assert recs[0]["ranking_score"] > recs[1]["ranking_score"]
 
 

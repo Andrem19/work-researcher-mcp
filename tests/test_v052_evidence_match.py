@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from work_researcher import evaluation, evidence_match as em, persistence as db
+from work_researcher import evaluation, evidence_match as em, persistence as db, selection
 from work_researcher.config import load_settings
 from work_researcher.server import create_server
 
@@ -125,7 +125,14 @@ def test_formula_weights_unknown_denominator_and_potential() -> None:
     rows[1]["evidence_quote"] = "SQL"
     rows[2]["evidence_quote"] = "Docker"
     sc = em._score_rows(rows, desc_info)
-    earned = 5 * 1.0 + 5 * 1.0 + 5 * 0.75 + 5 * 0.0 + 1 * 0.0
+    credits = selection.CM_COVERAGE_CREDITS
+    earned = (
+        5 * credits["VERIFIED_MATCH"]
+        + 5 * credits["VERIFIED_MATCH"]
+        + 5 * credits["TRANSFERABLE_MATCH"]
+        + 5 * credits["CONFIRMED_GAP"]
+        + 1 * credits["UNKNOWN"]
+    )
     expected = round(earned / 21.0 * 100.0, 1)
     assert sc["candidate_match_exact"] == expected
     assert sc["candidate_match"] == int(expected)  # displayed as floor, never inflated
@@ -373,7 +380,7 @@ async def test_end_to_end_thresholds_and_matrix_evidence(tmp_path: Path) -> None
         ]
         ev = await _evaluate_with_assessment(conn, s, job, rows)
         c = ev["card"]; m = c["match"]
-        assert c["candidate_match"] == 81 and c["match_category"] == "strategic" and c["recommended"] is True
+        assert c["candidate_match"] == 86 and c["match_category"] == "strategic" and c["recommended"] is True
         assert m["semantic_used"] is True and m["evidence_matrix"]
         for r in m["evidence_matrix"]:
             if r["status"] == "VERIFIED_MATCH":

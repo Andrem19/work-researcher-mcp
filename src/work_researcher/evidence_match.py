@@ -17,26 +17,29 @@ import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
-ENGINE_VERSION = "evidence-match-v0.5.13-r3"
+from . import selection as sel_mod
+
+ENGINE_VERSION = "evidence-match-v0.5.14-r7"
 PROFILE_PARSER_VERSION = "1"
 
 STATUSES = (
     "VERIFIED_MATCH", "TRANSFERABLE_MATCH", "PARTIAL_MATCH",
     "LEARNABLE_GAP", "CONFIRMED_GAP", "UNKNOWN", "HARD_BLOCK",
 )
+# v0.5.14 calibrated coverage shares. The single numeric source is selection.py.
 MULTIPLIERS = {
-    "VERIFIED_MATCH": 1.0,
-    "TRANSFERABLE_MATCH": 0.75,
-    "PARTIAL_MATCH": 0.5,
-    "LEARNABLE_GAP": 0.25,
-    "CONFIRMED_GAP": 0.0,
-    "UNKNOWN": 0.0,
-    "HARD_BLOCK": 0.0,
+    "VERIFIED_MATCH": sel_mod.CM_COVERAGE_CREDITS["VERIFIED_MATCH"],
+    "TRANSFERABLE_MATCH": sel_mod.CM_COVERAGE_CREDITS["TRANSFERABLE_MATCH"],
+    "PARTIAL_MATCH": sel_mod.CM_COVERAGE_CREDITS["PARTIAL_MATCH"],
+    "LEARNABLE_GAP": sel_mod.CM_COVERAGE_CREDITS["LEARNABLE_GAP"],
+    "CONFIRMED_GAP": sel_mod.CM_COVERAGE_CREDITS["CONFIRMED_GAP"],
+    "UNKNOWN": sel_mod.CM_COVERAGE_CREDITS["UNKNOWN"],
+    "HARD_BLOCK": sel_mod.CM_COVERAGE_CREDITS["HARD_BLOCK"],
 }
 CATEGORY_LABEL = {
     "A": "critical", "B": "core", "C": "supporting", "D": "desirable",
 }
-WEIGHTS = {"B": 5.0, "C": 3.0, "D": 1.0}
+WEIGHTS = dict(sel_mod.CM_CATEGORY_WEIGHTS)
 _CATEGORY_ALIASES = {
     "a": "A", "critical": "A", "eligibility": "A", "must": "A",
     "b": "B", "core": "B", "substantive": "B", "substantial": "B", "essential": "B",
@@ -730,6 +733,9 @@ def _relevant_profile_fields(applicant: dict[str, Any] | None) -> dict[str, Any]
         "available_night_shifts", "available_weekends", "willing_to_travel",
         "max_travel_percentage", "relocation_requires_employer_assistance",
         "masters_status", "masters_in_progress", "has_masters_degree",
+        "uk_residence_start_year", "uk_residence_years", "right_to_work_uk",
+        "country_of_residence", "resident_uk_or_european",
+        "resident_mainland_china",
     )
     return {k: a.get(k) for k in keys if a.get(k) not in (None, "", [], {})}
 
@@ -895,6 +901,87 @@ def _profile_fact(profile: dict[str, Any], key: str) -> dict[str, Any] | None:
         if f.get("key") == key:
             return f
     return None
+
+
+_NUM_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "twelve": 12,
+}
+
+
+def _court_num(token: str | None) -> int | None:
+    t = str(token or "").strip().lower()
+    if t.isdigit():
+        return int(t)
+    return _NUM_WORDS.get(t)
+
+
+def _match_uk_residence(text: str | None, profile: dict[str, Any]) -> tuple[bool, str | None, str] | None:
+    """Match an explicit UK/EEA residence-duration eligibility condition against
+    the owner-confirmed profile facts. Returns None when the text is not such a
+    condition; otherwise (satisfied, verifiable_profile_quote, rationale)."""
+    low = norm_text(str(text or "")).lower()
+    if not low:
+        return None
+    if not re.search(r"\b(?:lived|living|reside|resided|resident|residence|residency)\b", low):
+        return None
+    if not re.search(r"\b(?:uk|united\s+kingdom|britain|eea|european\s+economic\s+area)\b", low):
+        return None
+    required_vals: list[int] = []
+    # "3 of the last 5 years" requires 3 years, not 5 (the window length).
+    for m in re.finditer(
+        r"\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+"
+        r"of\s+the\s+last\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+years?\b",
+        low,
+    ):
+        val = _court_num(m.group(1))
+        if val:
+            required_vals.append(val)
+    low_simple = re.sub(
+        r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+"
+        r"of\s+the\s+last\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+years?\b",
+        " ", low,
+    )
+    for m in re.finditer(
+        r"\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s*"
+        r"(?:\+\s*)?(?:years?|yrs?)\b", low_simple,
+    ):
+        val = _court_num(m.group(1))
+        if val:
+            required_vals.append(val)
+    if not required_vals:
+        return None
+    required = max(required_vals)
+    start_fact = _profile_fact(profile, "uk_residence_start_year")
+    years_fact = _profile_fact(profile, "uk_residence_years")
+    start_year: int | None = None
+    if start_fact and start_fact.get("value") not in (None, ""):
+        mm = re.search(r"(19|20)\d{2}", str(start_fact.get("value")))
+        if mm:
+            start_year = int(mm.group(0))
+    years: int | None = None
+    if start_year:
+        years = datetime.now(tz=UTC).year - start_year
+    elif years_fact and years_fact.get("value") not in (None, ""):
+        mm2 = re.search(r"\d+", str(years_fact.get("value")))
+        if mm2:
+            years = int(mm2.group(0))
+    if years is None:
+        return False, None, "UK residence duration requirement cannot be verified from confirmed profile facts — clarify."
+    if years >= required:
+        if start_year:
+            quote = f"uk_residence_start_year: {start_year}"
+            basis = f"confirmed continuous UK residence since {start_year} ({years} years)"
+        else:
+            quote = f"uk_residence_years: {years}"
+            basis = f"confirmed UK residence duration {years} years"
+        return True, quote, (
+            f"Verified from Permanent Profile: {basis}, covering the stated UK/EEA residence "
+            f"requirement of at least {required} years."
+        )
+    return False, None, (
+        f"Confirmed profile UK residence ({years} years) is below the stated {required}-year requirement."
+    )
 
 
 def _profile_bool(profile: dict[str, Any], key: str) -> bool | None:
@@ -2055,13 +2142,17 @@ _HEADING_SPECS: list[tuple[str, str]] = [
     ("requirements", r"Education\s+and\s+experience|Skills\s+and\s+experience|Experience\s+and\s+skills|(?:Essential\s+)?Qualifications?\s+(?:and|&)\s+Experience"),
     ("requirements", r"Person\s+Specification|Person\s+Spec|The\s+Person|Candidate\s+profile|About\s+you|Core\s+Capabilities|Skills,\s*Qualifications\s*&\s*Experience|Training,\s*Qualifications\s*&\s*Experience|To\s+be\s+considered\s+for[^:]{0,80}:"),
     ("requirements", r"Essential\s+(?:Criteria|Requirements?|Skills)|Technical\s+foundations|Personal\s+qualities|Personal\s+Attributes|What\s+you(?:'ll|\s+will)\s+(?:bring|need)|Technical\s+skills|Critical\s+skills|Experience\s*&\s*approach"),
-    ("requirements", r"You(?:'ll|\s+will)\s+need|Qualifications?|Requirements?|Required\s*:"),
+    ("requirements", r"You(?:'ll|\s+will)\s+need|Qualifications?|Requirements?|Required\s*:|"
+                     r"What\s+(?:do\s+)?(?:we|they)\s+need\s+from\s+you|What\s+will\s+you\s+bring"),
     ("desirable", r"Desirable\s+(?:Skills|Criteria|Qualifications|Knowledge|Experience)|Desirable\s*[:]|Nice\s+to\s+have|Advantageous\s*[:]|Preferred\s+Qualifications?|It\s+would\s+(?:also\s+)?be\s+great\s+if\s+you\s+have|It\s+would\s+be\s+(?:great|advantageous)\s+if|Great\s+if\s+you\s+have"),
     ("duties", r"Key\s+Responsibilities|Responsibilities|What\s+you(?:'ll|\s+will)\s+do|What\s+you(?:'ll|\s+will)\s+be\s+doing"),
-    ("duties", r"Job\s+Objective|Main\s+duties|Key\s+duties|Role\s+overview|Day[-\s]to[-\s]day|The\s+Role\s*[:]"),
+    ("duties", r"Job\s+Objective|Main\s+duties|Key\s+duties|Role\s+overview|Day[-\s]to[-\s]day|The\s+Role\s*[:]|"
+               r"What\s+will\s+your\s+(?:typical\s+)?day\s+look\s+like|"
+               r"What\s+does\s+a\s+(?:typical\s+)?day\s+look\s+like|A\s+typical\s+day"),
     ("about", r"Health\s+and\s+Safety\s+Responsibilities|Diversity\s+Statement|Sustainability|About\s+MJ\s+Quinn"),
     ("about", r"About\s+the\s+company|About\s+the\s+job|About\s+the\s+role|About\s+us|Who\s+we\s+are|The\s+company"),
-    ("about", r"Our\s+technology\s+landscape|You\s+will\s+gain\s+practical\s+experience|What\s+we\s+offer|Benefits?"),
+    ("about", r"Our\s+technology\s+landscape|You\s+will\s+gain\s+practical\s+experience|What\s+we\s+offer|Benefits?|"
+              r"What\s+will\s+you\s+get\s+from\s+us|What's\s+in\s+it\s+for\s+you|What’s\s+in\s+it\s+for\s+you"),
     ("about", r"Department\s+overview|The\s+opportunity|Working\s+conditions|Terms\s+and\s+Conditions|Why\s+join|Your\s+Impact|Purpose\s*&\s*Scope|Our\s+Commitment"),
 ]
 
@@ -2072,7 +2163,7 @@ def _heading_regex() -> re.Pattern:
         alts.append(f"(?P<h{len(alts)}_{kind}>(?:{pat}))")
     # Ordering by length keeps group names unique; kind resolved separately below.
     return re.compile(
-        r"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z]))(?i:(?:" + "|".join(alts) + r"))(?=\s*(?:[:•\-–—]|[A-Z0-9]|$))"
+        r"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z]))(?i:(?:" + "|".join(alts) + r"))(?=\s*(?:[:•\-–—?]|[A-Z0-9]|$))"
     )
 
 
@@ -2146,7 +2237,7 @@ def _iter_units_with_sections(desc: str) -> list[tuple[str, str]]:
     global _HEADING_COMBINED_RE
     if _HEADING_COMBINED_RE is None:
         _HEADING_COMBINED_RE = _heading_regex()
-    text = norm_text(desc).replace("•", " \n ").replace("·", " \n ")
+    text = norm_text(desc).replace("•", " \n ").replace("·", " \n ").replace("’", "'")
     # First split lines/bullets, then locate headings within each line.
     result: list[tuple[str, str]] = []
     section = "unknown"
@@ -2825,7 +2916,8 @@ def _generic_concept_row(unit: str, profile: dict[str, Any], cv_text: str, categ
                                "UNKNOWN" if is_des else "CONFIRMED_GAP", None,
                                "Named AWS services are not evidenced in the chosen CV/profile.", True, concept="aws_services")
     # ---- Modern language / standard tooling ----
-    if re.search(r"modern\s+language|standard\s+tooling|at\s+least\s+one\s+(?:modern\s+)?language|"
+    if re.search(r"modern\s+language|standard\s+tooling|at\s+least\s+one\s+(?:modern\s+|programming\s+)?language|"
+                 r"working\s+knowledge\s+of\s+(?:at\s+least\s+)?one\s+(?:programming\s+)?language|"
                  r"programming\s+ability|hands[-\s]on\s+programming", low):
         ev = _best_skill_evidence(profile, ["Python", "C#", ".NET", "Git", "CI/CD", "JavaScript"])
         if ev and ev.get("quote"):
@@ -3423,7 +3515,7 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
                 r"\b(?:must|required|essential|degree|qualification|\d+\+?\s*years?)\b", low):
             continue
         # Negated experience / "not required" statements are not gaps.
-        if re.search(r"\b(?:no\s+(?:previous\s+|prior\s+)?(?:professional\s+|formal\s+|industry\s+|commercial\s+)?experience\s+"
+        if re.search(r"\b(?:no\s+(?:previous\s+|prior\s+)?(?:professional\s+|formal\s+|industry\s+|commercial\s+|coding\s+|work\s+|relevant\s+|hands[-\s]?on\s+)?experience\s+"
                      r"(?:is\s+)?(?:required|needed|necessary)|no\s+(?:previous\s+)?experience\s+(?:required|needed)|"
                      r"experience\s+(?:is\s+)?(?:not\s+(?:required|essential|necessary)|isn't\s+(?:required|essential)))\b", low) \
                 and not re.search(r"\b(?:plus|bonus|advantage)\b", low):
@@ -3476,6 +3568,24 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
             r"\b(?:not|isn't|is not)\s+(?:desirable|preferred)\b", unit, re.I))
         if re.search(r"\b(?:not required but|strong plus|big plus|is a bonus)\b", low):
             is_des = True
+        res_check = _match_uk_residence(unit, profile)
+        if res_check is not None:
+            satisfied, res_quote, res_rationale = res_check
+            rows.append({
+                "type": "residency", "original_text": norm_text(unit)[:340],
+                "normalized": "UK/EEA residency duration eligibility requirement",
+                "category": "D" if is_des else "A",
+                "status": "VERIFIED_MATCH" if satisfied else "UNKNOWN",
+                "evidence_quote": res_quote,
+                "evidence_source": "profile" if res_quote else "none",
+                "rationale": res_rationale,
+                "compensable": bool(satisfied) if is_des else True,
+                "compensability": "Verified from confirmed profile." if satisfied else "Clarify residence history.",
+                "confidence": "high" if satisfied else "low",
+                "job_significance": "desirable" if is_des else "critical eligibility",
+                "requirement_type": "eligibility",
+            })
+            continue
         # Phrases such as "not required but strong plus" are optional; negated
         # "no previous professional experience required" was skipped above.
         training_ctx = training_offered or bool(re.search(
@@ -3646,9 +3756,16 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
             r"\b(?:not\s+(?:required|needed|necessary|essential)|isn't\s+(?:required|needed|necessary)|"
             r"not\s+a\s+requirement|no\s+clearance\s+required)\b", low,
         ))
-        if re.search(r"\b(?:sc|dv|ctc)[\s-]+(?:security\s+)?clear(?:ed|ance)\b|\bdeveloped\s+vetting\b|\bdbs\s+(?:check|certified|certificate|certification|required|clearance)\b", low) and not rtw_match and not clearance_negated:
+        if re.search(
+            r"\b(?:sc|dv|ctc)[\s-]+(?:security\s+)?clear(?:ed|ance)\b|"
+            r"\bsecurity\s+check(?:\s+clearance)?\b|\bsecurity\s+clearance\b|"
+            r"\bdeveloped\s+vetting\b|\bdbs\s+(?:check|certified|certificate|certification|required|clearance)\b",
+            low,
+        ) and not rtw_match and not clearance_negated:
             if re.search(r"\bdv\b|developed\s+vetting", low):
                 cname = "DV"
+            elif re.search(r"\bsecurity\s+check(?:\s+clearance)?\b|\bsecurity\s+clearance\b", low):
+                cname = "Security Check"
             elif re.search(r"\bsc\b", low):
                 cname = "SC"
             elif re.search(r"\bctc\b", low):
@@ -4624,15 +4741,56 @@ def validate_semantic_assessment(
             comp_note = comp_note or "Critical eligibility requirement confirmed unmet."
         if status == "HARD_BLOCK" and category == "A":
             compensable = False
+        if category == "A":
+            res_check = _match_uk_residence(f"{original} {norm}", profile)
+            if res_check and res_check[0]:
+                status = "VERIFIED_MATCH"
+                compensable = True
+                q = res_check[1]
+                src = "profile"
+                rationale = res_check[2]
+        positive = status in ("VERIFIED_MATCH", "TRANSFERABLE_MATCH", "PARTIAL_MATCH")
+        gap_text = ""
+        if not positive:
+            gap_text = (
+                f"{status}: {norm[:180]}"
+                + (f" — {comp_note[:120]}" if comp_note else "")
+            )
+        if status in ("HARD_BLOCK", "CONFIRMED_GAP") and category == "A":
+            impact = "critical condition — подтверждённое препятствие/Hard Block, исключает автоматическую рекомендацию"
+        elif status == "UNKNOWN" and category == "A":
+            impact = "critical condition — неизвестно, баллы не начисляются; требуется уточнение до подачи"
+        elif status == "UNKNOWN":
+            impact = "неизвестно — в знаменателе без баллов; уточнить и переоценить"
+        elif status == "CONFIRMED_GAP":
+            impact = "подтверждённый пробел — снижает Candidate Match/может ограничить подачу"
+        elif status == "LEARNABLE_GAP":
+            if cls.get("requirement_type") == "employer_trained_skill":
+                impact = "работодатель обучает навыку — частичный зачёт 85% (до 90% при обосновании)"
+            else:
+                impact = "конкретный осваиваемый пробел — частичный зачёт 40%"
+        elif status == "PARTIAL_MATCH":
+            impact = "частичное соответствие — зачёт 60%, подтвердить остаток требования"
+        elif status == "TRANSFERABLE_MATCH":
+            impact = "переносимый опыт с доказательством — зачёт 85%"
+        else:
+            impact = "подтверждённое соответствие — полный зачёт 100%"
         row = {
             "type": str(raw.get("type") or "requirement")[:40],
             "original_text": original,
             "normalized": norm[:220],
             "category": category,
+            "category_label": CATEGORY_LABEL.get(category, "supporting"),
+            "importance": category,
             "status": status,
             "evidence_quote": q,
             "evidence_source": src,
+            "evidence_link": (
+                "cv:chosen" if src == "cv" else ("profile:confirmed" if src == "profile" else None)
+            ),
             "rationale": rationale[:420],
+            "gap": gap_text[:300] or None,
+            "decision_impact": impact,
             "compensable": bool(compensable),
             "compensability": comp_note[:240],
             "confidence": str(raw.get("confidence") or "medium").lower()[:10],
@@ -4648,6 +4806,9 @@ def validate_semantic_assessment(
             "explicit_requirement": bool(_EXPLICIT_REQUIREMENT_RE.search(original)),
             "certificate_timing": cert_timing,
             "work_condition_timing": cls.get("work_condition_timing"),
+            "employer_training_justification": norm_text(
+                str(raw.get("employer_training_justification") or raw.get("credit_justification") or "")
+            )[:240] or None,
         }
         # A requirement that sits in a genuinely desirable section of the advert
         # must not be submitted or scored as mandatory. Only unambiguously optional
@@ -4928,7 +5089,8 @@ def _description_info(desc: str, title: str, source_url: str | None, source: str
     explicit_partial = bool(re.search(
         r"requirements?\s+(?:were\s+|are\s+)?not\s+fully\s+captured|not\s+fully\s+captured|"
         r"stored\s+excerpt|summary\s+only|excerpt\s+only|description\s+truncated|truncated\s+description|"
-        r"description\s+unavailable|full\s+description\s+not\s+available",
+        r"description\s+unavailable|full\s+description\s+not\s+available|"
+        r"full\s+job\s+description[^.]{0,60}(?:one[- ]click\s+apply|available\s+(?:on|at)|on\s+[A-Z])",
         d, re.I,
     ))
     truncated = bool(re.search(r"(?:…|\.\.\.)\s*$", d)) or bool(re.search(r"[A-Za-z]$", d)) and len(d) < 430 and bool(re.search(r"\b(?:no previous|professiona|responsibilit|qualification|require|looking for|about the role)\b", d, re.I))
@@ -5040,34 +5202,19 @@ def _score_rows(rows: list[dict[str, Any]], desc_info: dict[str, Any]) -> dict[s
             # safety: only A can hard block
             r["status"] = "CONFIRMED_GAP"
     hard_block = bool(hard_reasons)
-    entry_context = bool(desc_info.get("entry_level"))
-    entry_multiplier = 0.75
 
+    # Calibrated requirement coverage: VERIFIED 100%, TRANSFERABLE 85%,
+    # PARTIAL 60%, concrete LEARNABLE gap 40%; explicit employer training earns
+    # 85% (up to 90% only with a recorded justification). UNKNOWN earns zero.
     def _multiplier(r: dict[str, Any]) -> float:
+        credit = sel_mod.cm_credit(r)
         status = r.get("status", "UNKNOWN")
         if (
-            status == "LEARNABLE_GAP"
-            and r.get("category") == "B"
+            status == "UNKNOWN"
             and r.get("requirement_type") == "employer_trained_skill"
         ):
-            return entry_multiplier
-        if (
-            status == "UNKNOWN"
-            and r.get("category") == "B"
-            and entry_context
-            and (r.get("dimension") or "professional") == "professional"
-            and not _row_named_skills(r)
-            and r.get("requirement_type") not in ("eligibility", "employer_trained_skill")
-            and not re.search(
-                r"\b(?:degree|diploma|licen[cs]e|clearance|right\s+to\s+work|certificate)\b",
-                str(r.get("normalized") or ""), re.I,
-            )
-        ):
-            # Entry-level/graduate roles: unresolved general experience/industry
-            # tenure is partially credited instead of zeroed; concrete named
-            # skill gaps (GIS, Python...) are unaffected.
-            return 0.5
-        return MULTIPLIERS.get(status, 0.0)
+            credit = sel_mod.CM_COVERAGE_CREDITS["EMPLOYER_TRAINED"]
+        return credit
 
     substantive = [r for r in rows if r.get("category") != "A" and _scored_row(r)]
     total_weight = sum(WEIGHTS.get(r.get("category", ""), 0.0) for r in substantive)
@@ -5109,7 +5256,7 @@ def _score_rows(rows: list[dict[str, Any]], desc_info: dict[str, Any]) -> dict[s
         provisional_pot = min(100.0, (earned + unknown_weight) / total_weight * 100.0)
         substantive_count = len(substantive)
         all_verified = all(r.get("status") == "VERIFIED_MATCH" for r in substantive)
-        if all_verified and provisional >= 100.0 and (substantive_count < 4 or total_weight < 16.0):
+        if all_verified and provisional >= 100.0 and (substantive_count < 5 or total_weight < 20.0):
             provisional = 90.0
             cap_applied = "100% capped at 90: too few requirements for a fully confirmed match"
         # Any unfulfilled/partial/transferable/unknown substantive item keeps the score below the Excellent band.
@@ -5145,9 +5292,14 @@ def _score_rows(rows: list[dict[str, Any]], desc_info: dict[str, Any]) -> dict[s
     confirmed_gaps = [r for r in rows if r.get("status") in ("CONFIRMED_GAP", "HARD_BLOCK")]
     if hard_block:
         match_status = "hard_block"
+    entry_context = bool(desc_info.get("entry_level"))
+    entry_multiplier = sel_mod.CM_COVERAGE_CREDITS["EMPLOYER_TRAINED"]
+    band_key, band_label = sel_mod.cm_band(raw)
     return {
         "candidate_match": None if raw is None else int(raw),
         "candidate_match_exact": raw,
+        "candidate_match_band": band_key,
+        "candidate_match_band_ru": band_label,
         "potential_match": None if potential is None else int(potential),
         "potential_match_exact": potential,
         "preliminary_match_range": preliminary_range,
@@ -5162,8 +5314,9 @@ def _score_rows(rows: list[dict[str, Any]], desc_info: dict[str, Any]) -> dict[s
         "earned_weight": round(earned, 2),
         "unknown_weight": round(unknown_weight, 1),
         "entry_context": entry_context,
-        "entry_learnable_multiplier": entry_multiplier if entry_context else MULTIPLIERS["LEARNABLE_GAP"],
-        "entry_unknown_experience_multiplier": 0.5 if entry_context else 0.0,
+        "entry_learnable_multiplier": entry_multiplier,
+        "entry_unknown_experience_multiplier": 0.0,
+        "coverage_credit_rates": dict(sel_mod.CM_COVERAGE_CREDITS),
         "cap_applied": cap_applied,
         "core_gaps": core_gaps,
         "uncompensable_core_gaps": uncompensable_core,
@@ -5387,7 +5540,10 @@ async def save_cached_match(conn, key: str, *, job_id: str, desc_sha: str, cv_sh
 # public assessment entry point
 # ---------------------------------------------------------------------------
 
-_COMPACT_FIELDS = ("id", "normalized", "category", "status", "evidence_quote", "evidence_source", "rationale", "compensable")
+_COMPACT_FIELDS = (
+    "id", "normalized", "category", "importance", "status", "evidence_quote",
+    "evidence_source", "evidence_link", "rationale", "gap", "decision_impact", "compensable",
+)
 
 
 def compact_matrix(rows: list[dict[str, Any]], limit: int | None = 8) -> list[dict[str, Any]]:
@@ -5398,11 +5554,16 @@ def compact_matrix(rows: list[dict[str, Any]], limit: int | None = 8) -> list[di
         out.append({
             "id": r.get("id") or f"r{i}",
             "requirement": (r.get("normalized") or "")[:150],
+            "original_text": (r.get("original_text") or "")[:220],
             "category": r.get("category"),
+            "importance": r.get("importance") or r.get("category"),
             "status": r.get("status"),
             "evidence_quote": (q[:180] if isinstance(q, str) else q),
             "evidence_source": r.get("evidence_source"),
+            "evidence_link": r.get("evidence_link"),
             "rationale": rationale[:180],
+            "gap": (r.get("gap") or "")[:180] or None,
+            "decision_impact": (r.get("decision_impact") or "")[:200] or None,
             "compensable": bool(r.get("compensable")),
             "origin": r.get("source") or "deterministic",
         })
@@ -5458,6 +5619,7 @@ async def assess_job(
                                 "rationale": r.get("rationale"),
                                 "compensable": r.get("compensable"),
                                 "requirement_type": r.get("requirement_type"),
+                                "employer_training_justification": r.get("employer_training_justification"),
                             }
                             for r in prev_sem
                         ],
@@ -5488,6 +5650,36 @@ async def assess_job(
                 r.get("original_text") or "", normalized=r.get("normalized"),
                 category=r.get("category"), status=r.get("status"), title=title,
             ))
+        r.setdefault("category_label", CATEGORY_LABEL.get(str(r.get("category") or "C"), "supporting"))
+        r.setdefault("importance", r.get("category") or "C")
+        if r.get("evidence_source") == "cv":
+            r["evidence_link"] = f"cv:{cv_id}"
+        elif r.get("evidence_source") == "profile":
+            r["evidence_link"] = "profile:confirmed"
+        status = str(r.get("status") or "UNKNOWN")
+        if not r.get("decision_impact"):
+            if status == "UNKNOWN":
+                r["decision_impact"] = (
+                    "critical condition — неизвестно, баллы не начисляются; требуется уточнение до подачи"
+                    if r.get("category") == "A" else
+                    "неизвестно — в знаменателе без баллов; уточнить и переоценить"
+                )
+            elif status in ("CONFIRMED_GAP", "HARD_BLOCK"):
+                r["decision_impact"] = "подтверждённый пробел/препятствие — снижает Candidate Match или исключает рекомендацию"
+            elif status == "LEARNABLE_GAP":
+                r["decision_impact"] = (
+                    "работодатель обучает навыку — зачёт 85% (до 90% при обосновании)"
+                    if r.get("requirement_type") == "employer_trained_skill" else
+                    "конкретный осваиваемый пробел — частичный зачёт 40%"
+                )
+            elif status == "PARTIAL_MATCH":
+                r["decision_impact"] = "частичное соответствие — зачёт 60%, подтвердить остаток"
+            elif status == "TRANSFERABLE_MATCH":
+                r["decision_impact"] = "переносимый опыт с доказательством — зачёт 85%"
+            else:
+                r["decision_impact"] = "подтверждённое соответствие — полный зачёт 100%"
+        if not r.get("gap") and status not in ("VERIFIED_MATCH", "TRANSFERABLE_MATCH", "PARTIAL_MATCH"):
+            r["gap"] = f"{status}: {r.get('normalized') or ''}"[:300]
         # Entry-level/graduate roles with no experience requirement: missing
         # industry/trainable capabilities are not scored as near-misses, while
         # concrete named tool gaps (e.g. GIS) keep their normal weight.
@@ -5501,6 +5693,7 @@ async def assess_job(
             r["requirement_type"] = "employer_trained_skill"
             r["employer_trained"] = True
             r["reason"] = "entry-level/training context — employer trains this capability/experience"
+            r["decision_impact"] = "работодатель обучает навыку/опыту — зачёт 85% (до 90% при обосновании)"
     # Separate scored requirement matrix from employment conditions. Conditions
     # are reported separately and never penalise professional Candidate Match.
     condition_rows = [r for r in rows if r.get("dimension") == "condition"]
@@ -5735,16 +5928,22 @@ async def assess_job(
             "status": r.get("status"),
             "evidence_quote": r.get("evidence_quote"),
             "evidence_source": r.get("evidence_source"),
+            "evidence_link": r.get("evidence_link"),
             "rationale": r.get("rationale"),
+            "gap": r.get("gap"),
+            "decision_impact": r.get("decision_impact"),
             "compensable": r.get("compensable"),
         }
     scores = payload.get("scoring") or {}
     hard_block_reasons = sc.get("hard_block_reasons") or []
+    band_key, band_label = sel_mod.cm_band(scores.get("candidate_match_exact"))
     match = {
         "match_engine_version": ENGINE_VERSION,
         "match_status": sc.get("match_status") or "evaluated",
         "candidate_match": scores.get("candidate_match"),
         "candidate_match_exact": scores.get("candidate_match_exact"),
+        "candidate_match_band": band_key,
+        "candidate_match_band_ru": band_label,
         "potential_match": scores.get("potential_match"),
         "potential_match_exact": scores.get("potential_match_exact"),
         "preliminary_match_range": scores.get("preliminary_match_range"),
@@ -5817,7 +6016,12 @@ async def assess_job(
             "completeness_review": completeness_review[:6],
             "reused_from_cache": semantic_reused,
         },
-        "weights": {"B": 5, "C": 3, "D": 1, "A": "separate hard-block gate"},
+        "weights": {
+            "B": sel_mod.CM_CATEGORY_WEIGHTS["B"],
+            "C": sel_mod.CM_CATEGORY_WEIGHTS["C"],
+            "D": sel_mod.CM_CATEGORY_WEIGHTS["D"],
+            "A": "separate hard-block gate",
+        },
         "total_weight": scores.get("total_weight"),
         "earned_weight": scores.get("earned_weight"),
         "unknown_weight": scores.get("unknown_weight"),

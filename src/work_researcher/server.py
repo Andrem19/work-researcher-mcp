@@ -46,6 +46,7 @@ from .browser import (
 from .config import Settings, ensure_dirs, load_settings, set_active_profile
 from .domain import JobCard, SearchParams
 from .providers import BROWSER_ONLY_NOTES, run_search
+from . import selection as selection_mod
 from .ranking import score_job
 from .evaluation import clean_description
 from .evidence_match import ENGINE_VERSION as MATCH_ENGINE_VERSION
@@ -87,6 +88,19 @@ INSTRUCTIONS = (
     "cv_pinning / coverage / list_stored_jobs; retry a failed operation at most once with a different approach, "
     "then report an honest blocker.\n"
         "V0.5.13 STABILIZATION (MANDATORY): protect config.toml/data/applicant_profile.json (config guard last-good; never truncate config); every page card read before/at import is durably captured and reconciled (external ID/canonical URL recovers lost internal job_id; unresolved never counted as checked; confirmed duplicate ≠ possible match; never transfer 'submitted' by similar title/company). Candidate Match: owner-confirmed conditions (e.g. night-shift refusal) override general travel/rotation CV; quotes must support the named skill; degree alternatives are evaluated per route and in-progress degrees are not awarded; desirable-section rows stay desirable; DBS used at work is not active-before-application; conflicting salary/expense claims stay unknown. Geography: exact UK postcode → outcode → admin-checked settlement; region-only/ambiguous stays unknown; straight-line distance is separate from labelled road estimate. Totaljobs page 2 must keep query+location+filters and never reread page 1; a bounded transient HTTP/2 retry may clear ONLY stale ak_bmsc cookie (preserve auth cookies), exhausted => status=error. Reed pages past an agency-dominated first page with stop_reason and never weakens the agency filter; public-sector centralized recruitment is distinguished from commercial agencies. Opportunity Value uses day-to-day duties/target-profession transition, so procurement/admin training perks cannot outrank hands-on data work. Interdisciplinary vacancy: keep original search_id pin; run a SEPARATE evaluate_jobs(job_ids=[...], cv_id=<other CV>, assessments from that CV only) WITHOUT search_id and label results per CV; never merge CV evidence or pins. "
+        "V0.5.14 RANKING & SELECTION (MANDATORY; supersedes legacy 95/90/80 thresholds and old 0.75/0.5/0.25 multipliers for ranking/selection; legacy recommended/tier fields remain strict compatibility only): "
+        "(1) EVERY available unique position gets a preliminary decision: evaluated, duplicate (with primary_job_id), confirmed_exclusion, needs_review or low_priority. "
+        "(2) Deep-review queue from the FULL result set is usually 20–35 unique jobs and MUST be paginated/read completely including the last five (has_more=false), never cut by arrival order/source/response size; exclude already-applied/closed/confirmed-excluded; evaluate all queue members with full JD + pinned CV. "
+        "(3) Candidate Match bands use the exact UNROUNDED percentage with inclusive lower bounds: 90–100 Excellent, 80–<90 Good, 70–<80 Realistic candidate, 60–<70 Conditional, <60 usually low priority. "
+        "Weights B(core)=5, C(supporting)=3, D(desirable)=1. Coverage shares: VERIFIED_MATCH=100%, TRANSFERABLE_MATCH=85%, PARTIAL_MATCH=60%, concrete LEARNABLE_GAP=40%, employer-trained=85% (90% only with recorded justification), CONFIRMED_GAP/UNKNOWN=0%. UNKNOWN stays in denominator with zero points, never invented as a gap or skill; alternatives (some or all, or equivalent, desirable, you may also have) are one requirement, not cumulative; missing licence/ticket blocks only when mandatory and unavoidable before application. CM is requirement coverage, not hiring probability. "
+        "(4) Opportunity Value factors: confirmed pay 25%, career growth/mentoring/training 25%, direction/skills mix 25%, work format/schedule 10%, location/logistics 10%, benefits 5%. Keep confirmed OV, evidence-backed OV potential and data completeness/confidence separate; unknown salary/conditions get neither bonus nor penalty; aggregator salary estimates NEVER confirm base pay; base salary, bonus, training budget, benefits, travel and day rates stay separate; confirmed field roles require advertised base strictly > £35,000 and paid travel (never apply field rules to IT). "
+        "(5) Each finalist/contested candidate needs a verifiable semantic Evidence Matrix on the FULL description via evaluate_jobs assessments (verbatim JD/CV quotes); rule scoring is preliminary only. Partial/stub descriptions get no final numeric CM, only preliminary range/insufficient_evidence and the missing-description next step. "
+        "(6) Independent owner_shortlist is the primary answer: show 5–10 best unique opportunities by default (up to 5 if requested; fewer rather than padding). Legacy recommended=false, thresholds and low confidence MUST NOT hide a view-eligible job. Unified owner score = 55% CM + 35% confirmed OV + up to 10 justified additional potential points (never double-count confirmed OV; unknown gives no points; advertised confirmed package must not lose to an aggregator estimate). "
+        "Near-ties prefer proven core-duty fit, data quality and practical conditions; result must be order-invariant for identical evidence. Distinct roles and independent vacancies from one employer stay separate; identical publications across boards share one slot with the strongest primary (prefer advertised base pay/fuller data) and preserve same_role_other_job_ids. "
+        "(7) A strong vacancy with one concrete open question may rank first but is marked «Сначала уточнить», not ready to apply; no numeric CM may be provisional only when full description + confirmed OV + concrete removable question justify it, and a stub alone never takes a top slot. "
+        "(8) Top-boundary recheck: inspect candidates immediately behind the top who could enter after clarifying 1–2 facts and repeat until the boundary is stable; record the exact missing fact and visible next step. "
+        "(9) Final owner report in Russian: compact comparison table (rank, employer, title+link, location/work mode, salary+source, CM, OV confirmed/potential, short duties, why high, main risk, status «Можно рассматривать для подачи» or «Сначала уточнить»; for the best disputed ones give the specific question and its impact) plus short coverage: checked totals, preliminary decisions, deep queue read/remaining, semantic Evidence Matrix coverage, site gaps. Detailed registry with every unique decision separately; do not hide/exclude queue results or promise an application. Never send applications. "
+        "(10) Before final: completion_check must expose current status, exact total, remaining queue = 0 (or explicit unavailable-proof list), all_findings_accounted; report separate focus completeness vs whole-search completeness vs site coverage. Persist rechecks/questions; numeric rules live only in selection.py. "
         "V0.5.12 LEARNED FORM ANSWERS (MANDATORY): when browser_form returns profile_questions or ask_user/unknown fields, ask the user in ONE message for the missing answers; never invent personal/legal/equal-opportunity/right-to-work/education/experience/salary answers. After the user answers, fill those fields with browser_form(employer=..., job_source=..., fill_values={...}, remember_answers=true) so the MCP fills them and persists each user-confirmed answer to the local candidate profile learned_answers (source=user-confirmed, confirmed_at). Set remember_answers=true ONLY for the user's actual answers to previously unresolved (ask_user/unknown) questions; never for invented values, already-resolved profile facts, file uploads, or employer-specific/consent/reference answers without passing employer. Future identical normalized questions resolve automatically (source=learned-answer) and are not asked again; employer-scoped learned answers are reused only for the same employer; generic/ambiguous labels are skipped. If the user corrects an existing canonical fact, use manage_profiles(action='profile_update', updates={...}, source='user-confirmed'); latest confirmation wins. "
         "V0.5.11 TOTALJOBS & BOUNDED NATIVE-EDGE CAPTCHA (MANDATORY): Totaljobs browser-first search uses canonical localized URL https://www.totaljobs.com/jobs/<query-slug>/in-<place-slug> (MCP normalizes legacy /jobs/<query>-in-<place> and drops radius); browser_extract_cards reads real DOM article[data-at='job-item'] cards (company/location/salary/timeago/snippet, numeric source_job_id, excludes company-logo/facet links and duplicates) and pagination.next_url (?siteId=4&page=2); full JD via fetch_job_description (HTTP 200, [data-at='job-ad-content']); verify search inputs show query+location, otherwise record partial honestly. Paced sources retry ONCE after pacing delay on transient network/protocol/timeout errors (ERR_HTTP2_PROTOCOL_ERROR etc; max_network_retries=1, pacing.network_retries); exhausted -> source status=error (not blocked/challenge); challenge/403/429/Cloudflare/Akamai are NEVER network-retried. Indeed challenge_required -> computer_use_required=true with computer_use{skill:computer-use:computer-use, tool:mcp__node_repl__js, main_agent_only:true, max_attempts:10 (hard cap 1-10), verify_timeout_s:35, native_edge{launched,pid,close_hint,resume_call,...}}. On Windows MCP releases the Playwright profile and opens a NORMAL non-Playwright visible Edge window on the Work Researcher persistent profile and challenged URL. Immediately switch main agent only (never a subagent) to computer-use:computer-use via mcp__node_repl__js, attach to native_edge.pid window, dismiss Restore pages / first-run prompts; never stealth/proxy/fingerprint tricks or third-party CAPTCHA solvers. Bounded loop max 10 consecutive attempts: observe screenshot+AX; real Indeed jobs page visible = success; if Turnstile checkbox 'Verify you are human' is present re-query current elements and click its fresh index (never stale index); if no checkbox reload under computer-use and count next attempt; after each click wait/poll verify_timeout_s (35s) with fresh observations because 'Additional Verification Required' is often transitional and can redirect to jobs after several seconds (do not fail immediately). On success close native Edge GRACEFULLY via native_edge.close_hint/CloseMainWindow (wait process exit so cf_clearance flushes), then call browser_open(url, captcha_verified=true) ONCE to clear the challenge block, reopen the Playwright profile and confirm the real HTTP 200 page; then continue search/extract. If Playwright still challenged resume only remaining attempts; never exceed 10 consecutive. If all 10 fail or native launch is impossible stop, record source status=challenge_required, report manual_review_url/ask user. MCP never auto-retries CAPTCHA. Other challenge sources ask the user. "
     "V0.5.9 GLASSDOOR & CV-LIBRARY (MANDATORY): Glassdoor UK search uses browser_open('https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=<q>&sc.location=<place>') — MCP resolves the UK location to the canonical location SERP URL; browser_extract_cards returns Glassdoor cards with source_page_url (never treat 'Show more' show-more-cta as pagination; it expands the JD pane). Pass source_page_url to submit_job_observations (auto-filled from the active SERP if omitted); NEVER open /job-listing/ directly (Cloudflare 403) — fetch_job_description (ONE Glassdoor job per call) automatically reopens source_page_url with ?jl=<source_job_id> and extracts the full JD from the selected SERP pane (5k+ chars); relative ages like 30d+/17d are accepted. CV-Library uses the direct SEO URL https://www.cv-library.co.uk/<query-slug>-jobs-in-<place-slug>?distance=<radius> (provided in browser fallback; not the generic search-jobs page); extract_cards returns company/location/work_mode/salary/contract/posted/snippet + pagination.next_url (?page_number=2); read all card pages then next_url, save relevant direct-employer cards even when most are agencies, and report partial/empty honestly; fetch_job_description (one job per call) extracts JobView_jobDescription from HTTP 200 detail pages. "
@@ -181,9 +195,14 @@ _BOUNDARY_IT_RE = re.compile(
 
 
 def _boundary_role(title: str | None, description: str | None = None) -> bool:
-    """Heuristic for geology/IT boundary roles that deserve explicit review."""
-    text = f"{title or ''} {description or ''}"
-    return bool(_BOUNDARY_GEO_RE.search(text) and _BOUNDARY_IT_RE.search(text))
+    """Heuristic for geology/IT boundary roles that deserve explicit review.
+
+    Requires both domains in the role title; incidental words like "IT",
+    "ground" or "systems" inside company prose/description do not create a
+    boundary role on their own.
+    """
+    t = str(title or "")
+    return bool(_BOUNDARY_GEO_RE.search(t) and _BOUNDARY_IT_RE.search(t))
 
 
 _SHORT_HINTS = [
@@ -587,6 +606,10 @@ def _compact_evaluation_record(card: dict[str, Any], group: str) -> dict[str, An
         "opportunity_confirmed": card.get("opportunity_confirmed", card.get("opportunity_value")),
         "opportunity_potential": card.get("opportunity_potential", m.get("opportunity_potential")),
         "opportunity_confidence": card.get("opportunity_confidence") or m.get("opportunity_confidence"),
+        "view_eligible": bool(card.get("view_eligible", selection_mod.view_eligible_card(card))),
+        "ready_to_apply": bool(
+            card.get("ready_to_apply") or selection_mod.readiness_for_card(card)[0]
+        ),
         "ranking_score": card.get("ranking_score"),
         "verdict": card.get("match_category") or card.get("recommendation_tier") or match_state,
         "status": match_state,
@@ -982,6 +1005,55 @@ def _cache_signature(params: SearchParams, profile_id: str | None, cv_fp: str) -
         "role_domain": (params.role_domain or "").lower(),
         "cv_fingerprint": cv_fp,
     }
+
+
+def _selection_constraints_hash(constraints: dict[str, Any] | None) -> str:
+    raw = json.dumps(constraints or {}, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _shortlist_card_snapshot(card: dict[str, Any]) -> dict[str, Any]:
+    """Bounded card copy persisted for unified cross-batch owner ranking."""
+    stored = dict(card)
+    req = dict(card.get("requirements") or {}) if isinstance(card.get("requirements"), dict) else {}
+    req.pop("evidence_matrix", None)
+    stored["requirements"] = req
+    m = dict(card.get("match") or {}) if isinstance(card.get("match"), dict) else {}
+    if isinstance(m.get("evidence_matrix"), list):
+        m["evidence_matrix"] = m["evidence_matrix"][:4]
+    stored["match"] = m
+    return stored
+
+
+async def _load_search_evaluated_cards(
+    conn, search_id: str, cv_id: str | None, constraints_hash: str | None,
+) -> list[dict[str, Any]]:
+    if not search_id or not cv_id:
+        return []
+    prefix = f"evc_{search_id}_{cv_id}_"
+    cur = await conn.execute(
+        "SELECT payload FROM response_snapshots WHERE kind='search_evaluated_card' AND id LIKE ?",
+        (prefix + "%",),
+    )
+    cards: dict[str, dict[str, Any]] = {}
+    for r in await cur.fetchall():
+        try:
+            payload = json.loads(r["payload"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if constraints_hash and payload.get("constraints_hash") != constraints_hash:
+            continue
+        card = payload.get("card")
+        if not isinstance(card, dict):
+            continue
+        if card.get("match_engine_version") != MATCH_ENGINE_VERSION:
+            continue
+        if card.get("cv_id") != cv_id:
+            continue
+        cards[str(card.get("job_id") or "")] = card
+    return list(cards.values())
 
 
 def configure_logging(settings: Settings) -> None:
@@ -2448,6 +2520,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         conn,
         search_id: str,
         focus_job_ids: list[str] | None = None,
+        *,
+        queue_offset: int = 0,
+        queue_limit: int = 20,
     ) -> dict[str, Any]:
         """Check whether saved search candidates have a CURRENT evidence-based evaluation.
 
@@ -2572,6 +2647,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             desc_sha = ev_mod._sha(ev_mod.norm_text(desc_clean))
             raw_desc_sha = ev_mod._sha(ev_mod.norm_text(desc))
             current = None
+            matched_rows: list[tuple[dict[str, Any], dict[str, Any]]] = []
             for er in rows:
                 if (
                     er.get("desc_sha256") in (desc_sha, raw_desc_sha)
@@ -2579,8 +2655,17 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     and str(er.get("profile_version") or "") == pv
                     and er.get("engine_version") == ev_mod.ENGINE_VERSION
                 ):
-                    current = er
-                    break
+                    try:
+                        ep = json.loads(er.get("payload") or "{}")
+                    except (TypeError, ValueError):
+                        ep = {}
+                    matched_rows.append((er, ep if isinstance(ep, dict) else {}))
+            semantic_rows = [pair for pair in matched_rows if pair[1].get("semantic_used")]
+            if semantic_rows:
+                semantic_rows.sort(key=lambda pair: str(pair[0].get("updated_at") or ""))
+                current = semantic_rows[-1][0]
+            elif matched_rows:
+                current = matched_rows[-1][0]
             if current is None:
                 if rows:
                     stale.append(jid)
@@ -2646,6 +2731,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         stored_meta: dict[str, dict[str, Any]] = {}
         for r in await _chunk_rows(
             "SELECT id,title,company,location_text,url,source,source_job_id,"
+            "salary_raw,salary_min,salary_max,salary_period,extra,"
             "COALESCE(description,'') AS description FROM jobs WHERE id IN",
             stored_ids,
         ):
@@ -2668,6 +2754,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         search_insufficient_ids: set[str] = set()
         search_missing_ids: set[str] = set()
         search_unreviewed_ids: list[str] = []
+        current_eval_payloads: dict[str, dict[str, Any]] = {}
         for jid in stored_ids:
             if jid in all_applied_ids:
                 continue
@@ -2679,23 +2766,34 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             clean_all = clean_description(desc_all)
             sha_all = ev_mod._sha(ev_mod.norm_text(clean_all))
             raw_sha_all = ev_mod._sha(ev_mod.norm_text(desc_all))
-            current_row = None
+            matches: list[tuple[dict[str, Any], dict[str, Any]]] = []
             for er in all_evals_by_job.get(jid) or []:
-                if (
+                if not (
                     er.get("desc_sha256") in (sha_all, raw_sha_all)
                     and er.get("cv_sha256") == cv_sha
                     and str(er.get("profile_version") or "") == pv
                     and er.get("engine_version") == ev_mod.ENGINE_VERSION
                 ):
-                    current_row = er
-                    break
-            if current_row is None:
+                    continue
+                try:
+                    epayload = json.loads(er.get("payload") or "{}")
+                except (TypeError, ValueError):
+                    epayload = {}
+                matches.append((er, epayload if isinstance(epayload, dict) else {}))
+            # Prefer a verified semantic assessment over a later deterministic
+            # recalculation on the same data; automatic recomputation must never
+            # destroy or supersede a saved agent-verified evaluation.
+            matches.sort(key=lambda pair: (
+                0 if pair[1].get("semantic_used") else 1,
+                str(pair[0].get("updated_at") or ""),
+            ), reverse=False)
+            semantic_matches = [p for p in matches if p[1].get("semantic_used")]
+            chosen_pair = semantic_matches[-1] if semantic_matches else (matches[-1] if matches else None)
+            if chosen_pair is None:
                 search_unreviewed_ids.append(jid)
                 continue
-            try:
-                cur_payload = json.loads(current_row.get("payload") or "{}")
-            except (TypeError, ValueError):
-                cur_payload = {}
+            current_row, cur_payload = chosen_pair
+            current_eval_payloads[jid] = cur_payload
             cur_scoring = cur_payload.get("scoring") or {}
             cur_mstatus = cur_scoring.get("match_status") or cur_payload.get("match_status")
             cur_rows = list(cur_payload.get("rows") or []) + list(cur_payload.get("conditions") or [])
@@ -2742,6 +2840,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         }
         raw_pending: list[dict[str, Any]] = []
         raw_unresolved: list[dict[str, Any]] = []
+        linked_job_ids: set[str] = set()
+        raw_skip_context: dict[str, dict[str, Any]] = {}
         promising_boundary: dict[str, dict[str, Any]] = {}
         for card in raw_cards.values():
             out = (card.get("outcomes") or {}).get(search_id)
@@ -2749,6 +2849,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 out = {}
             outcome = str(out.get("outcome") or "").strip().lower()
             jid = str(out.get("job_id") or "")
+            if jid:
+                linked_job_ids.add(jid)
+                raw_skip_context[jid] = {
+                    "outcome": outcome, "skip_reason": out.get("skip_reason"),
+                    "status": out.get("status"), "rationale": out.get("rationale"),
+                }
             ref = {
                 "job_id": jid or None,
                 "title": card.get("title"),
@@ -2812,6 +2918,182 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "reason": "boundary role stored but not currently evaluated",
                 })
 
+        # ---- v0.5.14: preliminary decision for EVERY available unique position
+        all_ids = list(dict.fromkeys(stored_ids + sorted(linked_job_ids)))
+        jobs_meta_all: dict[str, dict[str, Any]] = dict(stored_meta)
+        missing_meta_ids = [jid for jid in all_ids if jid not in jobs_meta_all]
+        if missing_meta_ids:
+            for r in await _chunk_rows(
+                "SELECT id,title,company,location_text,url,source,source_job_id,"
+                "salary_raw,salary_min,salary_max,salary_period,extra,"
+                "COALESCE(description,'') AS description FROM jobs WHERE id IN",
+                missing_meta_ids,
+            ):
+                jobs_meta_all[str(r["id"])] = r
+        extra_applied = await _chunk_rows(
+            "SELECT job_id,status FROM applications WHERE job_id IN", all_ids,
+        )
+        for r in extra_applied:
+            if str(r["status"] or "").lower() not in ("withdrawn", "rejected", "closed"):
+                all_applied_ids.add(str(r["job_id"]))
+        missing_eval_ids = [jid for jid in all_ids if jid not in all_evals_by_job]
+        if missing_eval_ids:
+            for r in await _chunk_rows(
+                "SELECT job_id,desc_sha256,cv_sha256,profile_version,engine_version,payload "
+                "FROM match_evaluations WHERE job_id IN",
+                missing_eval_ids, " ORDER BY updated_at DESC",
+            ):
+                all_evals_by_job.setdefault(str(r["job_id"]), []).append(r)
+
+        _safe_sid = search_id.replace("'", "''")
+        rank_rows = await _chunk_rows(
+            "SELECT job_id,score,rank FROM search_results WHERE job_id IN",
+            all_ids, f" AND search_id='{_safe_sid}'",
+        )
+        rank_info = {str(r["job_id"]): r for r in rank_rows}
+        all_current_payloads: dict[str, dict[str, Any]] = dict(current_eval_payloads)
+        previous_payloads: dict[str, list[dict[str, Any]]] = {}
+        for jid in all_ids:
+            meta = jobs_meta_all.get(jid) or {}
+            desc_all = meta.get("description") or ""
+            clean_all = clean_description(desc_all)
+            sha_all = ev_mod._sha(ev_mod.norm_text(clean_all))
+            raw_sha_all = ev_mod._sha(ev_mod.norm_text(desc_all))
+            decoded: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for er in all_evals_by_job.get(jid) or []:
+                try:
+                    ep = json.loads(er.get("payload") or "{}")
+                except (TypeError, ValueError):
+                    ep = {}
+                if not isinstance(ep, dict):
+                    ep = {}
+                decoded.append((er, ep))
+            previous_payloads[jid] = [
+                {"payload": ep, "updated_at": er.get("updated_at"), "engine_version": er.get("engine_version")}
+                for er, ep in decoded
+            ]
+            candidates = [
+                (er, ep) for er, ep in decoded
+                if (
+                    er.get("desc_sha256") in (sha_all, raw_sha_all)
+                    and er.get("cv_sha256") == cv_sha
+                    and str(er.get("profile_version") or "") == pv
+                    and er.get("engine_version") == ev_mod.ENGINE_VERSION
+                    and (
+                        (list(ep.get("rows") or []) + list(ep.get("conditions") or []))
+                        or (
+                            ((ep.get("scoring") or {}).get("match_status") or ep.get("match_status"))
+                            == "insufficient_evidence"
+                            and (
+                                (ep.get("scoring") or {}).get("insufficient_reasons")
+                                or (ep.get("scoring") or {}).get("missing_information")
+                                or ep.get("desc_info")
+                            )
+                        )
+                    )
+                )
+            ]
+            if candidates:
+                sem = [p for p in candidates if p[1].get("semantic_used")]
+                if sem:
+                    sem.sort(key=lambda pair: str(pair[0].get("updated_at") or ""))
+                    all_current_payloads[jid] = sem[-1][1]
+                else:
+                    candidates.sort(key=lambda pair: str(pair[0].get("updated_at") or ""))
+                    all_current_payloads[jid] = candidates[-1][1]
+
+        selection_jobs: list[dict[str, Any]] = []
+        eval_info: dict[str, dict[str, Any]] = {}
+        for jid in all_ids:
+            meta = dict(jobs_meta_all.get(jid) or {})
+            rk = rank_info.get(jid) or {}
+            meta["id"] = jid
+            meta["search_rank"] = int(rk.get("rank") or 100000 + all_ids.index(jid))
+            meta["search_score"] = rk.get("score")
+            selection_jobs.append(meta)
+            payload = all_current_payloads.get(jid)
+            summary: dict[str, Any] = {}
+            if payload:
+                sc = payload.get("scoring") or {}
+                summary = {
+                    "candidate_match": sc.get("candidate_match"),
+                    "match_status": sc.get("match_status"),
+                    "confidence": (payload.get("confidence") or {}).get("confidence"),
+                    "opportunity_confirmed": None,
+                }
+            eval_info[jid] = {
+                "summary": summary,
+                "current": payload is not None,
+                "previous_payloads": previous_payloads.get(jid) or [],
+            }
+        # Applications matched through verified cross-board identities (different
+        # URL/job row, same submitted vacancy) must never re-enter the queue as a
+        # new opportunity. Keep rejected/withdrawn/failed attempts out of this
+        # active-application exclusion, matching evaluation's history rules.
+        try:
+            history_by_job = await db.history_summaries(conn, selection_jobs)
+        except Exception:  # noqa: BLE001 - history matching must not break completion checks
+            history_by_job = {}
+        active_app_statuses = {"submitted", "interview", "offer", "planned", "applying"}
+        for jid, hist in history_by_job.items():
+            if not isinstance(hist, dict):
+                continue
+            matches = list(hist.get("confirmed_matches") or []) + list(hist.get("evidence_matches") or [])
+            if any(str(m.get("status") or "").lower() in active_app_statuses for m in matches):
+                all_applied_ids.add(str(jid))
+        known_ids: set[str] | None = set()
+        fixed_queue_ids: set[str] | None = None
+        try:
+            prev_sel_row = await conn.execute(
+                "SELECT payload FROM response_snapshots WHERE id=? AND kind='selection'",
+                (f"sel_{search_id}",),
+            )
+            prev_sel_row = await prev_sel_row.fetchone()
+        except Exception:  # noqa: BLE001
+            prev_sel_row = None
+        if prev_sel_row is not None:
+            try:
+                prev_sel = json.loads(prev_sel_row["payload"] or "{}")
+            except (TypeError, ValueError, KeyError, IndexError):
+                prev_sel = {}
+            if isinstance(prev_sel, dict) and prev_sel.get("schema") == "selection-v0.5.14":
+                fixed_queue_ids = {str(x) for x in prev_sel.get("queue_ids") or [] if x}
+                known_ids = {
+                    str(d.get("job_id")) for d in prev_sel.get("decisions") or []
+                    if isinstance(d, dict) and d.get("job_id")
+                }
+        selection_state = selection_mod.build_selection_state(
+            search_id=search_id,
+            jobs=selection_jobs,
+            evaluations_current=set(all_current_payloads),
+            evaluation_info=eval_info,
+            applied_ids=all_applied_ids,
+            query=sp.get("query"),
+            role_domain=role_domain,
+            raw_context=raw_skip_context,
+            fixed_queue_ids=fixed_queue_ids,
+            known_ids=known_ids,
+        )
+        await db.save_response_snapshot(
+            conn, "selection", selection_state, snapshot_id=f"sel_{search_id}",
+        )
+        queue_items_all = list(selection_state.get("queue") or [])
+        queue_page = selection_mod.paginate_queue(
+            queue_items_all, offset=queue_offset, limit=queue_limit,
+        )
+        promising_list = queue_page.get("items") or []
+        # Old consumers expect a compact flat list of pending boundary items.
+        old_boundary_items = [
+            {
+                "job_id": x.get("job_id"), "title": x.get("title"),
+                "company": x.get("company"), "url": x.get("url"),
+                "source": x.get("source"), "external_id": x.get("external_id"),
+                "reason": x.get("reason"), "basis": x.get("basis"),
+                "next_step": x.get("next_step"),
+            }
+            for x in promising_list
+        ]
+
         unavailable_pages: list[dict[str, Any]] = [
             {
                 "source": x.get("source"), "page_url": x.get("page_url"),
@@ -2839,10 +3121,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         )
         focus_scope = bool(focus_job_ids)
         scope_all_covered = set(stored_ids) <= set(target_ids) and not focus_scope
+        queue_total = int(queue_page.get("total") or 0)
+        selection_complete = queue_total == 0
         search_coverage_complete = bool(
             scope_all_covered
-            and not search_unreviewed_ids
             and not search_missing_ids
+            and selection_complete
         )
         zero_loss_proven = bool(
             all_findings_accounted
@@ -2858,7 +3142,16 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             coverage_status = "partial"
         else:
             coverage_status = "complete"
-        promising_list = list(promising_boundary.values())[:20]
+        if raw_pending_count or raw_unresolved_count:
+            full_search_status = "needs_reconciliation"
+        elif queue_total > 0:
+            full_search_status = "needs_selection_review"
+        elif not all_findings_accounted:
+            full_search_status = "unknown_coverage"
+        elif unavailable_pages or search_insufficient_ids or not scope_all_covered:
+            full_search_status = "partial_external_or_missing_data"
+        else:
+            full_search_status = "complete"
         coverage_block = {
             "scope": "focus_job_ids" if focus_scope else "all_search_jobs",
             "focus_total": len(target_ids),
@@ -2884,15 +3177,60 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "raw page captures reconciled" if raw_capture_available
                 else "unknown — no raw page captures saved for this search"
             ),
-            "promising_boundary_unverified_count": len(promising_boundary),
-            "promising_boundary_unverified": promising_list,
+            "candidate_triage": {
+                "total_unique_positions": int(selection_state.get("total_unique") or 0),
+                "decision_counts": selection_state.get("decision_counts") or {},
+                "queue_total": queue_total,
+                "queue_page": {
+                    k: queue_page.get(k) for k in (
+                        "total", "offset", "limit", "returned", "has_more",
+                        "next_offset", "next_action",
+                    )
+                },
+                "selection_complete": selection_complete,
+                "policy": selection_state.get("selection_policy") or {},
+            },
+            "coverage_breakdown": {
+                "site_coverage": {
+                    "status": "external_gaps" if unavailable_pages else "complete_for_visited_sources",
+                    "unavailable_pages_count": len(unavailable_pages),
+                },
+                "finding_accounting": {
+                    "status": "accounted" if all_findings_accounted else (
+                        "needs_reconciliation" if raw_capture_available else "unknown_no_raw_capture"
+                    ),
+                    "raw_cards_total": len(raw_cards),
+                    "pending": raw_pending_count,
+                    "unresolved": raw_unresolved_count,
+                },
+                "candidate_selection": {
+                    "status": "complete" if selection_complete else "queue_pending",
+                    "total_unique": int(selection_state.get("total_unique") or 0),
+                    "queue_remaining": queue_total,
+                    "queue_target": [selection_mod.SELECTION_QUEUE_TARGET_MIN, selection_mod.SELECTION_QUEUE_TARGET_MAX],
+                },
+                "evaluation_quality": {
+                    "status": "complete" if not unevaluated and not stale and not missing_evidence else "focus_needs_evaluation",
+                    "focus_evaluated_current": evaluated_current,
+                    "search_evaluated_current": len(search_eval_ids),
+                    "insufficient_evidence": len(search_insufficient_ids),
+                    "semantic_current_focus": sum(
+                        1 for jid in target_ids
+                        if (current_eval_payloads.get(jid) or {}).get("semantic_used")
+                    ),
+                },
+            },
+            "promising_boundary_unverified_count": queue_total,
+            "promising_boundary_unverified": old_boundary_items,
             "unavailable_pages_count": len(unavailable_pages),
             "unavailable_pages": unavailable_pages[:20],
             "coverage_status": coverage_status,
+            "full_search_status": full_search_status,
             "note": (
                 "completion_check status describes the requested focus_job_ids only; "
-                "research_coverage reports the full search scope and raw page-card coverage. "
-                "A focus shortlist does not imply every stored or captured vacancy was evaluated."
+                "research_coverage reports the full search scope, selection queue, finding accounting "
+                "and raw page-card coverage separately. A focus shortlist does not imply every "
+                "available vacancy was screened or evaluated."
             ),
         }
         base.update({
@@ -2908,30 +3246,70 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "coverage_complete": zero_loss_proven,
             "zero_loss_proven": zero_loss_proven,
             "loss_check_scope": coverage_block["loss_check_scope"],
-            "promising_boundary_unverified_count": len(promising_boundary),
-            "promising_boundary_unverified": promising_list,
+            "full_search_status": full_search_status,
+            "selection_summary": {
+                "total_unique_positions": int(selection_state.get("total_unique") or 0),
+                "decision_counts": selection_state.get("decision_counts") or {},
+                "queue_total": queue_total,
+                "queue_complete": selection_complete,
+                "policy": selection_state.get("selection_policy") or {},
+            },
+            "promising_boundary_unverified_count": queue_total,
+            "promising_boundary_unverified": old_boundary_items,
+            "promising_boundary_queue": queue_page,
             "unavailable_pages_count": len(unavailable_pages),
             "unavailable_pages": unavailable_pages[:20],
             "research_coverage": coverage_block,
         })
-        if unevaluated or stale or missing_evidence:
-            need = (unevaluated + stale + missing_evidence)[:10]
-            base.update({
-                "status": "needs_evaluation",
-                "next_action": (
-                    "call evaluate_jobs(search_id=%r, job_ids=%r) for these jobs (read full JDs first) "
-                    "and persist the Evidence Matrix; do NOT present them as Ready to Apply or "
-                    "Promising-verified until research_completion.status == 'complete'"
-                    % (search_id, need)
-                ),
-                "note": (
-                    "All jobs presented as Ready to Apply or Promising — Verification Required must have a "
-                    "current evidence-based evaluation for the pinned CV. Unevaluated jobs may be filtered out "
-                    "as clearly irrelevant, but any shortlisted job must be evaluated."
-                ),
-            })
+        if focus_scope:
+            if unevaluated or stale or missing_evidence:
+                need = (unevaluated + stale + missing_evidence)[:10]
+                base.update({
+                    "status": "needs_evaluation",
+                    "next_action": (
+                        "call evaluate_jobs(search_id=%r, job_ids=%r) for these jobs (read full JDs first) "
+                        "and persist the Evidence Matrix; do NOT present them as Ready to Apply or "
+                        "Promising-verified until research_completion.status == 'complete'"
+                        % (search_id, need)
+                    ),
+                    "note": (
+                        "All jobs presented as Ready to Apply or Promising — Verification Required must have a "
+                        "current evidence-based evaluation for the pinned CV. Unevaluated jobs may be filtered out "
+                        "as clearly irrelevant, but any shortlisted job must be evaluated."
+                    ),
+                })
+            else:
+                base.update({"status": "complete", "next_action": None})
         else:
-            base.update({"status": "complete", "next_action": None})
+            # Full-search completion is based on the preliminary decision queue:
+            # low-priority decisions are complete triage outcomes and do not each
+            # require a full semantic evaluation.
+            base["search_scope_complete"] = bool(
+                queue_total == 0 and not raw_pending_count and not raw_unresolved_count
+            )
+            if raw_pending_count or raw_unresolved_count:
+                base.update({
+                    "status": "needs_reconciliation",
+                    "next_action": (
+                        "Re-import unresolved captured raw cards with submit_job_observations(search_id=...) "
+                        "or record a concrete skip reason, then re-run completion_check."
+                    ),
+                })
+            elif queue_total > 0:
+                base.update({
+                    "status": "needs_selection_review",
+                    "next_action": (
+                        f"paginate the full queue via evaluate_jobs(search_id={search_id!r}, "
+                        f"completion_check=True, queue_offset={queue_page.get('offset')}, "
+                        f"queue_limit={queue_page.get('limit')}) until has_more=false, then read full JDs "
+                        "and evaluate every unique queued job with Evidence Matrix; re-check until queue_total=0"
+                    ),
+                })
+            else:
+                # Selection queue drained; remaining positions have explicit
+                # low_priority/duplicate/exclusion decisions. Site gaps and
+                # insufficient-description counts stay reported separately above.
+                base.update({"status": "complete", "next_action": None})
         if raw_pending_count or raw_unresolved_count:
             reconcile_action = (
                 "Raw page findings remain pending/unresolved for this search. Re-import the captured "
@@ -6423,6 +6801,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         compact: bool = True,
         offset: int = 0,
         completion_check: bool = False,
+        top_n: int = selection_mod.DEFAULT_OWNER_TOP_N,
+        include_reserve: bool = False,
+        queue_offset: int | None = None,
+        queue_limit: int | None = None,
     ) -> dict:
         """Evidence-based Candidate Match + hard-gate screening and ranking.
 
@@ -6466,10 +6848,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         claims to UNKNOWN, adds requirements omitted by the semantic pass from
         its deterministic completeness check, deduplicates alternatives (one
         requirement, not all options cumulative) and computes the score itself:
-        weight B(core)=5, C(supporting)=3, D(desirable)=1; multipliers
-        VERIFIED=1.0, TRANSFERABLE=0.75, PARTIAL=0.5, LEARNABLE=0.25,
-        CONFIRMED_GAP/UNKNOWN=0; UNKNOWN stays in the denominator;
-        potential_match is a separate upper bound, never the confirmed score.
+        weight B(core)=5, C(supporting)=3, D(desirable)=1; calibrated shares
+        VERIFIED_MATCH=1.0, TRANSFERABLE_MATCH=0.85, PARTIAL_MATCH=0.60,
+        concrete LEARNABLE_GAP=0.40, employer-trained=0.85 (up to 0.90 only
+        with employer_training_justification), CONFIRMED_GAP/UNKNOWN=0;
+        UNKNOWN stays in the denominator without points; potential_match is a
+        separate upper bound, never the confirmed score.
         Category A eligibility is a separate gate: confirmed critical
         incompatibility is a Hard Block (excluded regardless of match score);
         unknown critical stays conditional. Insufficient/incomplete descriptions
@@ -6477,14 +6861,15 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         arbitrary high score. Confidence (high/medium/low) is computed
         independently from description completeness, source reliability,
         evidence coverage, unknown critical conditions, contradictions and
-        validation downgrades; low-confidence cards never enter the final
-        recommendation ranking and appear in `priority_clarification`.
-        Thresholds: Excellent 95-100, Strong 90-94, Strategic 80-89 only with
-        Opportunity Value >= configurable threshold (default 85), compensable
-        gaps and non-low confidence; Below 80 not recommended; Hard Block
-        excluded. `recommendations` is the final ranked list; details/matrix can
-        be requested with include_matrix=true. Responses stay compact; page
-        with next_cursor.
+        validation downgrades. Candidate Match bands use the exact unrounded
+        score with inclusive lower bounds: Excellent >=90, Good >=80, Realistic
+        candidate >=70, Conditional >=60, <60 usually low priority. Legacy
+        `recommended`/`recommendations` remain strict compatibility fields and
+        must not hide view-eligible jobs from the independent `owner_shortlist`
+        (55% CM + 35% confirmed OV + <=10 justified additional potential, 5-10
+        unique slots). Details/matrix can be requested with include_matrix=true.
+        Responses stay compact; page with next_cursor and paginate the full
+        selection queue via research_completion.promising_boundary_queue.
 
         `constraints` may separate `mandatory`, `preferences` and technical
         `defaults`. Supported keys from mandatory OR preferences are honoured
@@ -6512,14 +6897,33 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "completion_check requires search_id",
                     next_action="call evaluate_jobs(search_id=..., job_ids=[shortlisted...], completion_check=True)",
                 )
+            eff_queue_offset = (
+                int(queue_offset) if queue_offset is not None
+                else (int(offset) if offset else 0)
+            )
+            eff_queue_limit = (
+                int(queue_limit) if queue_limit is not None
+                else (int(limit) if limit != 12 else 20)
+            )
+            completion_constraints, _ccmeta = evaluation.normalize_constraints(dict(constraints or {}))
+            constraints_hash = _selection_constraints_hash(completion_constraints)
             async with db.connect(settings.db_path) as cconn:
                 await _reconcile_captured_findings(cconn, search_id)
                 completion = await _research_completion(
                     cconn, search_id, list(job_ids) if job_ids else None,
+                    queue_offset=max(0, eff_queue_offset),
+                    queue_limit=max(1, min(100, eff_queue_limit)),
+                )
+                owner_cards = await _load_search_evaluated_cards(
+                    cconn, search_id, completion.get("cv_id"), constraints_hash,
+                )
+                owner_shortlist = selection_mod.build_owner_shortlist(
+                    owner_cards, top_n=top_n, include_reserve=include_reserve,
                 )
             return {
                 "ok": completion.get("status") == "complete",
                 "research_completion": completion,
+                "owner_shortlist": owner_shortlist,
                 "next_action": completion.get("next_action"),
             }
 
@@ -6618,17 +7022,37 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         },
                     }
                 if not job_ids:
+                    # v0.5.14: select from the full-search preliminary queue
+                    # (substantive priority over all results), not merely the
+                    # first rows in arrival/legacy-rank order.
+                    preview = await _research_completion(conn, search_id)
+                    queue_ids = [
+                        str(x.get("job_id")) for x in
+                        ((preview.get("promising_boundary_queue") or {}).get("items") or [])
+                        if x.get("job_id")
+                    ]
+                    fallback_ids: list[str] = []
+                    if not queue_ids:
+                        cur_fb = await conn.execute(
+                            "SELECT job_id FROM search_results WHERE search_id=? ORDER BY rank LIMIT ?",
+                            (search_id, limit),
+                        )
+                        fallback_ids = [str(r["job_id"]) for r in await cur_fb.fetchall()]
+                    chosen_ids = list(dict.fromkeys(queue_ids or fallback_ids))[:limit]
                     cur = await conn.execute(
-                        "SELECT job_id, is_new, novelty FROM search_results WHERE search_id=? ORDER BY rank LIMIT ?",
-                        (search_id, limit),
-                    )
-                    rows = await cur.fetchall()
-                    job_ids = [r["job_id"] for r in rows]
-                    for r in rows:
-                        search_context_map[r["job_id"]] = {
-                            "is_new": bool(r["is_new"]), "novelty": r["novelty"],
-                            "seen_before": not bool(r["is_new"]),
-                        }
+                        f"SELECT job_id, is_new, novelty FROM search_results WHERE search_id=? AND job_id IN ({','.join('?' * len(chosen_ids))})",
+                        (search_id, *chosen_ids),
+                    ) if chosen_ids else None
+                    rows = await cur.fetchall() if cur is not None else []
+                    by_selected = {r["job_id"]: r for r in rows}
+                    job_ids = chosen_ids
+                    for jid in chosen_ids:
+                        r = by_selected.get(jid)
+                        if r is not None:
+                            search_context_map[jid] = {
+                                "is_new": bool(r["is_new"]), "novelty": r["novelty"],
+                                "seen_before": not bool(r["is_new"]),
+                            }
             raw_job_ids = list(job_ids or [])
             unique_requested_ids = list(dict.fromkeys(str(j) for j in raw_job_ids if j))
             duplicates_removed = len([j for j in raw_job_ids if j]) - len(unique_requested_ids)
@@ -6766,6 +7190,39 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     semantic_assessment=assessment_map.get(jid),
                     include_matrix=include_matrix,
                 ))
+            # Persist final cards for unified cross-batch owner ranking. The
+            # evidence evaluation key + current engine protect verified results.
+            constraints_hash = _selection_constraints_hash(constraints)
+            if search_id and chosen_cv_id:
+                for item in evaluated:
+                    card_i = item.get("card") or {}
+                    jid_i = str(card_i.get("job_id") or "")
+                    if not jid_i:
+                        continue
+                    snap_id_i = (
+                        f"evc_{search_id}_{chosen_cv_id}_{constraints_hash[:10]}_{jid_i}"
+                    )
+                    await db.save_response_snapshot(
+                        conn, "search_evaluated_card", {
+                            "search_id": search_id,
+                            "job_id": jid_i,
+                            "cv_id": chosen_cv_id,
+                            "constraints_hash": constraints_hash,
+                            "evaluation_key": ((card_i.get("match") or {}).get("evaluation_key")),
+                            "stored_at": now_iso(),
+                            "card": _shortlist_card_snapshot(card_i),
+                        }, snapshot_id=snap_id_i,
+                    )
+                search_cards_for_top = await _load_search_evaluated_cards(
+                    conn, search_id, chosen_cv_id, constraints_hash,
+                )
+            else:
+                search_cards_for_top = [item["card"] for item in evaluated]
+            owner_shortlist = selection_mod.build_owner_shortlist(
+                search_cards_for_top, top_n=top_n, include_reserve=include_reserve,
+            )
+            for item in evaluated:
+                (item.get("card") or {}).pop("_description_compare_text", None)
             groups = evaluation.rank_and_group(evaluated)
             recommended_cards = evaluation.build_recommendations(groups)
             match_thresholds = dict(getattr(settings, "evaluation", None) or {})
@@ -6863,13 +7320,24 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "excluded": "at least one verified_fail with reason",
                 "unknown_stays_unknown": True,
                 "match_scoring": (
-                    "Evidence-based Candidate Match: B core weight 5, C supporting 3, D desirable 1; "
-                    "VERIFIED=1.0, TRANSFERABLE=0.75, PARTIAL=0.5, LEARNABLE=0.25, CONFIRMED_GAP/UNKNOWN=0; "
-                    "UNKNOWN stays in denominator; potential_match is a separate upper bound. Category A is "
-                    "a separate Hard Block gate. Incomplete description => insufficient_evidence. Low confidence "
-                    "never enters the final ranking (priority_clarification queue). Excellent 95-100, Strong 90-94, "
-                    "Strategic 80-89 only with Opportunity Value >= threshold, compensable gaps and acceptable confidence."
+                    "Evidence-based Candidate Match v0.5.14: B core weight 5, C supporting 3, D desirable 1; "
+                    "coverage shares VERIFIED=100%, TRANSFERABLE=85%, PARTIAL=60%, concrete LEARNABLE gap=40%, "
+                    "employer-trained skill=85% (up to 90% only with recorded justification), "
+                    "CONFIRMED_GAP/UNKNOWN=0; UNKNOWN stays in denominator without points; potential_match is "
+                    "a separate explicit upper scenario. Category A is a separate Hard Block/clarification gate. "
+                    "Incomplete description => insufficient_evidence/preliminary range. CM bands use exact "
+                    "unrounded score: >=90 Excellent, >=80 Good, >=70 Realistic candidate, >=60 conditional on "
+                    "specific strengths, <60 usually low priority. Legacy recommended remains strict; independent "
+                    "owner_shortlist uses 55% CM + 35% confirmed OV + <=10 evidence-backed additional potential."
                 ),
+                "owner_ranking": {
+                    "weights": dict(selection_mod.TOP_RANK_WEIGHTS),
+                    "additional_potential_cap": selection_mod.ADDITIONAL_POTENTIAL_CAP,
+                    "view_vs_apply_separate": True,
+                    "legacy_recommended_does_not_hide_from_owner_shortlist": True,
+                    "duplicate_same_role_family_occupies_one_slot": True,
+                },
+                "opportunity_weights": dict(selection_mod.OV_FACTOR_WEIGHTS),
                 "evidence_validation": True,
                 "match_engine_version": MATCH_ENGINE_VERSION,
             }
@@ -6937,6 +7405,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "practical_groups": practical_groups,
                 "practical_group_counts": practical_group_counts,
                 "recommendations": recommendations_summary,
+                "owner_shortlist": owner_shortlist,
                 "priority_clarification": priority_clarification,
                 "assessment_validation": {
                     "provided_job_ids": sorted(assessment_map.keys()),
@@ -6961,7 +7430,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 snapshot["source_coverage"] = source_coverage_full
                 snapshot["unique_jobs_by_channel"] = channel
                 snapshot["research_completion"] = await _research_completion(
-                    conn, search_id, clean_ids,
+                    conn, search_id, clean_ids, queue_limit=3,
                 )
             snap_id = await db.save_response_snapshot(conn, "evaluation", snapshot)
             await conn.commit()
@@ -6992,6 +7461,35 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
         limit_bytes = COMPACT_PAGE_BYTES if compact else RESULT_BUDGET_BYTES
 
+        def _compact_owner_shortlist(value: Any) -> dict[str, Any]:
+            if not isinstance(value, dict):
+                return {}
+            keep = (
+                "rank", "job_id", "employer", "title", "url", "location", "work_mode",
+                "salary", "salary_source", "candidate_match", "candidate_match_band",
+                "opportunity_confirmed", "opportunity_potential", "additional_potential",
+                "owner_rank_score", "provisional", "status_ru", "why_high_ru",
+                "main_risk_ru", "question_ru", "chosen_cv",
+            )
+            top = []
+            for item in (value.get("top") or []):
+                if not isinstance(item, dict):
+                    continue
+                row = {k: item.get(k) for k in keep if k in item}
+                for k in ("why_high_ru", "main_risk_ru", "question_ru"):
+                    if isinstance(row.get(k), str) and len(row[k]) > 150:
+                        row[k] = row[k][:149] + "…"
+                top.append(row)
+            return {
+                "top_n": value.get("top_n"),
+                "top": top,
+                "reserve_count": value.get("reserve_count"),
+                "eligible_total": value.get("eligible_total"),
+                "weights": value.get("weights"),
+                "additional_potential_cap": value.get("additional_potential_cap"),
+                "note": value.get("note"),
+            }
+
         def _overflow_eval(compact_mode: bool, record_id: str | None) -> dict[str, Any]:
             """Explicit diagnostic page when even a minimal card cannot fit."""
             nxt = offset + 1 if offset + 1 < total else None
@@ -7020,6 +7518,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "groups": {"suitable_now": [], "needs_clarification": [], "excluded": []},
                 "page_limited_by_budget": True,
                 "details_available": True,
+                "job_id_resolution": snapshot.get("job_id_resolution") or {},
                 "page_error": {
                     "code": "page_budget_exceeded",
                     "message": "Even a minimal evaluation card exceeds the page byte budget",
@@ -7084,12 +7583,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "recommendation_counts": snapshot.get("recommendation_counts") or {},
                 "match_thresholds": snapshot.get("match_thresholds") or {},
                 "details_available": True,
-                "detail_hint": (
-                    "Compact final Candidate Match records (useful records first); call "
-                    "evaluate_jobs(compact=false, ...) or include_matrix=true for the full "
-                    "evidence matrix/gates/source excerpts; get_job(job_ids=[...], "
-                    "include_description=true) for full descriptions."
-                ),
+                "detail_hint": "Full details: compact=false/include_details=true; queue: completion_check.",
             }
             if offset == 0:
                 jr = snapshot.get("job_id_resolution") or {}
@@ -7098,18 +7592,16 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 if snapshot.get("research_completion"):
                     rc = snapshot["research_completion"]
                     out["research_completion"] = {
-                        k: rc.get(k) for k in (
+                        k: (_clip_text(rc.get(k), 100) if isinstance(rc.get(k), str) else rc.get(k))
+                        for k in (
                             "status", "evaluated_current", "focus_total", "scope_jobs",
-                            "unevaluated_total", "stale_or_wrong_cv_total",
-                            "missing_evidence_total", "next_action",
-                            "search_stored_jobs", "search_evaluated_current",
-                            "unreviewed_stored_total", "raw_cards_total",
-                            "raw_capture_available", "raw_findings_pending",
-                            "raw_findings_unresolved", "all_findings_accounted",
-                            "coverage_status", "zero_loss_proven",
-                            "promising_boundary_unverified",
+                            "unevaluated_total", "coverage_status", "full_search_status",
+                            "promising_boundary_unverified_count",
                         ) if k in rc
                     }
+                    out["research_completion"]["queue_complete"] = bool(
+                        (rc.get("selection_summary") or {}).get("queue_complete")
+                    )
                 if snapshot.get("user_ranking"):
                     ur = snapshot["user_ranking"]
                     out["user_ranking"] = {
@@ -7122,7 +7614,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 # so 4-6+ compact evaluation cards fit per 6 KB page.
                 for repeat_key in (
                     "detail_hint", "match_thresholds", "constraints_used",
-                    "recommendation_counts",
+                    "recommendation_counts", "practical_group_counts", "cv",
                 ):
                     out.pop(repeat_key, None)
             compact_diag: dict[str, Any] = {}
@@ -7204,7 +7696,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         "unique_jobs_by_channel", "coverage_summary", "source_coverage",
                         "detail_hint", "user_ranking", "research_completion",
                         "recommendation_counts", "match_thresholds",
-                        "constraints_used", "counts",
+                        "constraints_used", "counts", "owner_shortlist",
                     ):
                         if key in out:
                             out.pop(key, None)
@@ -7318,13 +7810,15 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     if isinstance(v, list) and len(v) > 2:
                         m[k] = v[:2]
             if level >= 3:
-                keep = (
-                    "job_id", "title", "company", "location_text", "work_mode", "salary_raw",
-                    "url", "apply_url", "source", "cv_id", "cv_filename", "candidate_match",
-                    "opportunity_value", "match_confidence", "match_category", "recommendation_tier",
-                    "recommended", "hard_block", "ranking_score", "recommendation_reason", "group",
-                )
-                small = {k: c.get(k) for k in keep}
+                heavy = {
+                    "match", "requirements", "gates", "verification",
+                    "opportunity_factors", "opportunity_components",
+                    "opportunity_factor_details", "opportunity_confidence_factors",
+                    "salary_components", "rank_reasons",
+                    "rank_points_components", "provenance", "practical_group_reason",
+                    "description_excerpt",
+                }
+                small = {k: v for k, v in c.items() if k not in heavy}
                 small["gates"] = c.get("gates") or []
                 small["match"] = {
                     k: m.get(k) for k in (
@@ -7336,6 +7830,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 small["requirements"] = {
                     "status": req.get("status"), "reason": req.get("reason"),
                     "categories": req.get("categories"),
+                    **{k: req.get(k) for k in ("met", "unmet") if k in req},
                 }
                 c = small
             if req:
@@ -7346,6 +7841,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
         eval_diag_full: dict[str, Any] = {
             "research_completion": snapshot.get("research_completion"),
+            "owner_shortlist": snapshot.get("owner_shortlist") if include_details else None,
             "user_ranking": snapshot.get("user_ranking"),
             "practical_groups": snapshot.get("practical_groups") or {},
             "recommendations": snapshot.get("recommendations") or [],
@@ -7390,6 +7886,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             return out_r
 
         eval_diag_compact: dict[str, Any] = {
+            "owner_shortlist": _compact_owner_shortlist(snapshot.get("owner_shortlist") or {}) if include_details else None,
             "practical_groups": {
                 k: [{"job_id": x.get("job_id"), "title": x.get("title"),
                      "candidate_match": x.get("candidate_match"),
@@ -7449,6 +7946,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "recommendations": [],
                 "priority_clarification": [],
                 "recommendation_counts": snapshot.get("recommendation_counts") or {},
+                "job_id_resolution": snapshot.get("job_id_resolution") or {},
                 "match_thresholds": snapshot.get("match_thresholds") or {},
                 "assessment_validation": {},
                 "verdicts": snapshot.get("verdicts") or [],
@@ -7501,7 +7999,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "truncated_job_ids", "evaluated_job_ids",
                     "unique_jobs_by_channel", "source_coverage", "coverage_summary",
                     "priority_clarification", "assessment_validation",
-                    "rules", "recommendations", "details_available",
+                    "rules", "recommendations", "owner_shortlist", "details_available",
                 ):
                     if key in out:
                         out.pop(key, None)
@@ -7518,7 +8016,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "recommendations", "priority_clarification", "practical_groups", "rules",
                 "assessment_validation", "coverage_summary",
                 "unique_jobs_by_channel", "source_coverage",
-                "evaluated_job_ids", "truncated_job_ids", "job_id_resolution",
+                "evaluated_job_ids", "truncated_job_ids",
+                "owner_shortlist",
             ):
                 val = eval_diag_full.get(key)
                 if val in (None, {}, []):
@@ -7537,6 +8036,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "evaluated_job_ids", "truncated_job_ids",
                 ):
                     out[key] = []
+                elif key == "owner_shortlist":
+                    out[key] = {**(fb or {}), "top": (fb or {}).get("top", [])[:3]}
                 elif key == "practical_groups":
                     out[key] = {}
                 elif key == "assessment_validation":
@@ -7594,10 +8095,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     overflow = True
                 cut = True
                 break
-            # Keep more records on the page by compacting the already chosen
-            # cards instead of returning a one-card page.
+            # Keep more records on a full page by compacting the already chosen
+            # cards (v0.5.13 contract), while compatibility fields stay in level 3.
             compacted_ok = False
-            for lvl in (1, 2):
+            for lvl in (1, 2, 3):
                 trial_compact = [(g, _compact_card(c, lvl)) for g, c in trial]
                 if _render(trial_compact, True) <= RESULT_BUDGET_BYTES:
                     visible = trial_compact

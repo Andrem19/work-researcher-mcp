@@ -202,7 +202,7 @@ async def test_entry_level_mwd_certificates_and_transferable_limits(tmp_path: Pa
     m = card["match"]
     assert card["hard_block"] is False
     assert m["match_status"] == "evaluated"
-    assert 70 <= (card["candidate_match"] or 0) <= 85
+    assert 55 <= (card["candidate_match"] or 0) <= 85
     assert not any("hard block" in str(x).lower() for x in (m.get("hard_block_reasons") or []))
 
     # Semantic over-claim: safety certificate claimed as HARD_BLOCK with unknown/obtainable

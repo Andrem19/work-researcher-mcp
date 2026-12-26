@@ -190,7 +190,11 @@ instructions = "Use only this candidate's data, two canonical CVs and authentica
 # filename = "Candidate_CV_Data_Engineering.docx"
 # drive_file_id = "<fixed-google-drive-file-id>"
 
-# Flexible match / strategic-opportunity thresholds (percent, 0..100).
+# Legacy strict compatibility thresholds (v0.5.13 fields, percent 0..100).
+# v0.5.14 owner_shortlist ignores these thresholds and uses the calibrated
+# exact-unrounded bands (>=90 Excellent, >=80 Good, >=70 Realistic candidate,
+# >=60 Conditional) and unified ranking from selection.py. Existing user
+# config.toml values are preserved; no migration rewrites them.
 # Candidate Match / Opportunity Value are expert estimates, not probabilities.
 [evaluation]
 excellent_match = 95

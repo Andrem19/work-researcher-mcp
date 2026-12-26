@@ -1,4 +1,15 @@
-# Work Researcher MCP v0.5.13
+# Work Researcher MCP v0.5.14
+
+## v0.5.14: Ranking & Selection
+
+- **Every unique finding is traceable:** full-search preliminary decisions (`evaluated`, `duplicate`, `confirmed_exclusion`, `needs_review`, `low_priority`) cover the whole result set; the deep-review queue is 20–35 unique jobs and pages completely (including the last five) without arrival-order/source/response-size cutoffs. Already-applied identities are excluded across URLs/publications.
+- **Calibrated Candidate Match:** B=5/C=3/D=1; coverage VERIFIED=100%, TRANSFERABLE=85%, PARTIAL=60%, concrete LEARNABLE=40%, employer-trained=85–90%, CONFIRMED_GAP/UNKNOWN=0%; UNKNOWN stays in denominator without points; exact unrounded bands ≥90 Excellent, ≥80 Good, ≥70 Realistic, ≥60 Conditional, <60 low priority. Partial/stub descriptions get preliminary range/insufficient evidence, never false precision.
+- **Opportunity Value & extraction:** pay 25%, career 25%, direction 25%, arrangement 10%, location 10%, benefits 5%; confirmed/potential/confidence separated; unknown salary/conditions neither bonus nor penalty; aggregator estimates never confirm base pay; base salary/bonus/training/benefits/travel/day-rate separated; glued aggregator tails, equal salary ranges, field thresholds and real salary conflicts handled; company prose and non-essential benefits do not override day-to-day duties.
+- **Unified owner Top 5–10:** independent `owner_shortlist` is not hidden by legacy `recommended=false`/thresholds/low confidence; score = 55% CM + 35% confirmed OV + ≤10 justified additional potential (gap factor bounded so advertised confirmed value cannot lose to an aggregator estimate); duplicate same-role publications share one slot; distinct roles stay separate; order-invariant; provisional no-CM only with full description + confirmed OV + concrete removable question (stub never takes a top slot); top-boundary recheck and compact Russian table/report.
+- **Semantic Evidence Matrix:** finalists/contested candidates require quote-validated semantic rows on full JD; cached rows invalidate on description/CV/profile/rule/engine changes; deterministic fallback never overwrites semantic evaluation.
+- **Verification:** full pytest suite 388 passed (baseline 369 + 19 new v0.5.14 regression/control tests); engine `evidence-match-v0.5.14-r7`; 34 tools. Historical replay on isolated SQLite copies of both 26.12.2026 searches verified exact totals, full queue read/accounting and semantic finalist ranking. No applications submitted; CVs, owner profile, config, application history and original materials untouched.
+
+## v0.5.13: Production stabilization, finding preservation and search quality
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for

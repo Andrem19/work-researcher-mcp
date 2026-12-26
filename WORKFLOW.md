@@ -1,4 +1,14 @@
-# Workflow and lessons learned (v0.5.3; stabilization v0.5.13)
+# Workflow and lessons learned (stabilization v0.5.14)
+
+## v0.5.14 ranking/selection path (mandatory)
+
+1. Search all pages/sources as before; search and browser records remain PRELIMINARY.
+2. `evaluate_jobs(search_id, completion_check=True)` exposes the full preliminary decision registry and the deep-review queue (20–35 unique). Page `promising_boundary_queue` via `queue_offset/next_offset` until `has_more=false`, including the last five.
+3. Fetch full descriptions (`fetch_job_description`/`get_job`) and submit a verbatim-quoted semantic Requirement Evidence Matrix for finalists/contested candidates. Partial/stub descriptions = preliminary range/insufficient_evidence + missing-description action, never a fake numeric CM or top slot.
+4. Re-run `evaluate_jobs(..., completion_check=True, constraints=...)`; `owner_shortlist` is the primary 5–10 best unique answer. It is independent of legacy `recommended`/old thresholds; score = 55% CM + 35% confirmed OV + ≤10 justified additional potential. Identical publications collapse to one strongest primary; independent roles stay separate.
+5. Recheck the top boundary; record exact missing fact/next step. Report compact Russian owner table + coverage summary + separate detailed registry; never apply.
+
+Key rules: exact-unrounded CM bands 90/80/70/60; coverage B=5/C=3/D=1, 100/85/60/40/0, employer-trained 85–90%; OV weights 25/25/25/10/10/5; unknown salary/conditions no bonus or penalty; aggregator estimate never confirms base pay; field salary strict >£35,000 + paid travel; legacy thresholds/old multipliers do not drive owner ranking. All numbers live in `selection.py`.
 
 One compact path from a request to a verified, honest answer:
 
