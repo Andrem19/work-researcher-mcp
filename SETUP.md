@@ -81,6 +81,23 @@ candidate even if another task changes the default profile in `config.toml`.
 Without keys the server still searches Reed(HTML) + Earthworks and provides the
 browser-first paced Totaljobs pass; `get_status` shows missing credentials.
 
+## 2z. Config guard, backups and finding preservation (v0.5.13)
+
+- `config_guard.py` runs automatically for the real local `config.toml` outside tests. It stores a
+  last-good checkpoint in the gitignored `data/config_guard/` directory and quarantines/restores
+  atomically if a load silently truncates the active profile, search profiles, provider credentials
+  or CV-sync configuration. `data/applicant_profile.json`, CVs and application history are never
+  overwritten by this guard.
+- Before maintenance/repair, make a consistent SQLite backup with the SQLite backup API under a new
+  timestamped `data/backups/` directory (never copy a live WAL file by hand and never restore an
+  old database over a newer one).
+- Every page card captured through connectors, `browser_extract_cards`, `browser_eval` or manual
+  observation is stored as a metadata-only `page_cards` snapshot before import; interrupted imports
+  reconcile on resume, unresolved references are reported explicitly, and application history is
+  never moved by title/company similarity.
+- Run pytest only with `WORK_RESEARCHER_TEST_MODE=1` / the pytest isolation guard; tests fail closed
+  on production paths. Evaluation engine version is `evidence-match-v0.5.13-r3`.
+
 ## 2a. Learned answers for new application questions (v0.5.12)
 
 When `browser_form` returns `profile_questions` or `ask_user`/`unknown` fields, ask the
@@ -105,7 +122,11 @@ are never retried. If the retry still fails, record source status `error` and us
 fallback link.
 
 **Indeed CAPTCHA (v0.5.11):** an Indeed `challenge_required` response releases Playwright
-and launches a normal non-Playwright Edge window with the Work Researcher persistent profile;
+and launches a normal non-Playwright Edge window with the Work Researcher persistent profile
+using the same benign first-run switches as Playwright (`--no-first-run`,
+`--no-default-browser-check`, `--disable-sync`) — still no automation/stealth flags — so the
+dedicated profile never re-opens the Welcome/Microsoft-account sync wizard and keeps its
+existing site cookies untouched.
 `computer_use` carries `max_attempts=10`, `verify_timeout_s=35` and `native_edge{pid,close_hint,
 resume_call}`. The main agent (only) uses `computer-use:computer-use` via `mcp__node_repl__js`
 on that window, clicks `Verify you are human` with a fresh index, and waits/polls up to 35s after

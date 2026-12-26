@@ -1,4 +1,4 @@
-# Work Researcher MCP v0.5.12
+# Work Researcher MCP v0.5.13
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -175,6 +175,17 @@ drive_file_id = "1pLauXGAd-Z9SGsacZisp0BXj6qhpaYnJ"
   warning; never delete working files or corrupt the index. A local file that
   is missing/corrupt while Drive is unreachable is marked unavailable and the
   MCP refuses to start/record an application with an unverified CV.
+
+## v0.5.13: Production stabilization, finding preservation and search quality
+
+- **Config protection:** last-good `config.toml` checkpoint/restore guard (`config_guard.py`) prevents silent truncation; test runs are fail-closed on disposable paths (`WORK_RESEARCHER_TEST_MODE`/pytest guard). Restored the active profile, both canonical CVs and Adzuna/CV-Sync configuration without touching CVs or application history.
+- **Findings preservation:** every page card read before/at import is durably captured as a metadata-only `page_cards` snapshot and reconciled against stored jobs/evaluations; external IDs/canonical URLs recover lost internal `job_id`s; unresolved references are explicitly counted and never reported as checked; confirmed duplicates stay separate from possible matches; `submitted` history is never transferred by title/company similarity.
+- **Candidate Match:** owner-confirmed conditions (e.g. night-shift refusal) override general CV travel/rotation; quotes must support named skills; degree alternatives route-aware and in-progress degrees not awarded; desirable rows stay desirable; DBS timing and salary/expense conflicts stay unresolved; repeated runs are deterministic and evaluation history is retained; `insufficient_evidence` is counted even with a non-empty partial matrix.
+- **Geography:** exact UK postcode → outcode → admin-checked settlement (legacy polluted cache rows re-geocoded), region-only/ambiguous locations stay unknown, straight-line distance separated from labelled road estimate; repaired affected location cache/jobs on the local DB without changing applications.
+- **Providers:** Totaljobs page 2 keeps localized query/location + filters and avoids page-1 rereads; transient HTTP/2 failures retry once and clear only a stale Akamai `ak_bmsc` cookie (auth cookies preserved), exhausted → status `error`; Reed continues past an agency-dominated first page with `stop_reason`; centralized public-sector recruitment is distinguished from commercial agencies; Indeed extraction excludes nav/messages and network error pages.
+- **Dedicated Edge profile:** native Edge CAPTCHA handoff uses the same benign `--no-first-run`, `--no-default-browser-check` and `--disable-sync` switches as Playwright, so opening `data/browser_profile` natively never re-triggers the full-screen Welcome/Microsoft-account sync wizard on a fresh or partially initialized profile; existing cookies, profile state and the normal non-Playwright CAPTCHA flow are preserved. Verified over sequential Playwright/native open-close cycles with no overlays or cookie loss.
+- **Opportunity Value & skill:** day-to-day duties and target-profession transition drive direction (procurement/admin apprenticeship perks do not outrank hands-on data work); interdisciplinary vacancies can be evaluated separately per CV without changing the original search pin or merging evidence; Skill adds compact IT/geology/interdisciplinary query-family coverage and connector+browser contribution rules. 34 tools; evaluation engine `evidence-match-v0.5.13-r3`.
+- **Completion/field-role hardening:** `completion_check` hashes the same owner-profile merge as `evaluate_jobs` (eliminating false stale-all on a confirmed shortlist); explicit field duties (soil/rock logging, in-situ testing, GI supervision) activate field-travel classification and field salary/expense gates; daily expenses are recognised separately from explicit refusals.
 
 ## v0.5.12: Learned answers for new application-form questions
 

@@ -276,6 +276,12 @@ def test_launch_native_edge_uses_clean_flags(tmp_path: Path, monkeypatch) -> Non
     cmd = recorded["cmd"]
     assert cmd[0] == r"C:\Edge\msedge.exe"
     assert f"--user-data-dir={prof}" in cmd and "--new-window" in cmd
+    # Same benign first-run/sync switches as Playwright: a fresh or partial
+    # dedicated profile must never open the Welcome/sync wizard in native Edge.
+    assert "--no-first-run" in cmd
+    assert "--no-default-browser-check" in cmd
+    assert "--disable-sync" in cmd
+    assert cmd[cmd.index("--no-first-run") + 1] == "--no-default-browser-check"
     joined = " ".join(cmd)
     assert "--no-sandbox" not in joined
     assert "AutomationControlled" not in joined

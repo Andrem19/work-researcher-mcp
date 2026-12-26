@@ -17,7 +17,7 @@ import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
-ENGINE_VERSION = "evidence-match-v0.5.7"
+ENGINE_VERSION = "evidence-match-v0.5.13-r3"
 PROFILE_PARSER_VERSION = "1"
 
 STATUSES = (
@@ -724,6 +724,12 @@ def _relevant_profile_fields(applicant: dict[str, Any] | None) -> dict[str, Any]
         "willing_to_relocate", "relocate_areas", "still_in_education",
         "notice_period", "earliest_start_date", "field_min_salary",
         "field_requires_expenses", "full_name",
+        # Owner-confirmed standing preferences / current study status must be
+        # part of the competence-profile version so they override general CV
+        # statements and invalidate cached evaluations when they change.
+        "available_night_shifts", "available_weekends", "willing_to_travel",
+        "max_travel_percentage", "relocation_requires_employer_assistance",
+        "masters_status", "masters_in_progress", "has_masters_degree",
     )
     return {k: a.get(k) for k in keys if a.get(k) not in (None, "", [], {})}
 
@@ -889,6 +895,101 @@ def _profile_fact(profile: dict[str, Any], key: str) -> dict[str, Any] | None:
         if f.get("key") == key:
             return f
     return None
+
+
+def _profile_bool(profile: dict[str, Any], key: str) -> bool | None:
+    fact = _profile_fact(profile, key)
+    if not fact:
+        return None
+    val = fact.get("value")
+    if isinstance(val, bool):
+        return val
+    low = str(val or "").strip().lower()
+    if low in ("no", "false", "0", "not available", "unavailable", "none"):
+        return False
+    if low in ("yes", "true", "1", "available"):
+        return True
+    return None
+
+
+def _mentions_night_work(text: str | None) -> bool:
+    """True for actual night-shift work; 'overnight stay' must not match."""
+    return bool(re.search(
+        r"\bnight(?:\s+shifts?)?s?\b|\bnight[-\s]?work(?:ing)?\b|\bnight/weekend\b",
+        norm_text(text or ""), re.I,
+    ))
+
+
+def _dedupe_same_concept_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop duplicate rows with the same canonical concept, dimension and category."""
+    status_rank = {
+        "VERIFIED_MATCH": 5, "TRANSFERABLE_MATCH": 4, "PARTIAL_MATCH": 3,
+        "LEARNABLE_GAP": 2, "UNKNOWN": 1, "CONFIRMED_GAP": 0, "HARD_BLOCK": 0,
+    }
+    out: list[dict[str, Any]] = []
+    seen: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for r in rows:
+        key = (
+            _row_concept_key(r),
+            str(r.get("dimension") or "professional"),
+            str(r.get("category") or ""),
+        )
+        prev = seen.get(key)
+        if prev is not None:
+            if status_rank.get(r.get("status"), 0) > status_rank.get(prev.get("status"), 0):
+                prev.update({
+                    k: r.get(k) for k in (
+                        "status", "evidence_quote", "evidence_source", "rationale",
+                        "compensable", "compensability", "confidence", "original_text",
+                        "requirement_type", "reason",
+                    )
+                })
+            continue
+        seen[key] = r
+        out.append(r)
+    return out
+
+
+def _apply_owner_preference_conflicts(
+    rows: list[dict[str, Any]], profile: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Owner-confirmed refusal of night shifts overrides general CV availability.
+
+    Travel, rotations, weekend availability or offshore field work do not prove
+    willingness to work nights. A requirement that includes night work becomes a
+    confirmed critical employment-condition conflict (Hard Block) and is kept
+    out of the professional Candidate Match denominator.
+    """
+    night_ok = _profile_bool(profile, "available_night_shifts")
+    if night_ok is not False:
+        return rows
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        combined = f"{r.get('normalized') or ''} {r.get('original_text') or ''}"
+        if _mentions_night_work(combined):
+            r = dict(r)
+            r.update({
+                "category": "A",
+                "status": "HARD_BLOCK",
+                "dimension": "condition",
+                "requirement_type": "employment_condition",
+                "job_significance": "critical eligibility",
+                "scored": False,
+                "in_matrix": False,
+                "evidence_quote": "available_night_shifts: No",
+                "evidence_source": "profile",
+                "rationale": (
+                    "Owner-confirmed standing preference refuses night shifts. Travel, rotas, "
+                    "weekends or general CV availability do not establish consent to night work."
+                ),
+                "compensable": False,
+                "compensability": "Owner-confirmed night-shift refusal cannot be compensated by travel/rotation wording.",
+                "confidence": "high",
+                "validation": "owner_preference_conflict",
+                "reason": "owner-confirmed night-shift refusal — critical employment-condition conflict",
+            })
+        out.append(r)
+    return out
 
 
 def _cv_text_quote(cv_text: str, pattern: str, *, max_len: int = 280) -> str | None:
@@ -1250,7 +1351,217 @@ def _relevant_experience_quote(profile: dict[str, Any], groups: list[str]) -> st
     return e.get("evidence_quote") or e.get("title")
 
 
+_DEGREE_YEAR_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+_DEGREE_ROUTE_SPLIT_RE = re.compile(
+    r"(?:,\s*|\s+)or\s+(?=(?:a|an|the)?\s*(?:doctorate|phd|master'?s?|msc|meng|ma|mba|bachelor'?s?|bsc|beng|ms)\b)",
+    re.I,
+)
+_DEGREE_ROUTE_LEVEL_RE = re.compile(
+    r"\b(phd|doctorate|master'?s?|msc|meng|ma|mba|bachelor'?s?|bsc|beng|ms)\b", re.I,
+)
+_DEGREE_ROUTE_YEARS_RE = re.compile(
+    r"\b(?:at\s+least\s+|minimum\s+(?:of\s+)?)?(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)"
+    r"\s*\+?\s*(?:years?|yrs?)\b[^.;,]{0,90}?\bexperience\b",
+    re.I,
+)
+
+
+def _degree_route_level(token: str) -> str | None:
+    low = (token or "").lower()
+    if low in ("phd", "doctorate"):
+        return "doctorate"
+    if low in ("master's", "masters", "master", "msc", "meng", "ma", "mba", "ms"):
+        return "master"
+    if low in ("bachelor's", "bachelors", "bachelor", "bsc", "beng"):
+        return "bachelor"
+    return None
+
+
+def _parse_degree_routes(text: str) -> list[dict[str, Any]]:
+    """Parse explicit alternatives like 'PhD, or MSc + 3 years, or BSc + 5 years'.
+
+    Only activates when at least one alternative attaches a years-of-experience
+    threshold; ordinary 'Bachelor's or Master's degree' requirements stay on
+    the existing path.
+    """
+    t = norm_text(text)
+    if not re.search(r"\bor\b", t, re.I):
+        return []
+    parts = [p.strip(" .,;:-") for p in _DEGREE_ROUTE_SPLIT_RE.split(t) if p and p.strip(" .,;:-")]
+    if len(parts) < 2:
+        return []
+    routes: list[dict[str, Any]] = []
+    for part in parts:
+        lm = _DEGREE_ROUTE_LEVEL_RE.search(part)
+        if not lm:
+            continue
+        level = _degree_route_level(lm.group(1))
+        if not level:
+            continue
+        ym = _DEGREE_ROUTE_YEARS_RE.search(part)
+        years = None
+        if ym:
+            raw = ym.group(1).lower()
+            years = int(raw) if raw.isdigit() else _DEGREE_YEAR_WORDS.get(raw)
+        routes.append({"level": level, "min_years": years, "clause": norm_text(part)[:220]})
+    if len(routes) < 2 or not any(r["min_years"] is not None for r in routes):
+        return []
+    # Same degree level repeated is not an alternative-route requirement.
+    if len({r["level"] for r in routes}) < 2:
+        return []
+    return routes
+
+
+def _degree_matches_subject(degree: dict[str, Any], groups: list[str]) -> bool:
+    if "any" in groups:
+        return True
+    subj = norm_text(degree.get("subject") or "").lower()
+    for g in groups:
+        keys = _DEGREE_SUBJECT_GROUPS.get(g, [])
+        if g == "geology":
+            keys = ["geolog", "geological", "geoscience", "earth science", "earth sciences", "geophysics", "geophysical"]
+        if any(k in subj for k in keys):
+            return True
+    return False
+
+
+def _route_domain(groups: list[str]) -> str:
+    if set(groups) & {"computer_science"}:
+        return "software"
+    if set(groups) & {"data"}:
+        return "data"
+    if set(groups) & {"geology", "geotechnical", "geophysics"}:
+        return "geology"
+    return "generic"
+
+
+def _match_degree_routes(routes: list[dict[str, Any]], parsed: dict[str, Any],
+                         profile: dict[str, Any], *, category: str) -> dict[str, Any]:
+    groups = parsed.get("groups") or ["any"]
+    domain = _route_domain(groups)
+    if domain == "generic":
+        yrs = _total_years(profile)
+        comm = float(yrs.get("commercial_years") or 0.0)
+        indep = float(yrs.get("independent_years") or 0.0)
+    else:
+        yrs = _years_from_profile(profile, domain)
+        comm = float(yrs.get("commercial_years") or 0.0)
+        indep = float(yrs.get("independent_years") or 0.0)
+    obtained = [d for d in profile.get("degrees") or [] if d.get("obtained")]
+    in_progress = [d for d in profile.get("degrees") or [] if not d.get("obtained")]
+    met_route = None
+    exp_quote = _relevant_experience_quote(profile, groups)
+    notes: list[str] = []
+    short_notes: list[str] = []
+    partial = False
+    for route in routes:
+        level = route["level"]
+        need = route["min_years"]
+        deg_ok = next(
+            (d for d in obtained if d.get("level") == level and _degree_matches_subject(d, groups)),
+            None,
+        )
+        deg_prog = next(
+            (d for d in in_progress if d.get("level") == level and _degree_matches_subject(d, groups)),
+            None,
+        )
+        label = f"{level.capitalize()}" + (f" + {need} years" if need else "")
+        if deg_ok:
+            if need is None or comm >= need:
+                notes.append(
+                    f"{label} route: satisfied by awarded {deg_ok.get('level')} {deg_ok.get('subject')}"
+                    + (f" and ≈{comm:.1f} commercial {domain} years." if need else ".")
+                )
+                if met_route is None:
+                    met_route = {"route": route, "degree": deg_ok, "years": comm if need else None}
+                continue
+            partial = True
+            short_notes.append(f"{level} degree met but commercial experience ≈{comm:.1f} years is below {need}")
+            notes.append(
+                f"{label} route: degree requirement met by awarded {deg_ok.get('level')} {deg_ok.get('subject')}, "
+                f"but relevant professional experience ≈{comm:.1f} commercial years is below {need} "
+                f"(independent/freelance ≈{indep:.1f} years is not counted as salaried professional tenure)."
+            )
+            continue
+        if deg_prog:
+            short_notes.append(f"{level} degree in progress / not yet awarded — not counted as obtained")
+            notes.append(
+                f"{label} route: {deg_prog.get('level')} {deg_prog.get('subject')} is in progress / not yet awarded "
+                f"— it is not counted as an obtained diploma"
+                + (f"; commercial {domain} experience ≈{comm:.1f} years is also below {need}." if need else ".")
+            )
+            continue
+        other = next((d for d in obtained if d.get("level") == level), None)
+        years_short = ""
+        if need is not None and comm < need:
+            years_short = (
+                f" Commercial {domain} experience ≈{comm:.1f} years is below {need}"
+                f" (freelance/independent ≈{indep:.1f} years is not counted as salaried professional tenure)."
+            )
+        if other:
+            short_notes.append(
+                f"{level} awarded in a different subject"
+                + (f" and commercial experience ≈{comm:.1f} years is below {need}" if need is not None and comm < need else "")
+            )
+            notes.append(
+                f"{label} route: awarded {other.get('level')} {other.get('subject')} does not match the stated "
+                f"subject field ({parsed.get('subject_text') or ', '.join(groups)}).{years_short}"
+            )
+        else:
+            short_notes.append(f"no {level} degree held")
+            notes.append(f"{label} route: not held (no awarded {level} degree in the chosen CV).{years_short}")
+    if met_route:
+        d = met_route["degree"]
+        q = d.get("evidence_quote") or (exp_quote if met_route["route"].get("min_years") else None)
+        if not q and exp_quote:
+            q = exp_quote
+        # If the satisfying route depended on years, cite the experience quote too.
+        rationale = "Alternative qualification routes checked: " + " ".join(notes)
+        return {
+            "status": "VERIFIED_MATCH", "evidence_quote": q, "evidence_source": "cv" if q else "none",
+            "rationale": rationale[:700], "compensable": True, "confidence": "high",
+            "route_block": False,
+        }
+    status = "HARD_BLOCK" if category == "A" and not partial else (
+        "PARTIAL_MATCH" if partial and category != "D" else
+        ("CONFIRMED_GAP" if category != "A" else "HARD_BLOCK")
+    )
+    if category == "D" and status == "HARD_BLOCK":
+        status = "CONFIRMED_GAP"
+    if category == "A" and partial:
+        # For a critical eligibility alternative, those already fully met are
+        # verified; a shortfall on every remaining route is still a hard block.
+        status = "HARD_BLOCK"
+    quote = None
+    if in_progress:
+        quote = in_progress[0].get("evidence_quote")
+    if not quote and obtained:
+        quote = obtained[0].get("evidence_quote")
+    rationale = (
+        "No permitted qualification/experience route is met: " + "; ".join(short_notes) + ". "
+        + " ".join(notes)
+        + (f" In-progress degree {in_progress[0].get('level')} {in_progress[0].get('subject')} is not yet awarded."
+           if in_progress else "")
+    )
+    return {
+        "status": status,
+        "evidence_quote": quote, "evidence_source": "cv" if quote else "none",
+        "rationale": rationale[:700],
+        "compensable": False if category == "A" else bool(partial),
+        "confidence": "high", "route_block": True,
+    }
+
+
 def _match_degree(text: str, profile: dict[str, Any], *, category: str) -> dict[str, Any]:
+    routes = _parse_degree_routes(text)
+    if routes:
+        parsed_routes = _degree_requirement_parse(text)
+        res = _match_degree_routes(routes, parsed_routes, profile, category=category)
+        res["parsed"] = parsed_routes
+        return res
     parsed = _degree_requirement_parse(text)
     obtained = [d for d in profile.get("degrees") or [] if d.get("obtained")]
     in_progress = [d for d in profile.get("degrees") or [] if not d.get("obtained")]
@@ -1352,14 +1663,21 @@ def _match_degree(text: str, profile: dict[str, Any], *, category: str) -> dict[
 
 def _degree_row(text: str, profile: dict[str, Any]) -> dict[str, Any]:
     parsed = _degree_requirement_parse(text)
-    probe = _match_degree(text, profile, category="B")
+    routes = _parse_degree_routes(text)
+    is_pref = bool(re.search(r"\b(?:preferred|desirable|advantageous|nice\s+to\s+have)\b", text, re.I))
+    probe = _match_degree(text, profile, category="D" if is_pref else ("A" if routes else "B"))
     eng_groups = bool(set(parsed["groups"]) & {"engineering", "mechanical", "electrical", "petroleum", "chemical", "civil", "geotechnical"})
     strict = (not parsed["flexible"]) or (eng_groups and not parsed["experience_alt"])
     if probe["status"] == "VERIFIED_MATCH":
-        category = "B"
+        category = "D" if is_pref else "B"
         status = "VERIFIED_MATCH"
         rationale = probe["rationale"]
         comp = True
+    elif routes and probe.get("route_block"):
+        category = "D" if is_pref else "A"
+        status = "CONFIRMED_GAP" if is_pref else "HARD_BLOCK"
+        rationale = probe["rationale"]
+        comp = bool(probe.get("compensable")) and is_pref
     elif strict:
         category = "A"
         status = "HARD_BLOCK"
@@ -1734,11 +2052,11 @@ _HEADING_SPECS: list[tuple[str, str]] = [
     ("requirements", r"What\s+You\s+Bring\s+To\s+The\s+Role|What\s+you\s+bring|What\s+we(?:'re|\s+are)\s+looking\s+for"),
     ("requirements", r"Who\s+we(?:'re|\s+are)\s+looking\s+for|Who\s+you\s+are|What\s+we\s+expect"),
     ("requirements", r"Basic\s+Qualifications?|Minimum\s+Requirements?"),
-    ("requirements", r"Education\s+and\s+experience|Skills\s+and\s+experience|Experience\s+and\s+skills"),
+    ("requirements", r"Education\s+and\s+experience|Skills\s+and\s+experience|Experience\s+and\s+skills|(?:Essential\s+)?Qualifications?\s+(?:and|&)\s+Experience"),
     ("requirements", r"Person\s+Specification|Person\s+Spec|The\s+Person|Candidate\s+profile|About\s+you|Core\s+Capabilities|Skills,\s*Qualifications\s*&\s*Experience|Training,\s*Qualifications\s*&\s*Experience|To\s+be\s+considered\s+for[^:]{0,80}:"),
     ("requirements", r"Essential\s+(?:Criteria|Requirements?|Skills)|Technical\s+foundations|Personal\s+qualities|Personal\s+Attributes|What\s+you(?:'ll|\s+will)\s+(?:bring|need)|Technical\s+skills|Critical\s+skills|Experience\s*&\s*approach"),
     ("requirements", r"You(?:'ll|\s+will)\s+need|Qualifications?|Requirements?|Required\s*:"),
-    ("desirable", r"Desirable\s+(?:Skills|Criteria|Qualifications|Knowledge|Experience)|Desirable\s*[:]|Nice\s+to\s+have|Advantageous\s*[:]|Preferred\s+Qualifications?"),
+    ("desirable", r"Desirable\s+(?:Skills|Criteria|Qualifications|Knowledge|Experience)|Desirable\s*[:]|Nice\s+to\s+have|Advantageous\s*[:]|Preferred\s+Qualifications?|It\s+would\s+(?:also\s+)?be\s+great\s+if\s+you\s+have|It\s+would\s+be\s+(?:great|advantageous)\s+if|Great\s+if\s+you\s+have"),
     ("duties", r"Key\s+Responsibilities|Responsibilities|What\s+you(?:'ll|\s+will)\s+do|What\s+you(?:'ll|\s+will)\s+be\s+doing"),
     ("duties", r"Job\s+Objective|Main\s+duties|Key\s+duties|Role\s+overview|Day[-\s]to[-\s]day|The\s+Role\s*[:]"),
     ("about", r"Health\s+and\s+Safety\s+Responsibilities|Diversity\s+Statement|Sustainability|About\s+MJ\s+Quinn"),
@@ -1784,7 +2102,7 @@ def _split_sentences_preserve(line: str) -> list[str]:
     # "...AWS) Experience working with Azure data platforms ... Strong analytical ...".
     line = "\x00".join(re.split(
         r"(?<=\s)(?=(?:Experience|Strong|Understanding|Excellent|Ability|Able|Knowledge|Awareness|"
-        r"Desirable|Technical\s+skills|Proven|Demonstrable|Experience\s*&\s*approach|Power\s*BI)\b)",
+        r"Desirable|Technical\s+skills|Proven|Demonstrable|Experience\s*&\s*approach)\b)",
         line,
     ))
     # Split jammed bullet starts such as "equipmentBackground in offshore..." without
@@ -1856,6 +2174,16 @@ def _iter_units_with_sections(desc: str) -> list[tuple[str, str]]:
     return result
 
 
+def _section_for_quote(desc: str, quote: str) -> str | None:
+    q = norm_key(quote)[:120]
+    if not q or not desc:
+        return None
+    for unit, section in _iter_units_with_sections(desc):
+        if q and q in norm_key(unit):
+            return section
+    return None
+
+
 def _is_benefit_unit(unit: str) -> bool:
     low = unit.lower().strip()
     if len(low) < 8:
@@ -1898,7 +2226,7 @@ _SERVICE_INFO_RE = re.compile(
     r"\b(?:this\s+is\s+)?(?:the\s+)?entry(?:\s+level)?\s+position\s+(?:for|in)\b|"
     r"\bthis\s+is\s+(?:an?|the)\s+entry(?:\s+level)?\s+(?:position|role)\b|"
     r"\bexperience\s+level\s*[:\-]?\s*entry\b|"
-    r"^\s*(?:posted|date|employment\s+type|workplace\s+type|job\s+family|job\s+title|"
+    r"^\s*(?:posted|date|employment\s+type|workplace\s+type|work\s+location|job\s+family|job\s+title|"
     r"company|location|reference|job\s+reference|salary\s+range)\s*[:\-]|"
     r"\b(?:full|part)[-\s]?time\s+(?:salaried\s+)?employee\s*\.?$|"
     r"^\s*\d{1,2}\s+[A-Z][a-z]{2}\s+\d{4}\s*$|"
@@ -2001,14 +2329,14 @@ def _certificate_timing(text: str, status: str | None = None) -> str | None:
     """Certificate validity timing: before application / before start / employer/trainable / unknown."""
     low = norm_text(text).lower()
     if not re.search(
-        r"\b(?:certificates?|certifications?|certified|clearance|licen[cs]e|bosiet|opito|"
+        r"\b(?:certificates?|certifications?|certified|clearance|licen[cs]e|dbs|enhanced\s+dbs|bosiet|opito|"
         r"medical|card|cscs|smsts|sssts|first\s+aid|cpr|ipaf|iwcf|iadc|h2s|confined\s+space)\b", low,
     ):
         return None
     if re.search(
         r"\b(?:(?:must\s+)?already\s+(?:hold|have|possess)|existing|active|current|valid)\b[^.]{0,50}"
-        r"\b(?:certificates?|certifications?|clearance|licen[cs]e|bosiet|opito|medical|card|cscs|smsts|sssts|first\s+aid|cpr|ipaf|iwcf|iadc|h2s|confined\s+space)\b|"
-        r"\b(?:existing|active|current|valid)\b[^.]{0,30}\b(?:certificates?|clearance|licen[cs]e)\b|"
+        r"\b(?:certificates?|certifications?|clearance|licen[cs]e|dbs|bosiet|opito|medical|card|cscs|smsts|sssts|first\s+aid|cpr|ipaf|iwcf|iadc|h2s|confined\s+space)\b|"
+        r"\b(?:existing|active|current|valid)\b[^.]{0,30}\b(?:certificates?|clearance|licen[cs]e|dbs)\b|"
         r"\b(?:before\s+(?:applying|application)|at\s+application)\b",
         low,
     ):
@@ -2075,6 +2403,15 @@ def classify_requirement_item(
         _SERVICE_INFO_RE.search(raw) or _SERVICE_INFO_RE.fullmatch(norm)
     ):
         return _set("service_info", "excluded", "requisition/posting/employment metadata, not a requirement")
+    if re.search(
+        r"\b(?:you\s+)?(?:don'?t|do\s+not|doesn'?t|does\s+not)\s+(?:need|require)\s+"
+        r"(?:\w+\s+){0,5}(?:years?|experience)\b|"
+        r"\bno\s+(?:previous\s+|prior\s+|formal\s+|professional\s+|industry\s+)?"
+        r"(?:years?\s+(?:of\s+)?)?experience\s+(?:is\s+)?(?:needed|required|necessary)\b|"
+        r"\bno\s+years?\s+(?:of\s+)?experience\s+(?:is\s+)?(?:needed|required|necessary)\b",
+        raw, re.I,
+    ):
+        return _set("negative_statement", "excluded", "statement explicitly says experience/years are not needed — not a requirement")
     if _COMPANY_DESC_RE.search(raw) or (
         section == "about" and not _EXPLICIT_REQUIREMENT_RE.search(raw)
     ):
@@ -2159,6 +2496,8 @@ def _row_concept_key(row: dict[str, Any]) -> str:
     raw = norm_text(row.get("original_text") or "").lower()
     both = f"{norm} {raw}"
     kind = str(row.get("type") or "").lower()
+    if _mentions_night_work(both):
+        return "condition:night"
     if row.get("category") == "A" or row.get("dimension") == "eligibility":
         if re.search(r"right\s+to\s+work|work\s+authori[sz]|eligible\s+to\s+work", both):
             m = re.search(r"\b(uk|united\s+kingdom|britain|ireland|canada|australia|singapore|"
@@ -3042,6 +3381,32 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
         if _is_benefit_unit(unit):
             continue
         pre_cls = classify_requirement_item(unit, section=section, title=title)
+        if (
+            pre_cls.get("dimension") != "excluded"
+            and _profile_bool(profile, "available_night_shifts") is False
+            and _mentions_night_work(unit)
+            and not re.search(r"\bovernight\s+stay", unit, re.I)
+        ):
+            rows.append({
+                "type": "work_condition",
+                "original_text": norm_text(unit)[:340],
+                "normalized": "Night shift work (owner-confirmed refusal)",
+                "category": "A", "status": "HARD_BLOCK",
+                "evidence_quote": "available_night_shifts: No", "evidence_source": "profile",
+                "rationale": (
+                    "Owner-confirmed standing preference refuses night shifts. Travel, rotas, "
+                    "weekends or general CV availability do not establish consent to night work."
+                ),
+                "compensable": False,
+                "compensability": "Owner-confirmed night-shift refusal cannot be compensated by travel/rotation wording.",
+                "confidence": "high", "job_significance": "critical eligibility",
+                "requirement_type": "employment_condition", "dimension": "condition",
+                "scored": False, "in_matrix": False,
+                "reason": "owner-confirmed night-shift refusal — critical employment-condition conflict",
+                "explicit_requirement": True, "work_condition_timing": "role_condition",
+                "source": "deterministic_condition",
+            })
+            continue
         # Service metadata, company prose, pure future duties and employment
         # conditions/benefits are not professional requirements and must not
         # enter the Requirement Evidence Matrix.
@@ -3281,7 +3646,7 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
             r"\b(?:not\s+(?:required|needed|necessary|essential)|isn't\s+(?:required|needed|necessary)|"
             r"not\s+a\s+requirement|no\s+clearance\s+required)\b", low,
         ))
-        if re.search(r"\b(?:sc|dv|ctc)[\s-]+(?:security\s+)?clear(?:ed|ance)\b|\bdeveloped\s+vetting\b|\bdbs\s+(?:check|certified|required|clearance)\b", low) and not rtw_match and not clearance_negated:
+        if re.search(r"\b(?:sc|dv|ctc)[\s-]+(?:security\s+)?clear(?:ed|ance)\b|\bdeveloped\s+vetting\b|\bdbs\s+(?:check|certified|certificate|certification|required|clearance)\b", low) and not rtw_match and not clearance_negated:
             if re.search(r"\bdv\b|developed\s+vetting", low):
                 cname = "DV"
             elif re.search(r"\bsc\b", low):
@@ -3293,7 +3658,15 @@ def _extract_deterministic_rows(desc: str, title: str, cv_text: str, profile: di
             obtainable = bool(re.search(
                 r"\b(?:eligible\s+to\s+(?:obtain|apply)|able\s+to\s+obtain|willing\s+to\s+(?:undergo|obtain)|"
                 r"ability\s+to\s+obtain|obtainable|will\s+(?:sponsor|put\s+you\s+through)|must\s+be\s+eligible|apply\s+for)\b", low))
-            active_required = bool(re.search(r"\b(?:must\s+(?:hold|have)|required|essential|need|existing|active|current|valid|hold)\b", low)) and not obtainable
+            active_required = bool(re.search(
+                r"\b(?:must|required|essential|need)\b[^.]{0,30}\b(?:hold|have|possess)\b[^.]{0,45}"
+                r"\b(?:security\s+clearance|clearance|dbs)\b|"
+                r"\b(?:already|currently)\s+(?:hold|have|possess)\b[^.]{0,45}\b(?:clearance|dbs)\b|"
+                r"\b(?:active|current|valid|existing)\s+(?:\w+\s+){0,4}(?:security\s+clearance|clearance|dbs(?:\s+(?:check|certificate|certification))?)\b|"
+                r"\b(?:security\s+clearance|clearance|dbs)\b[^.]{0,25}\b(?:must\s+be\s+)?(?:active|current|already\s+held|held)\b|"
+                r"\b(?:before\s+(?:applying|application)|at\s+application)\b[^.]{0,60}\b(?:clearance|dbs)\b",
+                low,
+            )) and not obtainable
             has_clearance = False
             q_clear = None
             for c in profile.get("certificates") or []:
@@ -4053,6 +4426,27 @@ def _validate_quote(quote: Any, source: str | None, *, cv_text: str, profile: di
     return None, "none", False
 
 
+_GENERIC_REQUIREMENT_FRAGMENT_RE = re.compile(
+    r"^(?:familiarity|familiar|exposure|experience|knowledge|understanding|proficiency|ability|"
+    r"skills?|competenc(?:y|ies)|qualifications?|requirements?|degree)"
+    r"(?:\s+(?:with|in|of|to|and))?$",
+    re.I,
+)
+
+
+def _is_generic_requirement_fragment(original: str, normalized: str) -> bool:
+    """Reject dangling heading-like fragments such as 'Familiarity with'."""
+    norm = norm_text(normalized).strip(" .,;:-").lower()
+    if norm and _GENERIC_REQUIREMENT_FRAGMENT_RE.fullmatch(norm):
+        return True
+    orig = norm_text(original).strip(" .,;:-").lower()
+    if orig and _GENERIC_REQUIREMENT_FRAGMENT_RE.fullmatch(orig):
+        return True
+    if _GENERIC_REQUIREMENT_FRAGMENT_RE.match(orig) and len(_meaningful_tokens(orig)) <= 1:
+        return True
+    return False
+
+
 def validate_semantic_assessment(
     assessment: Any, *, desc: str, title: str, cv_text: str, profile: dict[str, Any],
 ) -> dict[str, Any]:
@@ -4100,6 +4494,10 @@ def validate_semantic_assessment(
             continue
         normalized = norm_text(str(raw.get("normalized") or raw.get("normalized_requirement") or original)).strip(" .,;:-")
         norm = normalized or original
+        if _is_generic_requirement_fragment(original, norm):
+            invalid += 1
+            warnings.append(f"row {idx}: generic fragment '{norm[:50]}' rejected — not a complete requirement")
+            continue
         key = norm_key(norm)
         if key in seen_keys:
             warnings.append(f"row {idx}: duplicate requirement deduplicated ({norm[:60]})")
@@ -4187,6 +4585,30 @@ def validate_semantic_assessment(
                 q, src = None, "none"
             else:
                 rationale = rationale or "Evidence quote verified in " + ("Permanent Profile" if src == "profile" else "chosen CV") + "."
+                # A verified quote must actually support the named skill/tool
+                # claimed. A CV quote about Excel cannot prove Power BI or Docker.
+                req_skills = _row_named_skills({"normalized": norm, "original_text": original})
+                if req_skills:
+                    q_text = norm_text(q or "").lower()
+                    q_skills = {n for n, _s, _e in _skill_names_in(q or "")}
+                    supported = False
+                    for sk in req_skills:
+                        aliases = [sk, *_SKILL_ALIASES.get(sk, [])]
+                        if sk in q_skills or any(str(a).lower() in q_text for a in aliases):
+                            supported = True
+                            break
+                    if not supported:
+                        status = "UNKNOWN"
+                        downgraded += 1
+                        warnings.append(
+                            f"row {idx}: evidence quote does not mention required skill(s) "
+                            f"{', '.join(sorted(req_skills))} → downgraded to UNKNOWN"
+                        )
+                        rationale = (
+                            (rationale + " " if rationale else "")
+                            + "[MCP: quote verified in CV but does not evidence the named requirement skill(s)]"
+                        )
+                        q, src = None, "none"
         elif quote_raw and not q_ok:
             warnings.append(f"row {idx}: evidence quote for {status} not found — quote discarded")
             q, src = None, "none"
@@ -4227,8 +4649,50 @@ def validate_semantic_assessment(
             "certificate_timing": cert_timing,
             "work_condition_timing": cls.get("work_condition_timing"),
         }
+        # A requirement that sits in a genuinely desirable section of the advert
+        # must not be submitted or scored as mandatory. Only unambiguously optional
+        # wording is downgraded; explicit must/essential text inside a desirable
+        # heading is left untouched.
+        row_section = _section_for_quote(desc, original)
+        if (
+            row_section == "desirable"
+            and row["category"] != "D"
+            and not re.search(r"\b(?:must|essential|mandatory|required)\b", original, re.I)
+        ):
+            row["category"] = "D"
+            row["job_significance"] = "desirable"
+            row["requirement_type"] = "desirable"
+            row["reason"] = "desirable section — optional preference (D)"
+            row["compensable"] = True
+            warnings.append(f"row {idx}: desirable-section requirement downgraded to category D")
+        # Alternative degree+experience routes are evaluated per route using only
+        # awarded degrees and salaried commercial experience; in-progress study
+        # never counts as an obtained diploma.
+        routes = _parse_degree_routes(original)
+        if routes:
+            rr = _match_degree(original, profile, category=row["category"])
+            q2 = rr.get("evidence_quote")
+            src2 = rr.get("evidence_source") or "cv"
+            if q2:
+                qv, sv, okv = _validate_quote(q2, src2, cv_text=cv_text, profile=profile)
+                q2, src2 = (qv if okv else None), (sv if okv else "none")
+            if rr["status"] in ("VERIFIED_MATCH", "TRANSFERABLE_MATCH", "PARTIAL_MATCH") and not q2:
+                rr = {
+                    **rr, "status": "UNKNOWN", "rationale": rr.get("rationale", "")
+                    + " [MCP: alternative-route evidence quote could not be verified]",
+                }
+            row.update({
+                "status": rr["status"],
+                "evidence_quote": q2,
+                "evidence_source": src2 if q2 else "none",
+                "rationale": str(rr.get("rationale") or "")[:700],
+                "compensable": bool(rr.get("compensable")),
+                "confidence": rr.get("confidence") or row["confidence"],
+                "validation": "route_checked",
+            })
         rows.append(row)
         valid += 1
+    rows = _apply_owner_preference_conflicts(rows, profile)
     contradictions = []
     if isinstance(meta, dict):
         raw_c = meta.get("contradictions") or []
@@ -4363,8 +4827,13 @@ def _reconcile_rows(semantic_rows: list[dict[str, Any]], deterministic_rows: lis
     added: list[dict[str, Any]] = []
     for d in deterministic_rows:
         # Deterministic conditions/excluded/capability fallbacks and generic
-        # fragments are never inserted over a semantic assessment.
-        if (d.get("dimension") or "professional") not in ("professional", "eligibility"):
+        # fragments are never inserted over a semantic assessment — except a
+        # critical owner-confirmed condition conflict, which must survive even
+        # when the semantic pass omitted it.
+        d_dim = d.get("dimension") or "professional"
+        if d_dim not in ("professional", "eligibility") and not (
+            d_dim == "condition" and d.get("category") == "A" and d.get("status") == "HARD_BLOCK"
+        ):
             continue
         if d.get("source") == "deterministic_capability":
             continue
@@ -4549,7 +5018,14 @@ def _scored_row(r: dict[str, Any]) -> bool:
     if dim == "excluded":
         return False
     if dim == "condition" and r.get("status") not in _POSITIVE_STATUSES:
-        return False
+        # A confirmed incompatibility with a critical employment condition
+        # (e.g. owner refuses mandatory night shifts) is a Hard Block. It is
+        # kept out of the B/C/D score denominator because category A is not
+        # weighted, but it must still exclude automatic recommendations.
+        return bool(
+            r.get("category") == "A"
+            and r.get("status") in ("HARD_BLOCK", "CONFIRMED_GAP")
+        )
     return r.get("category") in WEIGHTS or r.get("category") == "A"
 
 
@@ -5002,6 +5478,8 @@ async def assess_job(
     desc_info = _description_info(desc, title, source_url, source, is_full)
     det_rows = _extract_deterministic_rows(desc, title, cv_text, profile, truncated=desc_info["truncated"], location_text=location_text)
     rows, added_by_mcp = _reconcile_rows(semantic_rows, det_rows, validation.get("dismissals") or [])
+    rows = _apply_owner_preference_conflicts(rows, profile)
+    rows = _dedupe_same_concept_rows(rows)
     # Ensure classification metadata exists (deterministic rows are classified
     # in the extractor; semantic rows during validation).
     for r in rows:
@@ -5034,6 +5512,8 @@ async def assess_job(
         r for r in rows
         if (r.get("dimension") or "professional") in ("professional", "eligibility")
         or (r.get("dimension") == "condition" and r.get("status") in _POSITIVE_STATUSES)
+        or (r.get("dimension") == "condition" and r.get("category") == "A"
+            and r.get("status") in ("HARD_BLOCK", "CONFIRMED_GAP"))
     ]
     completeness_review: list[dict[str, Any]] = []
     if semantic_usable:

@@ -28,9 +28,10 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote_plus, urlencode, urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote_plus, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 from .config import Settings
+from .safety import assert_disposable_path
 from .textutils import detect_currency, slugify
 
 _TAGGER_JS = r"""
@@ -1454,7 +1455,16 @@ _EXTRACT_CARDS_JS = r"""
       return /\/jobs\/[^/]+\/\d{3,}(?:\/|$)/.test(path) && !/\/account\//.test(path);
     }
     if (/(?:^|\.)indeed\.(?:com|co\.uk)$/.test(host)) {
-      return u.searchParams.has('jk') || (/\/viewjob/.test(path) && u.searchParams.has('jk'));
+      // Only real vacancy links (viewjob / sponsored click redirects with jk).
+      // Indeed navigation, messages, saved jobs and alert links often carry jk
+      // too and must never be extracted as job cards.
+      if (/(?:^|\/)(?:messages?|inbox|msg|notifications?|account|preferences|my-jobs|saved|job-alerts|alerts)\b/.test(path)) return false;
+      const jk = u.searchParams.get('jk') || u.searchParams.get('jobKey');
+      if (!jk) return false;
+      return /^\/viewjob/i.test(path)
+        || /^\/rc\/clk/i.test(path)
+        || /^\/pagead\/clk/i.test(path)
+        || /^\/m\/viewjob/i.test(path);
     }
     if (/(?:^|\.)linkedin\.com$/.test(host)) {
       return /\/jobs\/view\/\d+/.test(path) || /^\d{4,}$/.test(u.searchParams.get('currentJobId') || '');
@@ -2501,9 +2511,21 @@ def launch_native_edge_verification(
     This is intentionally plain Edge with the persistent Work Researcher
     profile and NO automation/stealth flags: Cloudflare verification succeeds
     in a normal Edge window and writes the clearance cookie into that profile,
-    which the Playwright session reuses after the window is closed.
+    which the Playwright session reuses after the window is closed.  First-run
+    and Microsoft-account sync prompts are disabled with the same benign
+    switches Playwright uses, so opening the dedicated profile natively never
+    re-triggers the Welcome/sync wizard and does not diverge from the Playwright
+    session state.
     """
-    cmd = [str(executable), f"--user-data-dir={profile_dir}", "--new-window", str(url)]
+    cmd = [
+        str(executable),
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-sync",
+        f"--user-data-dir={profile_dir}",
+        "--new-window",
+        str(url),
+    ]
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -2813,11 +2835,13 @@ def resolve_totaljobs_search_url(url: str | None) -> str:
         q = parse_qs(p.query, keep_blank_values=True)
         if any(k in q for k in ("cmpId", "cmp", "jobId", "job_id", "jk")):
             return raw
-        # Totaljobs pagination needs siteId+page; radius/location/l are
-        # either redundant after canonicalization or can break HTTP/2.
+        # Totaljobs pagination needs siteId+page; radius/location/l are either
+        # redundant after canonicalization or can break HTTP/2.  Preserve real
+        # selected filters (age, salary, contract, postedWithin, action facets)
+        # so page 2 does not silently reset the result set.
         kept = {
             k: v[0] for k, v in q.items()
-            if k in ("page", "siteId") and v and str(v[0]).strip()
+            if k not in ("radius", "location", "l", "loc") and v and str(v[0]).strip()
         }
         query_slug = ""
         loc_slug = ""
@@ -2826,14 +2850,18 @@ def resolve_totaljobs_search_url(url: str | None) -> str:
             loc_raw = str(
                 (q.get("location") or q.get("l") or q.get("loc") or [""])[0]
             ).strip()
-            if loc_raw and loc_raw.lower() not in _TOTALJOBS_UK_WORDS:
-                query_slug, loc_slug = slug, slugify(loc_raw)
-            elif "-in-" in slug.lower():
+            slug_has_place = "-in-" in slug.lower()
+            if slug_has_place:
                 left, right = slug.rsplit("-in-", 1)
-                if left and right:
-                    query_slug, loc_slug = left, right
+                if left:
+                    query_slug = left
+                    loc_slug = slugify(loc_raw) if (
+                        loc_raw and loc_raw.lower() not in _TOTALJOBS_UK_WORDS
+                    ) else right
                 else:
                     query_slug = slug
+            elif loc_raw and loc_raw.lower() not in _TOTALJOBS_UK_WORDS:
+                query_slug, loc_slug = slug, slugify(loc_raw)
             else:
                 query_slug = slug
             new_path = (
@@ -3261,6 +3289,8 @@ def source_for_url(url: str | None, settings: Settings | None = None) -> str:
 
 class BrowserSession:
     def __init__(self, settings: Settings):
+        assert_disposable_path(getattr(settings, "data_dir", None), kind="browser data")
+        assert_disposable_path(getattr(settings, "browser_profile_dir", None), kind="browser profile")
         self.settings = settings
         self._pw = None
         self._context = None
@@ -4151,6 +4181,38 @@ class BrowserSession:
                 snap["action"]["pacing"] = snap["pacing"]
 
     # ------------------------------------------------------------- actions ----
+    async def _clear_stale_akamai_cookie(self, url: str) -> list[str]:
+        """Drop only the stale Akamai bot-session cookie before a bounded retry.
+
+        A stale ``ak_bmsc`` cookie in the persistent Edge profile triggers
+        ``net::ERR_HTTP2_PROTOCOL_ERROR`` on some Totaljobs pagination pages
+        while login/auth cookies are unaffected. Never clears other cookies.
+        """
+        if self._context is None:
+            return []
+        domains: set[str] = set()
+        try:
+            cookies = await self._context.cookies([url])
+            for c in cookies or []:
+                if str(c.get("name") or "") == "ak_bmsc" and c.get("domain"):
+                    domains.add(str(c["domain"]))
+        except Exception:  # noqa: BLE001
+            pass
+        host = url_hostname(url)
+        if not domains and host:
+            parts = host.split(".")
+            domains.add(host)
+            if len(parts) >= 2:
+                domains.add("." + ".".join(parts[-2:]))
+        cleared: list[str] = []
+        for domain in sorted(domains):
+            try:
+                await self._context.clear_cookies(name="ak_bmsc", domain=domain)
+                cleared.append(domain)
+            except Exception:  # noqa: BLE001
+                continue
+        return cleared
+
     async def open(self, url: str, headless: bool | None = None,
                    extract: str | None = None, include_snapshot: bool = True,
                    captcha_verified: bool = False) -> dict:
@@ -4192,6 +4254,7 @@ class BrowserSession:
                 except Exception as exc:  # noqa: BLE001
                     if is_transient_navigation_error(exc) and attempts < self._pacing.max_network_retries:
                         attempts += 1
+                        cleared_cookie_domains = await self._clear_stale_akamai_cookie(url)
                         retry_pre = await self._pacing.before_navigation(url)
                         if retry_pre.get("blocked"):
                             return self._challenge_blocked_payload("open", url, retry_pre)
@@ -4203,6 +4266,7 @@ class BrowserSession:
                             attempt=attempts,
                             error=f"{type(exc).__name__}: {str(exc)[:180]}",
                             url=url,
+                            stale_cookie_cleared=bool(cleared_cookie_domains),
                         )
                         continue
                     if is_transient_navigation_error(exc):
@@ -4618,6 +4682,25 @@ class BrowserSession:
                 "extract_cards", page.url,
                 {"challenge": active_challenge, "source": self._pacing.source_key(page.url)},
             )
+        if str(page.url or "").startswith("chrome-error://"):
+            return {
+                "ok": False, "status": "error", "code": "network_error",
+                "action": "extract_cards", "url": page.url,
+                "error": (
+                    "Browser is showing a chrome-error:// network interstitial; no cards "
+                    "were read. Record source status='error' (not blocked/empty) and keep "
+                    "the last successful page's saved findings."
+                ),
+                "cards": [], "total": 0, "total_unfiltered": 0, "returned": 0,
+                "limit": int(limit), "offset": int(offset),
+                "has_more": False, "next_offset": None,
+                "pagination": {
+                    "found": False, "type": None, "next_url": None, "next_text": None,
+                    "disabled": False, "ref": None, "selector": None,
+                    "shadow_path": [], "frame": None,
+                },
+                "next_action": None,
+            }
         limit = max(1, min(int(limit), 100))
         offset = max(0, int(offset))
         raw_cards: list[dict[str, Any]] = []
@@ -5240,11 +5323,19 @@ class BrowserSession:
                 "e => ({tag: e.tagName.toLowerCase(), type: (e.getAttribute('type') || '').toLowerCase(), "
                 "text: String(e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120), "
                 "aria: String(e.getAttribute('aria-label') || '').trim().slice(0, 120), "
-                "value: String(e.value || '').trim().slice(0, 80)})"
+                "value: String(e.value || '').trim().slice(0, 80), "
+                "href: (e.getAttribute('href') || '').trim().slice(0, 500)})"
             )
         except Exception:  # noqa: BLE001
             target_info = {}
         before_url = self._active().url
+        target_url = None
+        if target_info.get("tag") == "a" and target_info.get("href"):
+            try:
+                target_url = urljoin(before_url, str(target_info.get("href")))
+                target_url = resolve_totaljobs_search_url(target_url)
+            except Exception:  # noqa: BLE001
+                target_url = None
         before_confirmation = await self._detect_confirmation()
         before_confirmation_key = (
             json.dumps(before_confirmation, sort_keys=True, default=str)
@@ -5252,7 +5343,80 @@ class BrowserSession:
         )
         self._last_click = _time.monotonic()
         old_page = self._page
-        await el.click(timeout=timeout_ms)
+
+        async def _retry_paced_target() -> tuple[int, dict[str, Any] | None]:
+            # Recover on the SAME tab/session with at most max_network_retries
+            # bounded direct navigations to the link's canonical href (never
+            # reopen a burst or bypass a challenge). A stale ak_bmsc cookie is
+            # cleared before the retry; login/auth cookies are preserved.
+            retries_allowed = max(0, int(self._pacing.max_network_retries))
+            if retries_allowed <= 0:
+                raise BrowserError(
+                    "Transient navigation failure on paced source after 1 attempt(s): "
+                    "automatic network retries are exhausted; record source "
+                    "status='error' (not blocked/challenge) and continue with the "
+                    "direct/original-source fallback."
+                )
+            attempts = 0
+            while attempts < retries_allowed:
+                attempts += 1
+                cleared_domains = await self._clear_stale_akamai_cookie(target_url)
+                retry_pre = await self._pacing.before_navigation(target_url)
+                if retry_pre.get("blocked"):
+                    return attempts, self._challenge_blocked_payload(
+                        "click", target_url, retry_pre,
+                    )
+                self._pacing._record(
+                    "navigation_retry",
+                    source=self._pacing.source_key(target_url),
+                    attempt=attempts,
+                    error="retrying after transient click/navigation error",
+                    url=target_url,
+                    stale_cookie_cleared=bool(cleared_domains),
+                )
+                try:
+                    await page.goto(target_url, wait_until="domcontentloaded")
+                    if str(page.url or "").startswith("chrome-error://"):
+                        raise BrowserError(
+                            "Page landed on chrome-error:// (net::ERR_HTTP2_PROTOCOL_ERROR/network error)"
+                        )
+                    return attempts, None
+                except Exception as exc2:  # noqa: BLE001
+                    transient = (
+                        is_transient_navigation_error(exc2)
+                        or "chrome-error" in str(exc2).lower()
+                    )
+                    if not transient:
+                        raise
+                    if attempts >= retries_allowed:
+                        raise BrowserError(
+                            f"Transient navigation failure on paced source after "
+                            f"{attempts + 1} attempt(s): {type(exc2).__name__}: "
+                            f"{str(exc2)[:260]}. Automatic network retries are exhausted; "
+                            "record source status='error' (not blocked/challenge) and "
+                            "continue with the direct/original-source fallback."
+                        ) from exc2
+            raise BrowserError(
+                "Transient navigation failure on paced source: automatic network "
+                "retries are exhausted; record source status='error' (not "
+                "blocked/challenge) and continue with the direct/original-source fallback."
+            )
+
+        try:
+            await el.click(timeout=timeout_ms)
+        except Exception as exc:  # noqa: BLE001
+            if not (
+                target_url
+                and self._pacing.is_paced_host(before_url)
+                and is_transient_navigation_error(exc)
+            ):
+                raise
+            # A paced link click can hit the same intermittent HTTP/2 protocol
+            # failure as page.goto.
+            net_retries, blocked_payload = await _retry_paced_target()
+            if blocked_payload is not None:
+                return blocked_payload
+            pacing = {**pacing, "network_retries": net_retries}
         if self._page is not None and self._page is not old_page:
             try:
                 await self._page.wait_for_load_state("domcontentloaded", timeout=5000)
@@ -5260,6 +5424,25 @@ class BrowserSession:
                 pass
         await self._settle()
         active = self._active()
+        if str(active.url or "").startswith("chrome-error://"):
+            # Chromium reports a failed main-frame navigation as a chrome-error://
+            # interstitial without throwing from element.click(). Treat it as the
+            # same bounded transient navigation failure, retry canonical href once
+            # on this tab, then report an explicit error instead of empty cards.
+            if target_url and self._pacing.is_paced_host(before_url):
+                net_retries, blocked_payload = await _retry_paced_target()
+                if blocked_payload is not None:
+                    return blocked_payload
+                pacing = {**pacing, "network_retries": net_retries}
+                await self._settle()
+                active = self._active()
+            if str(active.url or "").startswith("chrome-error://"):
+                raise BrowserError(
+                    "Transient navigation failure on paced source: click landed on "
+                    "chrome-error:// (net::ERR_HTTP2_PROTOCOL_ERROR/network error). "
+                    "Automatic network retries are exhausted; record source status='error' "
+                    "(not blocked/challenge) and continue with the direct/original-source fallback."
+                )
         after_state = await self._quick_state()
         # A short bounded poll catches delayed validation/state changes without
         # turning a no-op click into a fixed multi-second wait.

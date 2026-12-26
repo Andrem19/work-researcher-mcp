@@ -60,8 +60,9 @@ _CLOSED_RE = re.compile(
 
 _TRAINING_RE = re.compile(
     r"\b(training course|course fee|pay for (?:your |the )?training|"
-    r"guaranteed job (?:after|upon)|bootcamp|funded training|"
-    r"learn to drive with|paid training programme fee)\b",
+    r"guaranteed job (?:after|upon)|funded training(?:\s+course)?|"
+    r"learn to drive with|paid training programme fee|"
+    r"bootcamp (?:fee|cost|price|payment plan))\b",
     re.I,
 )
 
@@ -183,6 +184,38 @@ def _fresh(iso: str | None, days: int = 14) -> bool:
     return (datetime.now(tz=UTC) - dt) <= timedelta(days=days)
 
 
+def _applicant_with_owner_profile(settings) -> dict[str, Any]:
+    """Merge confirmed owner-profile standing facts over legacy config values.
+
+    The permanent applicant profile is the authoritative source for current
+    confirmations (e.g. available_night_shifts=false, current master's status);
+    config.toml remains the legacy fallback. Only matching-relevant keys are
+    carried into evaluation so no unrelated personal data leaks into scoring.
+    """
+    app = dict(getattr(settings, "applicant", {}) or {})
+    if settings is None:
+        return app
+    try:
+        from . import applicant_profile as profile_mod
+
+        profile = profile_mod.load_profile(settings)
+        if profile.get("exists") and not profile_mod._is_profile_empty(profile):
+            vals, _meta = profile_mod.resolved_values(profile, settings=settings)
+            for key in (
+                "available_night_shifts", "available_weekends", "willing_to_travel",
+                "max_travel_percentage", "willing_to_relocate",
+                "relocation_requires_employer_assistance", "masters_status",
+                "masters_in_progress", "has_masters_degree", "still_in_education",
+                "salary_expectation", "own_vehicle",
+            ):
+                val = vals.get(key)
+                if val not in (None, "", [], {}):
+                    app[key] = val
+    except Exception:  # noqa: BLE001 - profile must not break job evaluation
+        pass
+    return app
+
+
 def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
     extra = {}
     try:
@@ -255,6 +288,11 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
         ))
         if not stated:
             continue
+        if re.search(
+            r"\b(?:bonus|car\s+allowance|allowance|relocation|referral|sign[- ]?on|discount|savings?)\b[^.]{0,20}$",
+            before,
+        ):
+            continue
         lo = lo_raw
         hi = hi_raw
         desc_candidates.append({
@@ -310,6 +348,61 @@ def _extract_salary(job: dict[str, Any], desc: str) -> dict[str, Any]:
                     "message": f"Provider salary currency {currency} conflicts with description currency {chosen['currency']} — re-check the live advert before relying on either figure",
                 }
             # keep provider advertised salary; a description estimate cannot override it
+
+    def _annual_pair(c: dict[str, Any]) -> tuple[float | None, float | None]:
+        lo_a = annualise(c["lo"], c.get("period") or "year")
+        hi_a = annualise(c["hi"], c.get("period") or "year") if c.get("hi") is not None else lo_a
+        return (
+            float(lo_a) if lo_a is not None else None,
+            float(hi_a if hi_a is not None else lo_a) if (hi_a is not None or lo_a is not None) else None,
+        )
+
+    non_est_desc = [c for c in desc_candidates if not c["estimate"]]
+    # Conflicting pay statements inside the same advert (e.g. a range
+    # £30k–£40k and a separate "up to £35k" cap) must be surfaced, not silently
+    # resolved in favour of the higher provider number.
+    if not conflict and len(non_est_desc) >= 2:
+        pairs = [(c, _annual_pair(c)) for c in non_est_desc]
+        caps = [hi for _c, (_lo, hi) in pairs if hi is not None]
+        if caps:
+            cap_span = max(caps) - min(caps)
+            if cap_span > max(1500.0, 0.08 * max(caps)):
+                conflict = {
+                    "kind": "salary_description",
+                    "description_candidates": [
+                        {"lo": c["lo"], "hi": c["hi"], "period": c["period"],
+                         "snippet": c.get("snippet")}
+                        for c in non_est_desc[:4]
+                    ],
+                    "message": (
+                        "Advert description contains conflicting salary figures — "
+                        "re-check the live advert before relying on any pay figure"
+                    ),
+                }
+    # A provider range that contradicts an explicit "up to" cap in the advert
+    # is also a data conflict requiring primary-source verification.
+    if not conflict and source == "advertised" and min_v is not None and non_est_desc:
+        prov_lo, prov_hi = _annual_pair({"lo": min_v, "hi": max_v, "period": period or "year"})
+        if prov_lo is not None and prov_hi is not None:
+            for c in non_est_desc:
+                clo, chi = _annual_pair(c)
+                if clo is None or chi is None:
+                    continue
+                if re.search(r"\b(?:up\s+to|maximum(?:\s+of)?|max\.?|capped\s+at)\b", c.get("snippet") or "", re.I):
+                    if prov_lo <= chi < prov_hi - max(1000.0, 0.05 * prov_hi):
+                        conflict = {
+                            "kind": "salary_description_cap",
+                            "provider_value": {"min": min_v, "max": max_v, "period": period},
+                            "description_candidate": {
+                                "lo": c["lo"], "hi": c["hi"], "period": c["period"],
+                                "snippet": c.get("snippet"),
+                            },
+                            "message": (
+                                "Provider salary range conflicts with an 'up to' figure stated in the "
+                                "advert — re-check the live advert before relying on either figure"
+                            ),
+                        }
+                        break
 
     annual_min = annualise(min_v, period or "year") if min_v is not None else None
     annual_max = annualise(max_v, period or "year") if max_v is not None else None
@@ -657,6 +750,9 @@ _PERMANENT_TRAVEL_RE = re.compile(
     r"\b(?:the\s+)?role\s+is\s+field[\s-]?based\b|"
     r"\bfield[\s-]?based\s+(?:role|position)\b|"
     r"\ba\s+field\s+role\b|"
+    r"\b(?:logging|log)\s+(?:of\s+)?(?:soils?\s+and\s+rocks?|soil|rock)\b|"
+    r"\bin[-\s]?situ\s+(?:testing|tests?)\b|"
+    r"\b(?:planning\s+and\s+)?supervision\s+of\s+ground\s+investigation(?:\s+projects?)?\b|"
     r"\b(?:role\s+)?requires?\s+(?:regular\s+)?(?:nationwide|uk[\s-]?wide|across\s+the\s+uk|throughout\s+the\s+uk)\s+travel\b|"
     r"\b(?:nationwide|uk[\s-]?wide)\s+travel\s+(?:is\s+)?(?:required|essential)\b|"
     r"\btravel\s+(?:across|throughout)\s+(?:the\s+)?uk\b|"
@@ -854,25 +950,21 @@ async def _gate_location(
         home_lat, home_lon = home_geo.get("lat"), home_geo.get("lon")
     job_lat = extra.get("latitude")
     job_lon = extra.get("longitude")
+    geocode_precision = "observed_coordinates" if (job_lat is not None and job_lon is not None) else None
     if job_lat is None or job_lon is None:
-        # Stored straight-line distance from a prior verified geocode may be reused.
-        if extra.get("distance_miles") is not None and extra.get("distance_type") in ("straight_line", "region_estimate"):
-            stored_dist = float(extra["distance_miles"])
-            stored_type = extra.get("distance_type")
-            job_lat = job_lon = None
-        else:
-            stored_dist = stored_type = None
-            loc_text = job.get("location_text") or ""
-            try:
-                from . import geo as geo_mod
+        # Old derived distances in jobs.extra may come from a wrong cache entry
+        # or an outdated region guess; never reuse them to exclude a vacancy.
+        job_lat = job_lon = None
+        loc_text = job.get("location_text") or ""
+        try:
+            from . import geo as geo_mod
 
-                g = await geo_mod.geocode(settings, loc_text, conn) if settings and loc_text else None
-                if isinstance(g, dict):
-                    job_lat, job_lon = g.get("lat"), g.get("lon")
-            except Exception:  # noqa: BLE001
-                pass
-    else:
-        stored_dist = stored_type = None
+            g = await geo_mod.geocode(settings, loc_text, conn) if settings and loc_text else None
+            if isinstance(g, dict):
+                job_lat, job_lon = g.get("lat"), g.get("lon")
+                geocode_precision = g.get("precision") or geocode_precision
+        except Exception:  # noqa: BLE001
+            pass
     geocoded_job = (job_lat is not None and job_lon is not None)
     eval_kwargs = dict(
         job_location=job.get("location_text"),
@@ -885,6 +977,7 @@ async def _gate_location(
         occasional_commute_miles=occasional,
         office_days_per_week=office_days,
         max_office_days_far=max_office_days,
+        geocode_precision=geocode_precision,
     )
     if geocoded_job:
         ev = geo.evaluate_location(
@@ -946,12 +1039,28 @@ async def _gate_location(
         "work_mode": ev.get("work_mode", work_mode),
         "distance_miles": distance,
         "distance_type": dist_type,
+        "straight_line_miles": ev.get("straight_line_miles"),
+        "estimated_journey_miles": ev.get("estimated_journey_miles"),
+        "journey_distance_type": ev.get("journey_distance_type"),
+        "distance_precision": ev.get("distance_precision") or geocode_precision,
         "office_days_per_week": office_days,
         "max_office_days_far": max_office_days,
         "near_commute_miles": near_limit,
         "occasional_commute_miles": occasional,
+        "journey_note": (
+            "straight-line is measured from the resolved UK place; estimated_journey_miles is a "
+            "labelled 1.27x road estimate, not a routing result; gates fail only on straight-line facts"
+        ),
     }
     if work_mode == "hybrid":
+        # Regular hybrid office attendance uses the daily-commute radius to
+        # decide near vs far; the wider max/occasional radius is for rare trips,
+        # not for 2-3 office days every week.
+        hybrid_near_limit = int(
+            constraints.get("daily_commute_miles")
+            or getattr(settings, "daily_commute_miles", None)
+            or near_limit
+        )
         if distance is None:
             return _gate(
                 "location_commute", UNKNOWN,
@@ -959,37 +1068,40 @@ async def _gate_location(
                 source=source_url, checked_at=checked_at, facts=facts,
             )
         if office_days is not None and office_days <= max_office_days:
-            if distance <= near_limit:
-                reason = f"Hybrid role {distance} mi from {home_location}, {office_days} office day(s)/week — within near commute"
+            if distance <= hybrid_near_limit:
+                reason = (f"Hybrid role {distance} mi straight-line from {home_location}, {office_days} office day(s)/week "
+                          f"— within near commute (estimated road ≈{ev.get('estimated_journey_miles')} mi)")
             else:
-                reason = (f"Hybrid role {distance} mi from {home_location}, {office_days} office day(s)/week — "
+                reason = (f"Hybrid role {distance} mi straight-line from {home_location}, {office_days} office day(s)/week — "
                           f"meets accepted ≤{max_office_days} office days for a far commute")
             return _gate("location_commute", MATCH, reason, source=source_url, checked_at=checked_at, facts=facts)
         if office_days is not None and office_days > max_office_days:
-            if distance <= near_limit:
+            if distance <= hybrid_near_limit:
                 return _gate(
                     "location_commute", MATCH,
-                    f"Hybrid role {distance} mi from {home_location} within near commute ({office_days} office days/week)",
+                    f"Hybrid role {distance} mi straight-line from {home_location} within near commute "
+                    f"({office_days} office days/week; estimated road ≈{ev.get('estimated_journey_miles')} mi)",
                     source=source_url, checked_at=checked_at, facts=facts,
                 )
             return _gate(
                 "location_commute", FAIL,
-                f"Hybrid role {distance} mi from {home_location} requires {office_days} office days/week, "
-                f"exceeding the accepted {max_office_days} office days for a far commute",
+                f"Hybrid role {distance} mi straight-line from {home_location} requires {office_days} office days/week, "
+                f"exceeding the accepted {max_office_days} office days for a far commute "
+                f"(estimated road ≈{ev.get('estimated_journey_miles')} mi)",
                 source=source_url, checked_at=checked_at, facts=facts,
             )
         # Office days not stated: hybrid/WFH benefit never proves frequency.
-        if distance <= near_limit:
+        if distance <= hybrid_near_limit:
             return _gate(
                 "location_commute", MATCH,
-                f"Hybrid role {distance} mi from {home_location} within near commute; office days/week not stated "
+                f"Hybrid role {distance} mi straight-line from {home_location} within near commute; office days/week not stated "
                 "(a hybrid label or work-from-home benefit does not prove office frequency)",
                 source=source_url, checked_at=checked_at, facts=facts,
             )
         return _gate(
             "location_commute", UNKNOWN,
-            f"Hybrid role {distance} mi from {home_location}: office days/week not stated — confirm 1-{max_office_days} office days; "
-            "a hybrid label or work-from-home benefit does not prove office frequency",
+            f"Hybrid role {distance} mi straight-line from {home_location}: office days/week not stated — "
+            f"confirm 1-{max_office_days} office days; a hybrid label or work-from-home benefit does not prove office frequency",
             source=source_url, checked_at=checked_at, facts=facts,
         )
     status = ev.get("location_status")
@@ -1790,10 +1902,90 @@ def _opp_factor_text(text: str, m: re.Match[str], limit: int = 150) -> str:
     return re.sub(r"\s+", " ", text[start:end]).strip()[:limit]
 
 
+_DUTY_HEADING_RE = re.compile(
+    r"(?:your\s+key\s+responsibilities(?:\s+will\s+include)?|key\s+responsibilities|"
+    r"\bresponsibilities\b|what\s+you(?:'ll|\s+will)\s+do|what\s+will\s+you\s+do|"
+    r"day[-\s]to[-\s]day(?:\s+(?:look\s+like|duties|responsibilities|work))?|"
+    r"main\s+duties|key\s+duties|\bthe\s+role\s+will\s+involve|role\s+overview|"
+    r"job\s+purpose|accountabilities)\s*[:\-]?",
+    re.I,
+)
+_DUTY_END_RE = re.compile(
+    r"\b(?:requirements?|essential|qualifications?|skills?|about\s+you|do\s+you\s+have|"
+    r"does\s+this\s+sound\s+like\s+you|what\s+we(?:'re|\s+are)\s+looking\s+for|"
+    r"benefits?|what\s+we\s+offer|salary|how\s+to\s+apply|apply\s+now|"
+    r"equal\s+opportunit|about\s+(?:us|the\s+company)|why\s+join)\b",
+    re.I,
+)
+_DUTY_SENT_RE = re.compile(
+    r"\b(?:you(?:'ll|\s+will)|your\s+(?:role|responsibilities|duties|day[-\s]to[-\s]day)|"
+    r"responsible\s+for|day[-\s]to[-\s]day|key\s+responsibilities|"
+    r"will\s+(?:include|involve)|help\s+(?:to\s+)?(?:manage|analyse|analyze|build|maintain|"
+    r"support|prepare|deliver|develop|monitor|track|improve|ensure)|"
+    r"work\s+(?:as\s+part|as\s+a|with|alongside))\b",
+    re.I,
+)
+_REQUIREMENT_SENT_RE = re.compile(
+    r"\b(?:entry\s+requirements?|essential(?:\s+criteria)?|requirements?|qualifications?|"
+    r"you(?:'ll|\s+will)\s+need|must\s+have|do\s+you\s+have|does\s+this\s+sound\s+like\s+you|"
+    r"what\s+we(?:'re|\s+are)\s+looking\s+for|skills\s+required|experience\s+required|"
+    r"benefits?|equal\s+opportunit|salary)\b",
+    re.I,
+)
+
+
+def _duty_evidence_text(desc: str | None) -> str:
+    """Return the advert's day-to-day duties/responsibilities evidence.
+
+    Requirements, company prose and benefits are excluded so incidental tool
+    mentions (e.g. "Power BI is desirable" in a procurement advert) cannot
+    masquerade as the everyday role. Empty means no clear duty section was
+    found; callers then fall back to the full advert text.
+    """
+    if not desc:
+        return ""
+    text = re.sub(r"\s+", " ", str(desc)).strip()
+    parts: list[str] = []
+    for m in _DUTY_HEADING_RE.finditer(text):
+        tail = text[m.end(): m.end() + 1800]
+        end_m = _DUTY_END_RE.search(tail)
+        seg = tail[:end_m.start()] if end_m and end_m.start() > 30 else tail
+        if seg.strip():
+            parts.append(seg.strip()[:1200])
+    for chunk in re.split(r"(?<=[.!?])\s+|\n+|\s*[•·]\s*|\s*;\s*", str(desc)):
+        s = re.sub(r"\s+", " ", chunk).strip()
+        if len(s) < 12:
+            continue
+        if _REQUIREMENT_SENT_RE.search(s):
+            continue
+        if _DUTY_SENT_RE.search(s):
+            parts.append(s[:600])
+    seen: set[str] = set()
+    kept: list[str] = []
+    for p in parts:
+        key = re.sub(r"\W+", " ", p.lower()).strip()[:120]
+        if key and key not in seen:
+            seen.add(key)
+            kept.append(p)
+    return " ".join(kept)[:3600]
+
+
 def _opp_direction_rating(title: str | None, desc: str) -> tuple[int, str, str]:
-    """Confirmed career-direction/transferable-domain signal from the advert."""
-    text = f"{title or ''} {desc or ''}"
-    low = text.lower()
+    """Confirmed career-direction/transferable-domain signal from the advert.
+
+    Uses the advert's everyday duties/responsibilities first: a procurement or
+    commercial-administration role is not a data/engineering direction merely
+    because it mentions IT, numbers or analytical admin duties. Generic
+    training/progression wording is weighted by this domain relevance in the
+    Potential Opportunity calculation.
+    """
+    full_text = f"{title or ''} {desc or ''}"
+    duty = _duty_evidence_text(desc)
+    scope = f"{title or ''} {duty}".strip() if duty else full_text
+    low = scope.lower()
+    title_low = (title or "").lower()
+    duty_mode = bool(duty)
+
     geo_pat = (
         r"\b(?:geolog\w*|geoscience|geophysical|subsurface|geotechnical|seabed|"
         r"ground\s+investigation|soil\s+sampling|earth\s+scienc\w*|petrophysic\w*|"
@@ -1808,11 +2000,62 @@ def _opp_direction_rating(title: str | None, desc: str) -> tuple[int, str, str]:
         r"saas|machine\s+learning|agentic\s+ai|\bai\b|automation|programming|"
         r"developer|devops|aws|azure|python|sql|modern\s+technologies)\b"
     )
+    strong_data_tools = bool(re.search(
+        r"\b(?:sql|python|power\s*bi|tableau|looker|databricks|snowflake|etl|"
+        r"data\s+pipelines?|data\s+warehous(?:e|ing)|databases?|machine\s+learning|"
+        r"data\s+model(?:ling|ling)|data\s+visuali[sz]ation|visuali[sz]ation|"
+        r"dashboards?|sas|spark|query(?:ing)?\s+databases?)\b", low,
+    ))
+    engineering_work = bool(re.search(
+        r"\b(?:data\s+pipelines?|etl|data\s+engineer(?:ing)?|software\s+(?:engineer|developer|development)|"
+        r"\bdeveloper\b|devops|apis?|cloud|machine\s+learning|data\s+warehous(?:e|ing)|"
+        r"data\s+platforms?|build\s+(?:and\s+maintain\s+|reusable\s+)?(?:data\s+)?pipelines?)\b", low,
+    ))
+    analytics_work = bool(re.search(
+        r"\b(?:data\s+(?:analysis|analytics|insights?|quality|reporting|visuali[sz]ation|modelling)|"
+        r"analyse|analyze|analysing|analyzing|insight|kpis?|reports?|reporting|dashboards?|"
+        r"business\s+intelligence|query(?:ing)?\s+databases?)\b", low,
+    ))
+    procurement_title = bool(re.search(
+        r"\b(?:procurement|purchasing|buyer|vendor|contracts?\s+(?:administrator|manager)|"
+        r"supply\s+chain|commercial\s+administrator|category\s+manager)\b", title_low,
+    ))
+    procurement_terms = set(re.findall(
+        r"(?:suppliers?|vendors?|licen[cs]es?|contracts?|procurement|purchasing|"
+        r"purchase\s+orders?|supply\s+chain|tenders?|invoices?|category\s+management|"
+        r"commercial\s+decisions?|technology\s+investments?)", low,
+    ))
+    if (
+        (procurement_title or len(procurement_terms) >= 2)
+        and not strong_data_tools and not engineering_work
+    ):
+        m = re.search(
+            r"\b(?:suppliers?|vendors?|licen[cs]es?|contracts?|procurement|purchasing|"
+            r"commercial\s+decisions?|technology\s+investments?)\b", low,
+        )
+        ev = _opp_factor_text(scope, m) if m else ""
+        return (
+            30, ev,
+            "day-to-day duties: procurement/commercial administration — limited transition to data/engineering",
+        )
+
     geo = _opp_find(geo_pat, low)
     data = _opp_find(data_pat, low)
+    analytics_title = bool(re.search(
+        r"\b(?:insight|analytics?|analyst|business\s+intelligence|\bbi\b|strategy|reporting)\b",
+        title_low,
+    ) and not re.search(
+        r"\b(?:data\s+entry|clerk|assistant|administrator|coordinator)\b", title_low,
+    ))
+    analytics_hit = _opp_find(
+        r"\b(?:data\s+(?:analysis|analytics|insights?|quality|reporting|visuali[sz]ation)|"
+        r"analyse|analyze|analysing|analyzing|insight\s+analyst|business\s+intelligence|"
+        r"kpis?|reports?|reporting|dashboards?)\b", low,
+    )
     if geo and data:
-        return 100, text[max(0, geo.start() - 20): geo.end() + 30].strip()[:120], (
-            "explicit geology/subsoil + data/software domain synergy"
+        return 100, scope[max(0, geo.start() - 20): geo.end() + 30].strip()[:120], (
+            "explicit geology/subsoil + data/software domain synergy in role duties"
+            if duty_mode else "explicit geology/subsoil + data/software domain synergy"
         )
     if geo:
         gm = geo.group(0).lower()
@@ -1821,8 +2064,21 @@ def _opp_direction_rating(title: str | None, desc: str) -> tuple[int, str, str]:
         if re.search(r"offshore|seabed|geotechnical|subsea|rov|survey", gm):
             return 82, gm, "offshore geotechnical/marine career direction"
         return 78, gm, "geoscience career direction"
-    if data:
-        return 80, data.group(0), "data/software career direction"
+    if data or strong_data_tools or (analytics_hit and analytics_title):
+        evidence_m = strong_data_tools and analytics_hit or data or analytics_hit
+        ev = _opp_factor_text(scope, evidence_m) if evidence_m else ""
+        if (strong_data_tools or engineering_work) and analytics_work and not engineering_work:
+            return 84, ev, (
+                "day-to-day duties: hands-on data analysis/BI reporting (SQL/Power BI/dashboards)"
+                if duty_mode else "data analysis/BI reporting career direction"
+            )
+        if strong_data_tools or engineering_work:
+            return 80, ev, "data/software career direction"
+        if analytics_hit and analytics_title:
+            return 72, ev, (
+                "day-to-day duties: data insight/reporting (analysis, KPIs, Excel/CRM)"
+                if duty_mode else "data insight/reporting career direction"
+            )
     field_match = _opp_find(
         r"\b(?:field\s+(?:specialist|engineer|professional|technician)|trainee|graduate|"
         r"engineering\s+technician|technician)\b", low,
@@ -2180,6 +2436,10 @@ def _opportunity_assessment(
             confirmed = min(confirmed, 70.0)
         elif known_weight < 70:
             confirmed = min(confirmed, 82.0)
+        if direction_rating < 50:
+            # Without confirmed pay, a non-target/procurement/admin direction
+            # and generic training perks cannot produce a strong confirmed score.
+            confirmed = min(confirmed, 55.0)
     if pay_known and pay_rating >= 75 and benefit_rating >= 80 and career_rating >= 65:
         # Confirmed strong pay + benefits + development package is worth more
         # than the arithmetic average of its parts; explainable as one factor.
@@ -2194,9 +2454,13 @@ def _opportunity_assessment(
     confirmed = round(max(0.0, min(100.0, confirmed)), 1)
 
     # --- Potential Opportunity ---------------------------------------------
+    # Generic training/progression only compounds career value in a role that
+    # actually points toward the target profession; procurement/admin duties
+    # must not outrank hands-on data roles solely through apprenticeship perks.
+    career_relevance = 0.25 + 0.75 * (direction_rating / 100.0)
     career_direction = min(
         100.0,
-        max(career_rating, 0.85 * direction_rating) + 0.15 * direction_rating,
+        max(career_rating * career_relevance, 0.85 * direction_rating) + 0.15 * direction_rating,
     )
     upside = 0.0
     potential_basis: list[str] = []
@@ -2206,7 +2470,7 @@ def _opportunity_assessment(
             potential_basis.append(
                 "compensation package not published; role/level may support a competitive package — confirm"
             )
-        elif career_direction >= 45:
+        elif career_direction >= 45 and direction_rating >= 50:
             upside += 6.0
             potential_basis.append(
                 "compensation/benefits not published; reasonable package must be confirmed"
@@ -2524,6 +2788,13 @@ async def evaluate_job(
     desc = clean_description(job.get("description"))
     is_full = len(desc) >= _FULL_DESC_MIN and not req_mod.is_stub_or_cookie_text(desc)
     gates: list[dict[str, Any]] = []
+    eval_settings = settings
+    if settings is not None:
+        try:
+            from dataclasses import replace
+            eval_settings = replace(settings, applicant=_applicant_with_owner_profile(settings))
+        except Exception:  # noqa: BLE001
+            eval_settings = settings
 
     # --- recomputed work mode / travel nature / office days / salary --------
     stored_wm = extra.get("work_mode")
@@ -2669,8 +2940,8 @@ async def evaluate_job(
         cv_text=cv_text,
         cv_id=cv_id or "cv",
         cv_filename=cv_filename or "unknown.docx",
-        applicant=(settings.applicant if settings is not None else None),
-        profile_id=str(getattr(settings, "profile_id", None) or "default") if settings is not None else "default",
+        applicant=(eval_settings.applicant if eval_settings is not None else None),
+        profile_id=str(getattr(eval_settings, "profile_id", None) or "default") if eval_settings is not None else "default",
         semantic_assessment=semantic_assessment,
         data_conflicts=data_conflicts,
         include_matrix=include_matrix,
@@ -2833,14 +3104,14 @@ async def evaluate_job(
             or constraints.get("location_policy") or settings is not None
         )
         if loc_constrained:
-            if constraints.get("home_lat") is None and settings is not None:
+            if constraints.get("home_lat") is None and eval_settings is not None:
                 try:
                     from . import geo as geo_mod
-                    home_geo = await geo_mod.home_geo(settings, conn)
+                    home_geo = await geo_mod.home_geo(eval_settings, conn)
                 except Exception:  # noqa: BLE001
                     home_geo = None
             gate = await _gate_location(
-                job, constraints, settings, conn, work_mode, office_days,
+                job, constraints, eval_settings, conn, work_mode, office_days,
                 effective_field_travel, field_gate_status, home_geo, checked_at, source_url,
             )
             gates.append(gate)

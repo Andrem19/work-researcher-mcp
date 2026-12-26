@@ -16,6 +16,7 @@ from typing import Any
 import aiosqlite
 
 from .domain import JobCard
+from .safety import assert_disposable_path
 from .textutils import annualise, is_salary_estimate_text, job_hash, now_iso, parse_dt
 
 SCHEMA = """
@@ -168,7 +169,13 @@ CREATE TABLE IF NOT EXISTS locations (
     lat REAL,
     lon REAL,
     resolved_name TEXT,
-    fetched_at TEXT
+    fetched_at TEXT,
+    admin_district TEXT,
+    admin_county TEXT,
+    region TEXT,
+    country TEXT,
+    precision TEXT,
+    matched_code TEXT
 );
 CREATE TABLE IF NOT EXISTS blocklist (
     kind TEXT NOT NULL,            -- company | keyword
@@ -231,6 +238,12 @@ _MIGRATION_COLUMNS: list[tuple[str, str, str]] = [
     ("applications", "actual_cv_version", "TEXT"),
     ("search_results", "is_new", "INTEGER DEFAULT 0"),
     ("search_results", "novelty", "TEXT"),
+    ("locations", "admin_district", "TEXT"),
+    ("locations", "admin_county", "TEXT"),
+    ("locations", "region", "TEXT"),
+    ("locations", "country", "TEXT"),
+    ("locations", "precision", "TEXT"),
+    ("locations", "matched_code", "TEXT"),
 ]
 
 
@@ -255,10 +268,12 @@ class connect:  # noqa: N801 - async context manager factory
     commits and closes on exit."""
 
     def __init__(self, db_path: Path):
+        assert_disposable_path(db_path, kind="database")
         self._db_path = db_path
         self._conn: aiosqlite.Connection | None = None
 
     async def __aenter__(self) -> aiosqlite.Connection:
+        assert_disposable_path(self._db_path, kind="database")
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(self._db_path)
         self._conn.row_factory = aiosqlite.Row
@@ -311,6 +326,8 @@ _FACT_TTL_DAYS = 14
 _VOLATILE_FACT_KEYS = (
     "work_mode", "office_days_per_week", "expenses_paid",
     "location_status", "location_reason", "distance_miles", "distance_type",
+    "straight_line_miles", "estimated_journey_miles", "journey_distance_type",
+    "distance_precision",
     "posted_by", "posted_by_reason", "posted_by_confidence",
     "requirements_status", "requirements_unmet",
     "vacancy_closed", "closed_checked_at",
@@ -662,10 +679,20 @@ async def get_search_results_for_ids(conn, search_id: str,
     return [by_id[jid] for jid in job_ids if jid in by_id]
 
 
-async def save_response_snapshot(conn, kind: str, payload: dict) -> str:
-    snapshot_id = new_id("snap")
+async def save_response_snapshot(
+    conn, kind: str, payload: dict, snapshot_id: str | None = None,
+) -> str:
+    """Persist a bounded response snapshot.
+
+    Supplying a deterministic ``snapshot_id`` makes capture idempotent: an
+    existing row is updated rather than duplicated (used by page-card capture
+    and crash/retry recovery).
+    """
+    snapshot_id = snapshot_id or new_id("snap")
     await conn.execute(
-        "INSERT INTO response_snapshots (id, kind, payload, created_at) VALUES (?,?,?,?)",
+        """INSERT INTO response_snapshots (id, kind, payload, created_at)
+           VALUES (?,?,?,?)
+           ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, payload=excluded.payload""",
         (snapshot_id, kind, json.dumps(payload, ensure_ascii=False), now_iso()),
     )
     return snapshot_id
@@ -749,6 +776,7 @@ def _categorize_from_context(
         _external_ids_conflict,
         extract_external_identity,
         normalize_company_identity,
+        role_function_conflicts,
         seniority_conflicts,
     )
 
@@ -823,11 +851,21 @@ def _categorize_from_context(
             row_urls = {u for u in (_url_key_local(r.get("job_url")), _url_key_local(r.get("job_apply_url"))) if u}
             row_urls |= alt_urls_by_hash.get(r.get("content_hash"), set())
             if q_url_key in row_urls:
-                if not _companies_conflict(company, r.get("company")) and not _external_ids_conflict(query_id, row_id):
+                if (
+                    not _companies_conflict(company, r.get("company"))
+                    and not _external_ids_conflict(query_id, row_id)
+                    and not seniority_conflicts(title, r.get("job_title"))
+                    and not role_function_conflicts(title, r.get("job_title"))
+                ):
                     row_clean["match_reason"] = "exact_url"
                     confirmed.append(row_clean)
                     matched_app_ids.add(r["id"])
                     continue
+                # A stale/corrupted alternate URL linking a different job function
+                # never transfers a submitted application; keep it for manual review.
+                row_clean["match_reason"] = "same_url_different_function_or_level"
+                possible.append(row_clean)
+                continue
 
         # 2b. Verified prior-application evidence identity (different board row).
         if r["id"] not in matched_app_ids:
@@ -872,10 +910,10 @@ def _categorize_from_context(
             if company and r.get("company"):
                 if _companies_conflict(company, r.get("company")):
                     continue
-                if title_r >= 82 and not seniority_conflicts(title, r.get("job_title")):
+                if title_r >= 82 and not seniority_conflicts(title, r.get("job_title")) and not role_function_conflicts(title, r.get("job_title")):
                     row_clean["match_reason"] = "fuzzy_title_company"
                     possible.append(row_clean)
-            elif title_r >= 88 and not seniority_conflicts(title, r.get("job_title")):
+            elif title_r >= 88 and not seniority_conflicts(title, r.get("job_title")) and not role_function_conflicts(title, r.get("job_title")):
                 row_clean["match_reason"] = "fuzzy_title_only"
                 possible.append(row_clean)
 
@@ -1128,6 +1166,112 @@ async def get_job(conn: aiosqlite.Connection, job_id: str) -> dict | None:
     )
     row = await cur.fetchone()
     return _row_to_dict(row) if row else None
+
+
+async def _job_row_resolved(row: aiosqlite.Row | dict, resolved_by: str) -> dict[str, Any]:
+    d = _row_to_dict(row) if isinstance(row, aiosqlite.Row) else dict(row)
+    d["_resolved_by"] = resolved_by
+    return d
+
+
+async def resolve_job_reference(
+    conn: aiosqlite.Connection,
+    ref: str | None,
+    *,
+    url: str | None = None,
+    source: str | None = None,
+    source_job_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve an internal job_id OR a saved external board ID / canonical URL.
+
+    Returns the job row with ``_resolved_by`` (``job_id``, ``external_id``,
+    ``source_url_id`` or ``canonical_url``).  Ambiguous references return a
+    dict with ``_ambiguous=True`` and candidate ``job_ids`` (never a guess).
+    Unknown references return ``None``.
+    """
+    from .dedup import _url_key
+
+    raw_ref = str(ref or "").strip()
+    if raw_ref:
+        direct = await get_job(conn, raw_ref)
+        if direct:
+            return await _job_row_resolved(direct, "job_id")
+
+    candidates: dict[str, str] = {}
+
+    async def _add_where(sql: str, args: tuple, reason: str) -> None:
+        cur = await conn.execute(sql, args)
+        for r in await cur.fetchall():
+            jid = str(r[0])
+            candidates.setdefault(jid, reason)
+
+    # Exact external/source job ID on jobs.
+    ext_values = [v for v in (raw_ref, str(source_job_id or "").strip()) if v]
+    for val in ext_values:
+        await _add_where(
+            "SELECT id FROM jobs WHERE lower(COALESCE(source_job_id,''))=? ORDER BY last_seen DESC LIMIT 20",
+            (val.lower(),),
+            "external_id",
+        )
+        await _add_where(
+            """SELECT j.id FROM job_source_urls u JOIN jobs j ON j.content_hash=u.content_hash
+               WHERE lower(COALESCE(u.source_job_id,''))=? ORDER BY j.last_seen DESC LIMIT 20""",
+            (val.lower(),),
+            "source_url_id",
+        )
+
+    # Canonical URL identity across primary, apply and stored alternate URLs.
+    url_values = [v for v in (raw_ref if raw_ref.startswith(("http://", "https://")) else None, url) if v]
+    for val in url_values:
+        key = _url_key(val)
+        if not key:
+            continue
+        await _add_where(
+            """SELECT j.id FROM job_source_urls u JOIN jobs j ON j.content_hash=u.content_hash
+               WHERE u.source_url_key=? ORDER BY j.last_seen DESC LIMIT 20""",  # noqa: S608
+            (key,), "canonical_url",
+        )
+        await _add_where(
+            "SELECT id FROM jobs WHERE url=? OR apply_url=? ORDER BY last_seen DESC LIMIT 20",
+            (val, val), "canonical_url",
+        )
+        if not candidates:
+            # Scan a bounded pool for canonicalised legacy URLs (tracking params).
+            pool = await load_pool(conn, window_days=3650, limit=5000)
+            for row in pool:
+                keys = {_url_key(row.get("url")), _url_key(row.get("apply_url"))}
+                for alt in row.get("_alt_sources") or []:
+                    keys.add(_url_key(alt.get("source_url")))
+                if key in keys:
+                    candidates.setdefault(str(row.get("id")), "canonical_url")
+
+    # A source hint can disambiguate two boards that happen to reuse a bare number.
+    if source and len(candidates) > 1:
+        source_l = source.strip().lower()
+        cur = await conn.execute(
+            f"SELECT id, source FROM jobs WHERE id IN ({','.join('?' * len(candidates))})",
+            tuple(candidates),
+        )
+        narrowed = {str(r["id"]) for r in await cur.fetchall()
+                    if str(r["source"] or "").lower() == source_l}
+        if len(narrowed) == 1:
+            candidates = {next(iter(narrowed)): next(iter(candidates.values()))}
+
+    if len(candidates) == 1:
+        jid, reason = next(iter(candidates.items()))
+        row = await get_job(conn, jid)
+        return await _job_row_resolved(row, reason) if row else None
+    if len(candidates) > 1:
+        return {"_ambiguous": True, "job_ids": sorted(candidates), "_resolved_by": "ambiguous"}
+    return None
+
+
+async def get_job_search_ids(conn: aiosqlite.Connection, job_id: str) -> list[str]:
+    cur = await conn.execute(
+        "SELECT search_id FROM search_results WHERE job_id=? ORDER BY search_id",
+        (job_id,),
+    )
+    return [str(r[0]) for r in await cur.fetchall()]
 
 
 async def job_sources(conn: aiosqlite.Connection, content_hash: str) -> list[dict]:

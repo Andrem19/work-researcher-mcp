@@ -218,7 +218,7 @@ async def run_search(
                 duration_ms=0, method="browser", query=query.query,
                 browser_required=True, browser_fallback=fallback,
             )
-        if not hasattr(mod, "fetch"):
+        if not hasattr(mod, "fetch") and not callable(getattr(mod, "fetch_with_meta", None)):
             return name, [], ProviderReport(
                 provider=name, ok=True, status="browser_required", jobs=0,
                 error="browser-only source — search via browser_* tools and submit_job_observations",
@@ -231,14 +231,31 @@ async def run_search(
                 val = settings.secret(name, secret_key)
                 if val:
                     cfg[secret_key] = val
-            jobs = await asyncio.wait_for(
-                mod.fetch(query, cfg), timeout=settings.provider_timeout_s
-            )
+            fetch_meta = getattr(mod, "fetch_with_meta", None)
+            if callable(fetch_meta):
+                jobs, meta = await asyncio.wait_for(
+                    fetch_meta(query, cfg), timeout=settings.provider_timeout_s
+                )
+            else:
+                jobs = await asyncio.wait_for(
+                    mod.fetch(query, cfg), timeout=settings.provider_timeout_s
+                )
+                meta = {}
+            meta = meta if isinstance(meta, dict) else {}
             dur = int((time.monotonic() - start) * 1000)
-            status = "ok" if jobs else "empty"
+            if jobs:
+                status = "partial" if meta.get("partial") else "ok"
+            else:
+                status = "error" if meta.get("partial") else "empty"
             return name, jobs, ProviderReport(
-                provider=name, ok=True, status=status, jobs=len(jobs), duration_ms=dur,
+                provider=name, ok=not (status == "error"), status=status,
+                jobs=len(jobs), duration_ms=dur,
                 method=method, query=query.query, browser_fallback=None,
+                fetched_url=meta.get("fetched_url"),
+                stop_reason=meta.get("stop_reason"),
+                pages_fetched=meta.get("pages_fetched"),
+                agency_filtered=meta.get("agency_filtered"),
+                error=meta.get("stop_detail") if status in ("partial", "error") else None,
             )
         except ProviderSkip as exc:
             dur = int((time.monotonic() - start) * 1000)

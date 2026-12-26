@@ -55,7 +55,7 @@ AGENCY_DESCRIPTION_PHRASES = (
     "our client is seeking", "our client is looking", "our client is hiring",
     "on behalf of our client", "on behalf of a client", "on behalf of one of our",
     "recruiting on behalf", "acting on behalf of",
-    "working with a ", "working with an ", "working in partnership with a",
+    "working in partnership with a",
     "partnered with a ", "partnered with an ",
     "our client, a ", "our client, an ", "our client based",
     "we are recruiting for a", "we are recruiting for an",
@@ -64,6 +64,18 @@ AGENCY_DESCRIPTION_PHRASES = (
     "recruitment agency", "acting as an employment agency",
     "acting as an employment business",
 )
+# "working with an analyst/team" is ordinary direct-employer prose; require a
+# client/employer context before treating it as an agency signal.
+_AGENCY_WORK_WITH_CLIENT_RE = re.compile(
+    r"\bworking\s+with\s+(?:a|an)\b[^.!?]{0,70}?\b(?:client|employer|company|business|organisation|organization|customer)\b",
+    re.I,
+)
+
+
+def _has_agency_description_phrase(desc_l: str) -> bool:
+    return any(p in desc_l for p in AGENCY_DESCRIPTION_PHRASES) or bool(
+        _AGENCY_WORK_WITH_CLIENT_RE.search(desc_l)
+    )
 
 # Domains/orgs that confirm a direct employer ATS posting.
 DIRECT_EMPLOYER_HOSTS = (
@@ -85,6 +97,59 @@ _DIRECT_DESC_RE = re.compile(
     r"direct\s+employer|hiring\s+directly|our\s+own\s+team)\b",
     re.I,
 )
+
+# Public-sector organizations with an in-house centralized recruitment team
+# are direct employers, not commercial recruitment agencies.  The distinction
+# requires explicit public-institution wording in the poster/company name and
+# the absence of commercial intermediary signals in the advert.
+_PUBLIC_INSTITUTION_RE = re.compile(
+    r"\b(?:nhs(?:\s+(?:england|improvement|digital|trust|foundation\s+trust|"
+    r"shared\s+business\s+services|business\s+services\s+authority|blood\s+and\s+transplant))?|"
+    r"national\s+health\s+service|department\s+(?:for|of)\s+[a-z][a-z\s&]{1,45}|"
+    r"ministry\s+of\s+[a-z][a-z\s&]{1,40}|hm\s+revenue\s+(?:and\s+customs|&c)?|"
+    r"hm\s+courts\s+(?:and\s+tribunals\s+)?service|home\s+office|cabinet\s+office|"
+    r"civil\s+service|government|crown\s+prosecution\s+service|government\s+(?:department|agency|body)|"
+    r"(?:city|county|district|borough|parish|metropolitan|unitary)\s+council|"
+    r"[a-z][a-z]+\s+(?:city|county|district|borough|metropolitan|unitary)\s+council|"
+    r"local\s+authority|police(?:\s+(?:service|constabulary|force))?|"
+    r"fire\s+and\s+rescue(?:\s+service)?|university\s+of\s+[a-z\s]+|university|college|"
+    r"housing\s+association|executive\s+agency|non-departmental\s+public\s+body)\b",
+    re.I,
+)
+_CENTRAL_RECRUITMENT_RE = re.compile(
+    r"\b(?:recruitment(?:\s+team|\s+service|\s+services)?|resourcing|talent\s+acquisition|"
+    r"shared\s+services?|people\s+services|hr\s+services?)\b",
+    re.I,
+)
+_COMMERCIAL_INTERMEDIARY_RE = re.compile(
+    r"\b(?:agency|staffing|outsourc(?:e|ing)|consultancy|consulting|partners?|solutions|"
+    r"search\s*(?:&|and)?\s*selection|headhunt(?:ing)?|associates)\b",
+    re.I,
+)
+
+
+def _central_public_recruitment(
+    company_l: str, desc_l: str, url_l: str,
+) -> tuple[str, str, str] | None:
+    if not company_l or not _PUBLIC_INSTITUTION_RE.search(company_l):
+        return None
+    if not _CENTRAL_RECRUITMENT_RE.search(company_l):
+        return None
+    if _COMMERCIAL_INTERMEDIARY_RE.search(company_l):
+        return None
+    if _has_agency_description_phrase(desc_l):
+        return None
+    desc_support = bool(
+        _PUBLIC_INSTITUTION_RE.search(desc_l) or _DIRECT_DESC_RE.search(desc_l)
+        or "direct employer" in desc_l or "equal opportunities" in desc_l
+    )
+    reason = (
+        f"centralized public-sector recruitment team for '{company_l}'"
+        + (" (advert confirms public employer/direct hiring)" if desc_support
+           else " (no commercial intermediary wording in the advert)")
+    )
+    return "employer", reason, "confirmed"
+
 
 # Consultancy/engineering-employer markers (never reject solely for "Consulting").
 _ENG_EMPLOYER_RE = re.compile(
@@ -114,6 +179,10 @@ def classify_detailed(
         if recruiter_l and recruiter_l != company_l:
             return "agency", f"posted by recruiter '{recruiter}'", "confirmed"
 
+    central_public = _central_public_recruitment(company_l, desc_l, url_l)
+    if central_public is not None:
+        return central_public
+
     for w in AGENCY_NAME_WORDS:
         if w in company_l:
             return "agency", f"'{w}' in poster name", "confirmed"
@@ -127,9 +196,13 @@ def classify_detailed(
             pass
         else:
             return "agency", f"known agency name '{tok}'", "confirmed"
-    for p in AGENCY_DESCRIPTION_PHRASES:
-        if p in desc_l:
-            return "agency", f"description says '{p}'", "confirmed"
+    if _has_agency_description_phrase(desc_l):
+        # Return the matched phrase for a useful reason string.
+        phrase = next((p for p in AGENCY_DESCRIPTION_PHRASES if p in desc_l), None)
+        if phrase is None:
+            m = _AGENCY_WORK_WITH_CLIENT_RE.search(desc_l)
+            phrase = m.group(0)[:60] if m else "agency wording"
+        return "agency", f"description says '{phrase}'", "confirmed"
 
     if not company_l:
         return "unknown", "no company name on the card", "unknown"

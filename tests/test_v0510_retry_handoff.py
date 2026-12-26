@@ -158,8 +158,10 @@ async def test_paced_open_does_not_retry_non_network_navigation_error(tmp_path: 
     assert "automatic retry is disabled" in str(exc.value)
 
 
-async def test_indeed_challenge_has_computer_use_handoff_no_retry(tmp_path: Path) -> None:
+async def test_indeed_challenge_has_computer_use_handoff_no_retry(tmp_path: Path, monkeypatch) -> None:
     s = _settings(tmp_path)
+    # Keep this unit test hermetic: do not launch a real native Edge window.
+    monkeypatch.setattr(browser_mod, "find_native_edge_executable", lambda settings=None: None)
     sess = BrowserSession(s)
     page = _FakePage(
         errors=[None, None], status=403, title="Just a moment...",

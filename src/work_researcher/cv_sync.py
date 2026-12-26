@@ -32,6 +32,7 @@ from typing import Any
 import httpx
 
 from .config import Settings
+from .safety import assert_disposable_path
 from .textutils import now_iso
 
 DEFAULT_DOWNLOAD_URL = "https://drive.google.com/uc?export=download&id={file_id}"
@@ -109,6 +110,7 @@ def validate_docx_bytes(data: bytes | None) -> tuple[bool, str | None]:
 
 def _atomic_replace(target: Path, data: bytes) -> None:
     """Write data to a temp file in the target folder, verify, then replace."""
+    assert_disposable_path(target, kind="CV")
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)

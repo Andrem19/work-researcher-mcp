@@ -29,6 +29,8 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+from .safety import assert_disposable_path
+
 PROFILE_FILENAME = "applicant_profile.json"
 SCHEMA_VERSION = 1
 SECTION_NAMES = (
@@ -370,6 +372,7 @@ def _entry_value(entry: Any) -> Any:
 
 def _save_profile(settings: Any, profile: dict[str, Any]) -> Path:
     path = profile_file(settings)
+    assert_disposable_path(path, kind="applicant_profile")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")

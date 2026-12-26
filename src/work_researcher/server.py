@@ -48,6 +48,7 @@ from .domain import JobCard, SearchParams
 from .providers import BROWSER_ONLY_NOTES, run_search
 from .ranking import score_job
 from .evaluation import clean_description
+from .evidence_match import ENGINE_VERSION as MATCH_ENGINE_VERSION
 from .textutils import now_iso
 
 INSTRUCTIONS = (
@@ -85,6 +86,7 @@ INSTRUCTIONS = (
     "pass structured arguments as JSON objects/arrays (never JSON strings). State persists after compaction: reuse search_id / "
     "cv_pinning / coverage / list_stored_jobs; retry a failed operation at most once with a different approach, "
     "then report an honest blocker.\n"
+        "V0.5.13 STABILIZATION (MANDATORY): protect config.toml/data/applicant_profile.json (config guard last-good; never truncate config); every page card read before/at import is durably captured and reconciled (external ID/canonical URL recovers lost internal job_id; unresolved never counted as checked; confirmed duplicate ≠ possible match; never transfer 'submitted' by similar title/company). Candidate Match: owner-confirmed conditions (e.g. night-shift refusal) override general travel/rotation CV; quotes must support the named skill; degree alternatives are evaluated per route and in-progress degrees are not awarded; desirable-section rows stay desirable; DBS used at work is not active-before-application; conflicting salary/expense claims stay unknown. Geography: exact UK postcode → outcode → admin-checked settlement; region-only/ambiguous stays unknown; straight-line distance is separate from labelled road estimate. Totaljobs page 2 must keep query+location+filters and never reread page 1; a bounded transient HTTP/2 retry may clear ONLY stale ak_bmsc cookie (preserve auth cookies), exhausted => status=error. Reed pages past an agency-dominated first page with stop_reason and never weakens the agency filter; public-sector centralized recruitment is distinguished from commercial agencies. Opportunity Value uses day-to-day duties/target-profession transition, so procurement/admin training perks cannot outrank hands-on data work. Interdisciplinary vacancy: keep original search_id pin; run a SEPARATE evaluate_jobs(job_ids=[...], cv_id=<other CV>, assessments from that CV only) WITHOUT search_id and label results per CV; never merge CV evidence or pins. "
         "V0.5.12 LEARNED FORM ANSWERS (MANDATORY): when browser_form returns profile_questions or ask_user/unknown fields, ask the user in ONE message for the missing answers; never invent personal/legal/equal-opportunity/right-to-work/education/experience/salary answers. After the user answers, fill those fields with browser_form(employer=..., job_source=..., fill_values={...}, remember_answers=true) so the MCP fills them and persists each user-confirmed answer to the local candidate profile learned_answers (source=user-confirmed, confirmed_at). Set remember_answers=true ONLY for the user's actual answers to previously unresolved (ask_user/unknown) questions; never for invented values, already-resolved profile facts, file uploads, or employer-specific/consent/reference answers without passing employer. Future identical normalized questions resolve automatically (source=learned-answer) and are not asked again; employer-scoped learned answers are reused only for the same employer; generic/ambiguous labels are skipped. If the user corrects an existing canonical fact, use manage_profiles(action='profile_update', updates={...}, source='user-confirmed'); latest confirmation wins. "
         "V0.5.11 TOTALJOBS & BOUNDED NATIVE-EDGE CAPTCHA (MANDATORY): Totaljobs browser-first search uses canonical localized URL https://www.totaljobs.com/jobs/<query-slug>/in-<place-slug> (MCP normalizes legacy /jobs/<query>-in-<place> and drops radius); browser_extract_cards reads real DOM article[data-at='job-item'] cards (company/location/salary/timeago/snippet, numeric source_job_id, excludes company-logo/facet links and duplicates) and pagination.next_url (?siteId=4&page=2); full JD via fetch_job_description (HTTP 200, [data-at='job-ad-content']); verify search inputs show query+location, otherwise record partial honestly. Paced sources retry ONCE after pacing delay on transient network/protocol/timeout errors (ERR_HTTP2_PROTOCOL_ERROR etc; max_network_retries=1, pacing.network_retries); exhausted -> source status=error (not blocked/challenge); challenge/403/429/Cloudflare/Akamai are NEVER network-retried. Indeed challenge_required -> computer_use_required=true with computer_use{skill:computer-use:computer-use, tool:mcp__node_repl__js, main_agent_only:true, max_attempts:10 (hard cap 1-10), verify_timeout_s:35, native_edge{launched,pid,close_hint,resume_call,...}}. On Windows MCP releases the Playwright profile and opens a NORMAL non-Playwright visible Edge window on the Work Researcher persistent profile and challenged URL. Immediately switch main agent only (never a subagent) to computer-use:computer-use via mcp__node_repl__js, attach to native_edge.pid window, dismiss Restore pages / first-run prompts; never stealth/proxy/fingerprint tricks or third-party CAPTCHA solvers. Bounded loop max 10 consecutive attempts: observe screenshot+AX; real Indeed jobs page visible = success; if Turnstile checkbox 'Verify you are human' is present re-query current elements and click its fresh index (never stale index); if no checkbox reload under computer-use and count next attempt; after each click wait/poll verify_timeout_s (35s) with fresh observations because 'Additional Verification Required' is often transitional and can redirect to jobs after several seconds (do not fail immediately). On success close native Edge GRACEFULLY via native_edge.close_hint/CloseMainWindow (wait process exit so cf_clearance flushes), then call browser_open(url, captcha_verified=true) ONCE to clear the challenge block, reopen the Playwright profile and confirm the real HTTP 200 page; then continue search/extract. If Playwright still challenged resume only remaining attempts; never exceed 10 consecutive. If all 10 fail or native launch is impossible stop, record source status=challenge_required, report manual_review_url/ask user. MCP never auto-retries CAPTCHA. Other challenge sources ask the user. "
     "V0.5.9 GLASSDOOR & CV-LIBRARY (MANDATORY): Glassdoor UK search uses browser_open('https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=<q>&sc.location=<place>') — MCP resolves the UK location to the canonical location SERP URL; browser_extract_cards returns Glassdoor cards with source_page_url (never treat 'Show more' show-more-cta as pagination; it expands the JD pane). Pass source_page_url to submit_job_observations (auto-filled from the active SERP if omitted); NEVER open /job-listing/ directly (Cloudflare 403) — fetch_job_description (ONE Glassdoor job per call) automatically reopens source_page_url with ?jl=<source_job_id> and extracts the full JD from the selected SERP pane (5k+ chars); relative ages like 30d+/17d are accepted. CV-Library uses the direct SEO URL https://www.cv-library.co.uk/<query-slug>-jobs-in-<place-slug>?distance=<radius> (provided in browser fallback; not the generic search-jobs page); extract_cards returns company/location/work_mode/salary/contract/posted/snippet + pagination.next_url (?page_number=2); read all card pages then next_url, save relevant direct-employer cards even when most are agencies, and report partial/empty honestly; fetch_job_description (one job per call) extracts JobView_jobDescription from HTTP 200 detail pages. "
@@ -164,6 +166,26 @@ _REPORT_KEYS = (
     "provider", "source", "status", "method", "ok", "jobs", "new_jobs",
     "reused", "browser_required", "browser_fallback", "error",
 )
+_BOUNDARY_GEO_RE = re.compile(
+    r"(?<![a-z])(?:geo|geolog\w*|geotech\w*|geoscien\w*|ground|subsurface|hydrogeolog\w*|"
+    r"geophysic\w*|environment\w*|mining|quarry|drilling|borehole|soil|rock|"
+    r"site\s+investigation|earth\s+science|renewable\w*)(?![a-z])",
+    re.I,
+)
+_BOUNDARY_IT_RE = re.compile(
+    r"(?<![a-z])(?:data|software|developer|programmer|analyst|analytics|gis|geospatial|"
+    r"automation|python|digital|\bit\b|computer|platform|database|systems?|"
+    r"machine\s+learning|artificial\s+intelligence)(?![a-z])",
+    re.I,
+)
+
+
+def _boundary_role(title: str | None, description: str | None = None) -> bool:
+    """Heuristic for geology/IT boundary roles that deserve explicit review."""
+    text = f"{title or ''} {description or ''}"
+    return bool(_BOUNDARY_GEO_RE.search(text) and _BOUNDARY_IT_RE.search(text))
+
+
 _SHORT_HINTS = [
     "Excerpts are 240-char snippets — use get_job(include_description=true) or fetch_job_description for full JDs",
     "Run browser pass on browser-only/blocked sources and save via submit_job_observations(search_id=...)",
@@ -504,8 +526,16 @@ def _compact_observation_record(
         "status": status,
         "url": _clip_text(row.get("apply_url") or row.get("url") or item.get("url"), 300),
         "rationale": _clip_text("; ".join(parts) or "Stored browser observation", 200),
+        "index": item.get("index"),
         "source": item.get("source") or row.get("source"),
+        "external_id": (
+            item.get("external_id") or item.get("source_job_id")
+            or row.get("source_job_id") or item.get("url")
+        ),
+        "source_job_id": item.get("source_job_id") or row.get("source_job_id"),
     }
+    if rec["external_id"] is not None:
+        rec["external_id"] = _clip_text(rec["external_id"], 180)
     for key in (
         "history_kind", "prior_application", "already_applied", "application_status",
         "match_type", "merge_reason", "conflict_reason", "requirements_status",
@@ -1135,12 +1165,83 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         observation_mode: bool = False,
         cv_id: str | None = None,
         response_policy: dict[str, Any] | None = None,
+        capture_findings: bool = True,
+        finding_context: dict[str, Any] | None = None,
+        input_indices: list[int] | None = None,
+        record_coverage: bool = True,
     ) -> dict[str, Any]:
-        """Unified evaluation + storage pipeline for API, HTML, and browser cards."""
+        """Unified evaluation + storage pipeline for API, HTML, and browser cards.
+
+        Before importing, every unique card from the actually read page is
+        captured as a compact ``page_cards`` snapshot (metadata only, no HTML)
+        and committed, so an interrupted import can be resumed and reconciled.
+        """
+        from . import findings as findings_mod
         from . import geo as geo_mod
         from . import requirements as req_mod
         from . import seller as seller_mod
         from . import training as training_mod
+
+        # Resolve/allocate the search context BEFORE capture so the raw finding
+        # row is linked to the search from its first persisted state.
+        run_id = search_id
+        requested_new_run_id: str | None = None
+        existing_run_before = False
+        old_search_job_ids: set[str] = set()
+        if run_id:
+            cur_run = await conn.execute("SELECT id, stats FROM searches WHERE id=?", (run_id,))
+            run_row = await cur_run.fetchone()
+            if run_row is None:
+                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,63}", str(run_id)):
+                    requested_new_run_id = str(run_id)
+                run_id = None
+            else:
+                existing_run_before = True
+                idcur = await conn.execute(
+                    "SELECT job_id FROM search_results WHERE search_id=?", (run_id,)
+                )
+                old_search_job_ids = {str(r[0]) for r in await idcur.fetchall()}
+        if run_id is None:
+            run_id = requested_new_run_id or db.new_id("sch")
+
+        capture_meta: dict[str, dict[str, Any]] = {}
+        linked_snapshot_ids: list[str] = []
+        if cards and capture_findings:
+            fctx = dict(finding_context or {})
+            method = str(fctx.get("method") or ("manual_import" if observation_mode else "http_connector"))
+            # Preserve the original observation input indexes for API mapping.
+            orig_indices = list(input_indices) if input_indices is not None else list(range(len(cards)))
+            linked_snapshot_ids = await findings_mod.link_import_to_unlinked_snapshots(
+                conn, cards, profile_id=settings.profile_id, search_id=run_id,
+            )
+            # Group by source + page context so each read page is a distinct snapshot.
+            groups: dict[tuple[str, str | None, str | None], list[tuple[int, JobCard]]] = {}
+            for local_i, card in enumerate(cards):
+                orig_i = orig_indices[local_i] if local_i < len(orig_indices) else local_i
+                page_url = (
+                    (card.extra or {}).get("source_page_url")
+                    or fctx.get("page_url")
+                )
+                source_i = (card.source or "").strip().lower()
+                key = (source_i, str(page_url or ""), fctx.get("batch_key"))
+                groups.setdefault(key, []).append((orig_i, card))
+            for (source_i, page_url, _batch), group in groups.items():
+                cap = await findings_mod.capture_indexed_page_cards(
+                    conn, group,
+                    profile_id=settings.profile_id,
+                    method=method,
+                    search_id=run_id,
+                    source=source_i or None,
+                    query=str(fctx.get("query") or params.query or ""),
+                    page_url=page_url or None,
+                    page_offset=fctx.get("page_offset"),
+                    status=str(fctx.get("status") or "captured"),
+                    warnings=list(fctx.get("warnings") or []),
+                )
+                if cap is not None:
+                    capture_meta[cap["snapshot_id"]] = cap
+            # Make raw findings durable even when the import below is interrupted.
+            await conn.commit()
 
         pool = await db_load_pool(conn)
         decisions, res_map, merged = dedup.resolution_map_detailed(cards, pool)
@@ -1250,10 +1351,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         card.title, card.description
                     )
                     lat, lon = card.extra.get("latitude"), card.extra.get("longitude")
+                    precision = "observed_coordinates" if lat is not None else None
                     if lat is None:
                         g = await geo_mod.geocode(settings, card.location_text, conn)
                         if g:
                             lat, lon = g["lat"], g["lon"]
+                            precision = g.get("precision")
                     office_days = geo_mod.extract_office_days(card.description)
                     expenses = geo_mod.has_paid_expenses(card.description)
                     ev = geo_mod.evaluate_location(
@@ -1266,6 +1369,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         salary_source=card.extra.get("salary_source"),
                         office_days_per_week=office_days,
                         expenses_paid=expenses,
+                        geocode_precision=precision,
                         **home_settings,
                     )
                     ev["work_mode_source"] = (
@@ -1278,6 +1382,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         "work_mode_source": None,
                         "distance_miles": None,
                         "distance_type": None,
+                        "straight_line_miles": None,
+                        "estimated_journey_miles": None,
+                        "journey_distance_type": None,
+                        "distance_precision": None,
                         "office_days_per_week": None,
                         "expenses_paid": None,
                         "location_status": "unknown",
@@ -1296,6 +1404,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "work_mode_source": ev.get("work_mode_source"),
                 "distance_miles": ev.get("distance_miles"),
                 "distance_type": ev.get("distance_type"),
+                "straight_line_miles": ev.get("straight_line_miles"),
+                "estimated_journey_miles": ev.get("estimated_journey_miles"),
+                "journey_distance_type": ev.get("journey_distance_type"),
+                "distance_precision": ev.get("distance_precision"),
                 "office_days_per_week": ev.get("office_days_per_week"),
                 "expenses_paid": ev.get("expenses_paid"),
                 "location_status": ev.get("location_status"),
@@ -1326,6 +1438,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             if rep is not None and rep is not card:
                 for k in (
                     "work_mode", "work_mode_source", "distance_miles", "distance_type",
+                    "straight_line_miles", "estimated_journey_miles",
+                    "journey_distance_type", "distance_precision",
                     "office_days_per_week", "expenses_paid",
                     "location_status", "location_reason",
                     "posted_by", "posted_by_reason", "posted_by_confidence",
@@ -1416,6 +1530,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             per_item.append({
                 "index": idx,
                 "source": card.source,
+                "external_id": (
+                    (dec.get("external_identity") or {}).get("external_id")
+                    or card.source_job_id
+                ),
+                "source_job_id": card.source_job_id,
+                "url": card.apply_url or card.url,
                 "job_id": job_id,
                 "status": "new" if novelty == "new" else ("merged" if dec["match_type"] != "new" else novelty),
                 "match_type": dec["match_type"],
@@ -1432,6 +1552,51 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "error": None,
             })
 
+        # Persist the per-card outcome on the raw page capture(s), keyed by
+        # fingerprint and search context.  A crashed/retried import therefore
+        # resumes from terminal outcomes and never needs a second application
+        # or duplicate vacancy row.
+        if capture_meta or linked_snapshot_ids:
+            fp_by_orig: dict[int, str] = {}
+            for meta in capture_meta.values():
+                for orig_i, fp in meta.get("index_map") or []:
+                    fp_by_orig[int(orig_i)] = str(fp)
+            outcomes_by_fp: dict[str, dict[str, Any]] = {}
+            orig_indices_all = (
+                list(input_indices) if input_indices is not None else list(range(len(cards)))
+            )
+            for local_i, item in enumerate(per_item):
+                orig_i = orig_indices_all[local_i] if local_i < len(orig_indices_all) else local_i
+                fp = fp_by_orig.get(int(orig_i))
+                if not fp:
+                    continue
+                job_id_i = item.get("job_id")
+                if not job_id_i:
+                    outcome = "error"
+                elif item.get("skipped_reason"):
+                    outcome = "skipped"
+                elif item.get("already_applied"):
+                    outcome = "previously_applied"
+                else:
+                    outcome = "stored"
+                outcomes_by_fp[fp] = {
+                    "job_id": job_id_i,
+                    "outcome": outcome,
+                    "status": item.get("status"),
+                    "merge_type": item.get("match_type"),
+                    "skip_reason": item.get("skipped_reason"),
+                    "conflict_reason": item.get("conflict_reason"),
+                    "already_applied": bool(item.get("already_applied")),
+                    "url": item.get("url"),
+                    "rationale": (
+                        f"{outcome}" + (f": {item.get('skip_reason')}" if item.get("skipped_reason") else "")
+                    ),
+                }
+            if outcomes_by_fp:
+                await findings_mod.apply_outcomes_to_search_snapshots(
+                    conn, run_id, outcomes_by_fp,
+                )
+
         # Update provider report new_jobs counts
         if source_reports:
             for r in source_reports:
@@ -1440,27 +1605,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         # Create or merge into existing search_id run
         cv_fp = await _cv_fingerprint(conn)
         cache_sig = _cache_signature(params, settings.profile_id, cv_fp)
-        run_id = search_id
-        old_search_job_ids: set[str] = set()
-        existing_run_before = False
-        requested_new_run_id: str | None = None
-        if run_id:
-            cur = await conn.execute("SELECT id, stats FROM searches WHERE id=?", (run_id,))
-            srow = await cur.fetchone()
-            if srow is None:
-                # v0.5.6: an explicitly supplied NEW search_id is persisted as-is
-                # (deterministic context); only syntactically invalid IDs fall back.
-                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,63}", str(run_id)):
-                    requested_new_run_id = str(run_id)
-                run_id = None
-            else:
-                existing_run_before = True
-                idcur = await conn.execute(
-                    "SELECT job_id FROM search_results WHERE search_id=?", (run_id,)
-                )
-                old_search_job_ids = {str(r[0]) for r in await idcur.fetchall()}
-        if run_id is None:
-            run_id = requested_new_run_id or db.new_id("sch")
+        if not existing_run_before:
             stats = {
                 "providers": {r["provider"]: r for r in (source_reports or [])},
                 "coverage": [{
@@ -1495,15 +1640,16 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             cur = await conn.execute("SELECT stats FROM searches WHERE id=?", (run_id,))
             old_stats = json.loads((await cur.fetchone())["stats"] or "{}")
             cov = list(old_stats.get("coverage") or [])
-            cov.append({
-                "query": params.query,
-                "source_type": "browser_observation" if observation_mode else "http",
-                "method": "browser" if observation_mode else "http",
-                "at": now_iso(),
-                "cards": len(cards),
-                "new_jobs": sum(new_by_provider.values()),
-                "reports": source_reports or [],
-            })
+            if record_coverage:
+                cov.append({
+                    "query": params.query,
+                    "source_type": "browser_observation" if observation_mode else "http",
+                    "method": "browser" if observation_mode else "http",
+                    "at": now_iso(),
+                    "cards": len(cards),
+                    "new_jobs": sum(new_by_provider.values()),
+                    "reports": source_reports or [],
+                })
             old_stats["coverage"] = cov
             old_stats["duplicates_merged"] = int(old_stats.get("duplicates_merged") or 0) + merged
             old_stats["blocked_skipped"] = int(old_stats.get("blocked_skipped") or 0) + blocked_skipped
@@ -1557,7 +1703,207 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "new_to_search_ids": new_to_search_ids,
             "existing_run": existing_run_before,
             "per_item": per_item,
+            "finding_captures": [
+                {
+                    "snapshot_id": meta.get("snapshot_id"),
+                    "captured": meta.get("captured"),
+                    "duplicates_collapsed": meta.get("duplicates_collapsed"),
+                }
+                for meta in capture_meta.values()
+            ],
+            "linked_snapshot_ids": linked_snapshot_ids,
         }
+
+    async def _capture_browser_page_cards(
+        payload: dict[str, Any] | None,
+        *,
+        method: str,
+        search_id: str | None = None,
+        cards: list[dict[str, Any]] | None = None,
+        page_url: str | None = None,
+        page_offset: int | None = None,
+        status: str | None = None,
+        reason: str | None = None,
+        allow_empty: bool = True,
+    ) -> dict[str, Any] | None:
+        """Persist every card from a browser page using the existing snapshot store."""
+        from . import findings as fm
+
+        effective = dict(payload or {})
+        card_list = cards if cards is not None else list(effective.get("cards") or [])
+        url = page_url or effective.get("url") or effective.get("page_url")
+        ok = effective.get("ok", True)
+        page_status = status or effective.get("status") or ("ok" if ok else "error")
+        warnings = [str(w) for w in (effective.get("warnings") or [])[:5]]
+        try:
+            async with db.connect(settings.db_path) as conn:
+                query = None
+                if search_id:
+                    curq = await conn.execute("SELECT query FROM searches WHERE id=?", (search_id,))
+                    qrow = await curq.fetchone()
+                    if qrow:
+                        query = qrow["query"]
+                cap = await fm.capture_page_cards(
+                    conn, card_list,
+                    profile_id=settings.profile_id,
+                    method=method,
+                    search_id=search_id,
+                    query=query,
+                    page_url=str(url) if url else None,
+                    page_offset=page_offset if page_offset is not None else effective.get("offset"),
+                    status=str(page_status),
+                    warnings=warnings,
+                    allow_empty=allow_empty,
+                )
+                bad_status = str(page_status).lower() not in ("ok", "empty", "partial")
+                if not ok or bad_status:
+                    await fm.record_page_issue(
+                        conn,
+                        profile_id=settings.profile_id,
+                        search_id=search_id,
+                        source=effective.get("source") or (
+                            next((c.get("source") for c in card_list if c.get("source")), None)
+                        ),
+                        page_url=str(url) if url else None,
+                        status=str(page_status),
+                        reason=reason or effective.get("error") or effective.get("next_action"),
+                        method=method,
+                    )
+                await conn.commit()
+                return cap
+        except Exception as exc:  # noqa: BLE001 - capture must never break extraction
+            logger.warning("Page-card capture failed (%s): %s", method, str(exc)[:200])
+            return None
+
+    async def _reconcile_captured_findings(conn, search_id: str) -> dict[str, Any]:
+        """Recover cards captured from read pages but absent from import input.
+
+        Runs before final completion checks and after browser imports.  A card
+        that already maps to a stored job is linked to this search (so a
+        cross-direction role gets search refs for both tracks); an unknown card
+        is imported through the unified pipeline as metadata-only preliminary
+        evidence (not a final evaluation).  Ambiguous/malformed cards stay
+        explicitly unresolved with their link and reason.
+        """
+        from . import findings as fm
+
+        cur = await conn.execute("SELECT params, stats FROM searches WHERE id=?", (search_id,))
+        srow = await cur.fetchone()
+        if not srow:
+            return {"search_id": search_id, "status": "unknown_search", "recovered": 0}
+        try:
+            sp = json.loads(srow["params"] or "{}") or {}
+        except (TypeError, ValueError):
+            sp = {}
+        allowed_params = {
+            k: v for k, v in sp.items()
+            if k in SearchParams.model_fields
+        }
+        try:
+            sp["query"] = sp.get("query") or "captured findings"
+            params = SearchParams(**allowed_params)
+        except Exception:  # noqa: BLE001
+            params = SearchParams(query=sp.get("query") or "captured findings")
+        pin_cv = (sp.get("cv_id") or None)
+        summary: dict[str, Any] = {
+            "search_id": search_id,
+            "status": "ok",
+            "snapshots": 0,
+            "recovered_cards": 0,
+            "recovered_job_ids": [],
+            "unresolved_cards": [],
+            "linked_existing_job_ids": [],
+            "recovered": 0,
+        }
+        snapshots = await fm.list_search_snapshots(conn, search_id)
+        summary["snapshots"] = len(snapshots)
+        for snap in snapshots:
+            payload = snap.get("payload") or {}
+            pending_entries = [
+                e for e in (payload.get("cards") or [])
+                if isinstance(e, dict) and fm.entry_pending_for_search(e, search_id)
+            ]
+            if not pending_entries:
+                continue
+            cards: list[JobCard] = []
+            card_entries: list[dict[str, Any]] = []
+            unresolved_by_fp: dict[str, dict[str, Any]] = {}
+            for entry in pending_entries:
+                fp = fm.fingerprint_by_lookup(entry)
+                card = fm.snapshot_to_card(entry)
+                if card is None:
+                    unresolved_by_fp[fp] = {
+                        "outcome": "unresolved",
+                        "reason": "captured card has no usable title or URL",
+                        "url": entry.get("url"),
+                        "title": entry.get("title"),
+                    }
+                    summary["unresolved_cards"].append({
+                        "snapshot_id": snap["id"],
+                        "title": entry.get("title"),
+                        "url": entry.get("url"),
+                        "external_id": entry.get("external_id"),
+                        "reason": "missing_title_or_url",
+                    })
+                    continue
+                cards.append(card)
+                card_entries.append(entry)
+            outcomes_by_fp: dict[str, dict[str, Any]] = dict(unresolved_by_fp)
+            if cards:
+                ev = await _evaluate_and_store_cards(
+                    conn,
+                    cards,
+                    params=params,
+                    search_id=search_id,
+                    observation_mode=True,
+                    cv_id=pin_cv,
+                    response_policy=payload.get("response_policy"),
+                    capture_findings=False,
+                    record_coverage=False,
+                )
+                for entry, item in zip(card_entries, ev.get("per_item") or [], strict=False):
+                    fp = fm.fingerprint_by_lookup(entry)
+                    jid = item.get("job_id")
+                    if jid:
+                        outcomes_by_fp[fp] = {
+                            "job_id": jid,
+                            "outcome": (
+                                "previously_applied" if item.get("already_applied")
+                                else "stored"
+                            ),
+                            "status": item.get("status"),
+                            "merge_type": item.get("match_type"),
+                            "conflict_reason": item.get("conflict_reason"),
+                            "already_applied": bool(item.get("already_applied")),
+                            "url": item.get("url") or entry.get("url"),
+                            "rationale": "recovered from captured page card",
+                        }
+                        if jid not in summary["recovered_job_ids"]:
+                            summary["recovered_job_ids"].append(jid)
+                        summary["recovered_cards"] += 1
+                        summary["recovered"] += 1
+                    else:
+                        outcomes_by_fp[fp] = {
+                            "outcome": "unresolved",
+                            "reason": item.get("error") or "import produced no job_id",
+                            "url": entry.get("url"),
+                            "title": entry.get("title"),
+                        }
+                        summary["unresolved_cards"].append({
+                            "snapshot_id": snap["id"],
+                            "title": entry.get("title"),
+                            "url": entry.get("url"),
+                            "external_id": entry.get("external_id"),
+                            "reason": "import_failed",
+                        })
+            if outcomes_by_fp:
+                await fm.apply_outcomes(
+                    conn, snap["id"], outcomes_by_fp, search_id=search_id,
+                )
+        summary["recovered_job_ids"] = summary["recovered_job_ids"][:200]
+        summary["unresolved_count"] = len(summary["unresolved_cards"])
+        summary["unresolved_cards"] = summary["unresolved_cards"][:50]
+        return summary
 
     async def db_load_pool(conn):
         return await dedup.load_pool(conn)
@@ -1831,6 +2177,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "willing_to_relocate": settings.applicant.get("willing_to_relocate"),
             },
             "applicant_configured": bool(settings.applicant.get("full_name")),
+            "config_guard": getattr(settings, "config_guard", {}) or {},
             "workflow_next_step": (
                 "1) list_cvs() & read matching CV via list_cvs(cv_id=..., include_text=true); "
                 "2) pin cv_id/role_domain on the first search_jobs and every NEW browser context; "
@@ -1923,7 +2270,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 source_reports=report_dicts,
                 observation_mode=False,
                 response_policy=response_policy,
+                finding_context={
+                    "method": "http_connector",
+                    "query": params.query,
+                },
             )
+            await _reconcile_captured_findings(conn, ev_summary["search_id"])
             await conn.commit()
 
         delta_ids: list[str] | None = None
@@ -2171,9 +2523,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "next_action": "call list_cvs() and use one of the two active canonical CVs",
             })
             return base
+        from . import evaluation as eval_mod
+
+        applicant = eval_mod._applicant_with_owner_profile(settings)
         cv_text = cv_doc.get("full_text") or ""
         profile = ev_mod.build_competence_profile(
-            settings.applicant,
+            applicant,
             {"id": cv_doc.get("id"), "filename": cv_doc.get("filename")},
             cv_text,
             profile_id=settings.profile_id,
@@ -2239,17 +2594,18 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             scoring = payload.get("scoring") or {}
             mstatus = scoring.get("match_status") or payload.get("match_status")
             matrix_rows = list(payload.get("rows") or []) + list(payload.get("conditions") or [])
+            # insufficient_evidence is counted even when a partial matrix exists
+            # (e.g. NuEPOS): a non-empty rows array must never mask it.
+            if mstatus == "insufficient_evidence" and (
+                scoring.get("insufficient_reasons")
+                or scoring.get("missing_information")
+                or payload.get("desc_info")
+                or not matrix_rows
+            ):
+                evaluated_current += 1
+                insufficient_evidence.append(jid)
+                continue
             if not matrix_rows:
-                # An objectively unavailable/short JD is a VALID evaluated result when
-                # insufficient_evidence + reasons were persisted; never block forever.
-                if mstatus == "insufficient_evidence" and (
-                    scoring.get("insufficient_reasons")
-                    or scoring.get("missing_information")
-                    or payload.get("desc_info")
-                ):
-                    evaluated_current += 1
-                    insufficient_evidence.append(jid)
-                    continue
                 missing_evidence.append(jid)
                 continue
             evaluated_current += 1
@@ -2265,6 +2621,298 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "missing_evidence_job_ids": missing_evidence[:20],
             "already_applied_jobs": len(applied & set(target_ids)),
             "scope_jobs": len(target_ids),
+        })
+
+        # ---- Search-wide coverage vs focus completeness (v0.5.13) ----------
+        # Preserve completion_check's focus contract, but never let a 7-job
+        # shortlist read as "all 237 checked" or hide raw page findings that
+        # never reached search_results. Every actually captured card is
+        # reconciled against stored jobs/evaluations/applications with counts.
+        from . import findings as findings_mod
+
+        async def _chunk_rows(sql_prefix: str, ids: list[str], suffix: str = "") -> list[dict[str, Any]]:
+            rows_out: list[dict[str, Any]] = []
+            for start in range(0, len(ids), 350):
+                part = ids[start:start + 350]
+                if not part:
+                    continue
+                marks = ",".join("?" * len(part))
+                cur_c = await conn.execute(
+                    f"{sql_prefix} ({marks}){suffix}", part,  # noqa: S608
+                )
+                rows_out.extend(dict(r) for r in await cur_c.fetchall())
+            return rows_out
+
+        stored_meta: dict[str, dict[str, Any]] = {}
+        for r in await _chunk_rows(
+            "SELECT id,title,company,location_text,url,source,source_job_id,"
+            "COALESCE(description,'') AS description FROM jobs WHERE id IN",
+            stored_ids,
+        ):
+            stored_meta[str(r["id"])] = r
+        all_evals_by_job: dict[str, list[dict[str, Any]]] = {}
+        for r in await _chunk_rows(
+            "SELECT job_id,desc_sha256,cv_sha256,profile_version,engine_version,payload "
+            "FROM match_evaluations WHERE job_id IN",
+            stored_ids, " ORDER BY updated_at DESC",
+        ):
+            all_evals_by_job.setdefault(str(r["job_id"]), []).append(r)
+        all_applied_ids: set[str] = set()
+        for r in await _chunk_rows(
+            "SELECT job_id,status FROM applications WHERE job_id IN", stored_ids,
+        ):
+            if str(r["status"] or "").lower() not in ("withdrawn", "rejected", "closed"):
+                all_applied_ids.add(str(r["job_id"]))
+
+        search_eval_ids: set[str] = set()
+        search_insufficient_ids: set[str] = set()
+        search_missing_ids: set[str] = set()
+        search_unreviewed_ids: list[str] = []
+        for jid in stored_ids:
+            if jid in all_applied_ids:
+                continue
+            meta = stored_meta.get(jid)
+            if not meta:
+                search_unreviewed_ids.append(jid)
+                continue
+            desc_all = meta.get("description") or ""
+            clean_all = clean_description(desc_all)
+            sha_all = ev_mod._sha(ev_mod.norm_text(clean_all))
+            raw_sha_all = ev_mod._sha(ev_mod.norm_text(desc_all))
+            current_row = None
+            for er in all_evals_by_job.get(jid) or []:
+                if (
+                    er.get("desc_sha256") in (sha_all, raw_sha_all)
+                    and er.get("cv_sha256") == cv_sha
+                    and str(er.get("profile_version") or "") == pv
+                    and er.get("engine_version") == ev_mod.ENGINE_VERSION
+                ):
+                    current_row = er
+                    break
+            if current_row is None:
+                search_unreviewed_ids.append(jid)
+                continue
+            try:
+                cur_payload = json.loads(current_row.get("payload") or "{}")
+            except (TypeError, ValueError):
+                cur_payload = {}
+            cur_scoring = cur_payload.get("scoring") or {}
+            cur_mstatus = cur_scoring.get("match_status") or cur_payload.get("match_status")
+            cur_rows = list(cur_payload.get("rows") or []) + list(cur_payload.get("conditions") or [])
+            if cur_mstatus == "insufficient_evidence" and (
+                cur_scoring.get("insufficient_reasons")
+                or cur_scoring.get("missing_information")
+                or cur_payload.get("desc_info")
+                or not cur_rows
+            ):
+                search_eval_ids.add(jid)
+                search_insufficient_ids.add(jid)
+            elif not cur_rows:
+                search_missing_ids.add(jid)
+                search_unreviewed_ids.append(jid)
+            else:
+                search_eval_ids.add(jid)
+
+        snaps = await findings_mod.list_search_snapshots(conn, search_id)
+        page_issues = await findings_mod.list_page_issues(conn, search_id)
+        raw_cards: dict[str, dict[str, Any]] = {}
+        duplicate_links_collapsed = 0
+        for snap in snaps:
+            spayload = snap.get("payload") or {}
+            duplicate_links_collapsed += int(spayload.get("duplicate_links_collapsed") or 0)
+            for entry in spayload.get("cards") or []:
+                if not isinstance(entry, dict):
+                    continue
+                fp = findings_mod.fingerprint_by_lookup(entry)
+                item = raw_cards.get(fp)
+                if item is None:
+                    item = {
+                        "fingerprint": fp,
+                        "title": entry.get("title"),
+                        "company": entry.get("company"),
+                        "url": entry.get("url") or entry.get("apply_url"),
+                        "external_id": entry.get("external_id") or entry.get("source_job_id"),
+                        "outcomes": {},
+                    }
+                    raw_cards[fp] = item
+                item["outcomes"].update(entry.get("outcomes") or {})
+        raw_counts = {
+            "evaluated": 0, "stored_preliminary": 0, "skipped": 0,
+            "previously_applied": 0, "unresolved": 0, "pending": 0,
+        }
+        raw_pending: list[dict[str, Any]] = []
+        raw_unresolved: list[dict[str, Any]] = []
+        promising_boundary: dict[str, dict[str, Any]] = {}
+        for card in raw_cards.values():
+            out = (card.get("outcomes") or {}).get(search_id)
+            if not isinstance(out, dict):
+                out = {}
+            outcome = str(out.get("outcome") or "").strip().lower()
+            jid = str(out.get("job_id") or "")
+            ref = {
+                "job_id": jid or None,
+                "title": card.get("title"),
+                "company": card.get("company"),
+                "url": card.get("url"),
+                "external_id": card.get("external_id"),
+            }
+            if not outcome:
+                raw_counts["pending"] += 1
+                raw_pending.append({**ref, "reason": "captured but not imported/evaluated"})
+            elif outcome in ("stored", "linked_existing"):
+                if jid and jid in search_eval_ids:
+                    raw_counts["evaluated"] += 1
+                elif jid and jid in all_applied_ids:
+                    raw_counts["previously_applied"] += 1
+                else:
+                    raw_counts["stored_preliminary"] += 1
+            elif outcome == "previously_applied":
+                raw_counts["previously_applied"] += 1
+            elif outcome == "skipped":
+                if out.get("skip_reason"):
+                    raw_counts["skipped"] += 1
+                else:
+                    raw_counts["unresolved"] += 1
+                    raw_unresolved.append({**ref, "reason": "skipped without an explicit reason"})
+            else:
+                raw_counts["unresolved"] += 1
+                raw_unresolved.append({
+                    **ref,
+                    "reason": out.get("reason") or out.get("rationale") or "unresolved import",
+                })
+            if _boundary_role(card.get("title")):
+                if outcome in ("", "error", "unresolved") or (
+                    outcome == "skipped" and out.get("skip_reason") in ("query_mismatch", "requirements_gap", None, "")
+                ):
+                    key = jid or card.get("url") or card.get("fingerprint")
+                    promising_boundary.setdefault(str(key), {
+                        **ref,
+                        "reason": (
+                            f"boundary role with {outcome or 'pending'}"
+                            + (f" ({out.get('skip_reason')})" if out.get("skip_reason") else "")
+                        ),
+                    })
+            if jid and outcome in ("stored", "linked_existing") and jid not in search_eval_ids and jid not in all_applied_ids:
+                meta = stored_meta.get(jid) or {}
+                if _boundary_role(meta.get("title") or card.get("title"), meta.get("description")):
+                    promising_boundary.setdefault(jid, {
+                        **ref,
+                        "reason": "boundary role saved to search but no current evaluation",
+                    })
+        for jid in search_unreviewed_ids:
+            meta = stored_meta.get(jid) or {}
+            if _boundary_role(meta.get("title"), meta.get("description")):
+                promising_boundary.setdefault(jid, {
+                    "job_id": jid,
+                    "title": meta.get("title"),
+                    "company": meta.get("company"),
+                    "url": meta.get("url"),
+                    "source": meta.get("source"),
+                    "external_id": meta.get("source_job_id"),
+                    "reason": "boundary role stored but not currently evaluated",
+                })
+
+        unavailable_pages: list[dict[str, Any]] = [
+            {
+                "source": x.get("source"), "page_url": x.get("page_url"),
+                "status": x.get("status"), "reason": x.get("reason"),
+                "method": x.get("method"),
+            }
+            for x in page_issues
+        ]
+        for src, rep_item in (ss.get("providers") or {}).items():
+            if not isinstance(rep_item, dict):
+                continue
+            st = str(rep_item.get("status") or "").lower()
+            if st and st not in ("ok", "empty", "skipped_by_domain", "not_configured"):
+                unavailable_pages.append({
+                    "source": src, "status": st,
+                    "reason": rep_item.get("error") or rep_item.get("browser_fallback"),
+                    "method": rep_item.get("method"),
+                })
+
+        raw_capture_available = bool(snaps)
+        raw_pending_count = len(raw_pending)
+        raw_unresolved_count = len(raw_unresolved)
+        all_findings_accounted = bool(
+            raw_capture_available and raw_pending_count == 0 and raw_unresolved_count == 0
+        )
+        focus_scope = bool(focus_job_ids)
+        scope_all_covered = set(stored_ids) <= set(target_ids) and not focus_scope
+        search_coverage_complete = bool(
+            scope_all_covered
+            and not search_unreviewed_ids
+            and not search_missing_ids
+        )
+        zero_loss_proven = bool(
+            all_findings_accounted
+            and search_coverage_complete
+            and not unavailable_pages
+            and len(search_insufficient_ids) == 0
+        )
+        if raw_pending_count or raw_unresolved_count:
+            coverage_status = "needs_reconciliation"
+        elif not raw_capture_available:
+            coverage_status = "unknown_no_raw_capture"
+        elif not zero_loss_proven:
+            coverage_status = "partial"
+        else:
+            coverage_status = "complete"
+        promising_list = list(promising_boundary.values())[:20]
+        coverage_block = {
+            "scope": "focus_job_ids" if focus_scope else "all_search_jobs",
+            "focus_total": len(target_ids),
+            "stored_jobs": len(stored_ids),
+            "search_evaluated_current": len(search_eval_ids),
+            "search_insufficient_evidence_total": len(search_insufficient_ids),
+            "search_missing_evidence_total": len(search_missing_ids),
+            "unreviewed_stored_total": len(search_unreviewed_ids),
+            "unreviewed_sample_job_ids": search_unreviewed_ids[:20],
+            "raw_capture_available": raw_capture_available,
+            "raw_snapshots": len(snaps),
+            "raw_cards_total": len(raw_cards),
+            "raw_duplicate_links_collapsed": duplicate_links_collapsed,
+            "raw_decision_counts": raw_counts,
+            "raw_findings_pending": raw_pending_count,
+            "raw_findings_unresolved": raw_unresolved_count,
+            "raw_pending_sample": raw_pending[:20],
+            "raw_unresolved_sample": raw_unresolved[:20],
+            "all_findings_accounted": all_findings_accounted,
+            "search_coverage_complete": search_coverage_complete,
+            "zero_loss_proven": zero_loss_proven,
+            "loss_check_scope": (
+                "raw page captures reconciled" if raw_capture_available
+                else "unknown — no raw page captures saved for this search"
+            ),
+            "promising_boundary_unverified_count": len(promising_boundary),
+            "promising_boundary_unverified": promising_list,
+            "unavailable_pages_count": len(unavailable_pages),
+            "unavailable_pages": unavailable_pages[:20],
+            "coverage_status": coverage_status,
+            "note": (
+                "completion_check status describes the requested focus_job_ids only; "
+                "research_coverage reports the full search scope and raw page-card coverage. "
+                "A focus shortlist does not imply every stored or captured vacancy was evaluated."
+            ),
+        }
+        base.update({
+            "search_stored_jobs": len(stored_ids),
+            "search_evaluated_current": len(search_eval_ids),
+            "unreviewed_stored_total": len(search_unreviewed_ids),
+            "raw_cards_total": len(raw_cards),
+            "raw_capture_available": raw_capture_available,
+            "raw_findings_pending": raw_pending_count,
+            "raw_findings_unresolved": raw_unresolved_count,
+            "all_findings_accounted": all_findings_accounted,
+            "coverage_status": coverage_status,
+            "coverage_complete": zero_loss_proven,
+            "zero_loss_proven": zero_loss_proven,
+            "loss_check_scope": coverage_block["loss_check_scope"],
+            "promising_boundary_unverified_count": len(promising_boundary),
+            "promising_boundary_unverified": promising_list,
+            "unavailable_pages_count": len(unavailable_pages),
+            "unavailable_pages": unavailable_pages[:20],
+            "research_coverage": coverage_block,
         })
         if unevaluated or stale or missing_evidence:
             need = (unevaluated + stale + missing_evidence)[:10]
@@ -2284,6 +2932,24 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             })
         else:
             base.update({"status": "complete", "next_action": None})
+        if raw_pending_count or raw_unresolved_count:
+            reconcile_action = (
+                "Raw page findings remain pending/unresolved for this search. Re-import the captured "
+                "cards with submit_job_observations/search_id or retry unresolved external IDs/URLs "
+                "before claiming complete coverage; see research_coverage.raw_pending_sample and "
+                "raw_unresolved_sample."
+            )
+            if base.get("status") == "complete":
+                base.update({
+                    "status": "needs_reconciliation",
+                    "next_action": reconcile_action,
+                    "note": (
+                        "The focus shortlist is evaluated, but captured raw findings are not all "
+                        "accounted for; completion requires explicit decisions for every captured card."
+                    ),
+                })
+            else:
+                base["coverage_next_action"] = reconcile_action
         return base
 
     async def _page_results(
@@ -3064,9 +3730,31 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         async with db.connect(settings.db_path) as conn:
             for jid in job_ids[:max_jobs]:
                 job = await db.get_job(conn, jid)
+                resolved_ref: dict[str, Any] | None = None
                 if not job:
-                    out_jobs.append({"job_id": jid, "error": "unknown"})
+                    resolved_ref = await db.resolve_job_reference(conn, jid)
+                    if resolved_ref and not resolved_ref.get("_ambiguous"):
+                        job = resolved_ref
+                    elif resolved_ref and resolved_ref.get("_ambiguous"):
+                        out_jobs.append({
+                            "job_id": jid, "requested_job_id": jid,
+                            "error": "ambiguous job reference",
+                            "status": "unresolved",
+                            "candidate_job_ids": resolved_ref.get("job_ids") or [],
+                        })
+                        continue
+                if not job:
+                    out_jobs.append({
+                        "job_id": jid, "requested_job_id": jid,
+                        "error": "unknown", "status": "unresolved",
+                        "next_action": "retry with saved external source_job_id/canonical URL or re-import captured card",
+                    })
                     continue
+                internal_job_id = str(job.get("id") or jid)
+                job["job_id"] = internal_job_id
+                if resolved_ref:
+                    job["requested_job_id"] = jid
+                    job["recovered_by"] = resolved_ref.get("_resolved_by")
                 srcs = await db.job_sources(conn, job["content_hash"])
                 method, apply_url, cautions = tracker_mod._apply_method(job)
                 channels = tracker_mod._apply_channels(job)
@@ -3111,6 +3799,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "challenge_required_at": extra.get("challenge_required_at"),
                     "first_seen": job.get("first_seen"),
                     "last_seen": job.get("last_seen"),
+                    "search_ids": await db.get_job_search_ids(conn, internal_job_id),
                 })
                 if statement_mod.is_civil_service(job):
                     job["assessment"] = "statement_assessed_civil_service"
@@ -3120,7 +3809,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                             job["essential_criteria_from_advert"] = criteria
                 if not include_description:
                     job["description"] = (job.get("description") or "")[:400] + ("…" if len(job.get("description") or "") > 400 else "")
-                app = await db.application_for_job(conn, jid)
+                app = await db.application_for_job(conn, internal_job_id)
                 if app:
                     job["application"] = {k: app[k] for k in ("id", "status", "submitted_at", "updated_at")}
                 try:
@@ -3332,14 +4021,60 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
         results: list[dict[str, Any]] = []
         jobs: list[dict[str, Any]] = []
+        resolved_refs: list[dict[str, Any]] = []
+        unresolved_refs: list[dict[str, Any]] = []
+        requested_by_internal: dict[str, str] = {}
+        resolved_by_map: dict[str, str] = {}
         async with db.connect(settings.db_path) as conn:
             for jid in batch_ids:
                 job = await db.get_job(conn, jid)
                 if not job:
+                    ref_row = await db.resolve_job_reference(conn, jid)
+                    if ref_row and not ref_row.get("_ambiguous"):
+                        internal = str(ref_row.get("id") or "")
+                        if internal:
+                            job = ref_row
+                            resolved_refs.append({
+                                "requested_job_id": jid,
+                                "job_id": internal,
+                                "resolved_by": ref_row.get("_resolved_by"),
+                                "title": ref_row.get("title"),
+                                "company": ref_row.get("company"),
+                                "external_id": ref_row.get("source_job_id"),
+                            })
+                            requested_by_internal[internal] = jid
+                            resolved_by_map[internal] = str(ref_row.get("_resolved_by") or "")
+                    elif ref_row and ref_row.get("_ambiguous"):
+                        unresolved_refs.append({
+                            "job_id": jid, "requested_job_id": jid,
+                            "error": "ambiguous job reference",
+                            "status": "unresolved",
+                            "candidate_job_ids": ref_row.get("job_ids") or [],
+                        })
+                        results.append({
+                            "job_id": jid, "requested_job_id": jid, "ok": False,
+                            "status": "unresolved",
+                            "error": {
+                                "code": "ambiguous_job_reference",
+                                "message": "ambiguous job reference",
+                                "retryable": False,
+                                "next_action": "pass the exact internal job_id from candidate_job_ids",
+                            },
+                            "error_message": "ambiguous job reference", "retryable": False,
+                            "candidate_job_ids": ref_row.get("job_ids") or [],
+                        })
+                        continue
+                if not job:
+                    unresolved_refs.append({
+                        "job_id": jid, "requested_job_id": jid,
+                        "error": "unknown job_id", "status": "unresolved",
+                    })
                     results.append({
-                        "job_id": jid, "ok": False, "status": "unknown",
+                        "job_id": jid, "requested_job_id": jid, "ok": False,
+                        "status": "unresolved",
                         "error": {"code": "unknown_job_id", "message": "unknown job_id",
-                                  "retryable": False, "next_action": "use a stored job_id from search results"},
+                                  "retryable": False,
+                                  "next_action": "retry with the saved external source_job_id or canonical URL, or re-import the captured page card"},
                         "error_message": "unknown job_id", "retryable": False,
                     })
                 else:
@@ -3347,6 +4082,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         job["_extra_parsed"] = json.loads(job.get("extra") or "{}")
                     except (TypeError, ValueError):
                         job["_extra_parsed"] = {}
+                    if jid in requested_by_internal.values():
+                        job["_requested_job_id"] = requested_by_internal.get(str(job.get("id")))
+                        job["_resolved_by"] = resolved_by_map.get(str(job.get("id")))
                     jobs.append(job)
         if jobs:
             paced_mode = any(
@@ -3359,6 +4097,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "failed": len(results), "remaining_job_ids": deferred_ids,
                 "retryable_job_ids": [], "has_more": bool(deferred_ids),
                 "truncated": False, "note": "no valid jobs in batch",
+                "job_id_resolution": {
+                    "recovered": resolved_refs,
+                    "unresolved": unresolved_refs,
+                    "unresolved_count": len(unresolved_refs),
+                },
             }
 
         sess = get_session(settings)
@@ -3714,12 +4457,26 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
              if isinstance(r, dict) and r.get("computer_use_required")),
             None,
         )
+        for res_item in results:
+            if not isinstance(res_item, dict):
+                continue
+            internal = str(res_item.get("job_id") or "")
+            requested = requested_by_internal.get(internal)
+            if requested and requested != internal:
+                res_item.setdefault("requested_job_id", requested)
+                res_item.setdefault("resolved_by", resolved_by_map.get(internal))
         out = {
             "results": results,
             "requested": len(clean_ids),
             "attempted": len(results),
             "succeeded": succeeded,
             "failed": len(results) - succeeded,
+            "job_id_resolution": {
+                "recovered": resolved_refs,
+                "unresolved": unresolved_refs,
+                "recovered_count": len(resolved_refs),
+                "unresolved_count": len(unresolved_refs),
+            },
             "remaining_job_ids": remaining_ids,
             "retryable_job_ids": retryable_ids,
             "challenge_required_job_ids": challenge_required_ids,
@@ -4485,6 +5242,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             })
 
         cov_out = cov_summary_out = channel_out = None
+        finding_reconciliation: dict[str, Any] = {}
         async with db.connect(settings.db_path) as conn:
             ev_summary = await _evaluate_and_store_cards(
                 conn,
@@ -4494,6 +5252,16 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 source_reports=src_reports,
                 observation_mode=True,
                 cv_id=pinned_cv,
+                input_indices=valid_indices,
+                finding_context={
+                    "method": "manual_import",
+                    "query": eff_query,
+                },
+            )
+            # Reconcile any earlier page cards missing from this explicit import
+            # input (the pre-import loss case).
+            finding_reconciliation = await _reconcile_captured_findings(
+                conn, ev_summary["search_id"],
             )
             hist_map: dict[str, dict[str, Any]] = {}
             job_rows_map: dict[str, dict[str, Any]] = {}
@@ -4534,6 +5302,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             d = {
                 "index": orig_idx,
                 "source": detail.get("source"),
+                "external_id": detail.get("external_id"),
+                "source_job_id": detail.get("source_job_id"),
+                "url": detail.get("url"),
                 "job_id": detail.get("job_id"),
                 "status": detail.get("status"),
                 "match_type": detail.get("match_type"),
@@ -4567,6 +5338,15 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             max(1, min(int(limit), 100)) if limit is not None
             else (20 if compact else max(1, total_items))
         )
+        finding_summary = {
+            "capture_ids": [
+                m.get("snapshot_id") for m in (ev_summary.get("finding_captures") or [])
+                if m.get("snapshot_id")
+            ],
+            "recovered": int((finding_reconciliation or {}).get("recovered_cards") or 0),
+            "recovered_job_ids": list((finding_reconciliation or {}).get("recovered_job_ids") or [])[:20],
+            "unresolved": int((finding_reconciliation or {}).get("unresolved_count") or 0),
+        }
         if compact:
             out: dict[str, Any] = {
                 "search_id": ev_summary["search_id"],
@@ -4575,6 +5355,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "new_jobs": ev_summary["new_jobs"],
                 "duplicates_merged": ev_summary["duplicates_merged"],
                 "by_source": per_source_counts,
+                "finding_reconciliation": finding_summary,
                 "cv_pinning": ev_summary.get("cv_pinning"),
                 "items": [],
                 "items_total": total_items,
@@ -4760,6 +5541,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "new_jobs": ev_summary["new_jobs"],
             "duplicates_merged": ev_summary["duplicates_merged"],
             "by_source": per_source_counts,
+            "finding_reconciliation": finding_summary,
             "cv_pinning": ev_summary.get("cv_pinning"),
             "items": visible_items,
             "items_total": total_items,
@@ -5520,27 +6302,58 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 remaining = clean_ids[100:]
                 results: list[dict[str, Any]] = []
                 errors = 0
+                unresolved_ids: list[str] = []
                 prior_count = 0
                 for jid in batch:
-                    job = await db.get_job(conn, jid)
-                    if not job:
+                    resolved = await db.resolve_job_reference(conn, jid)
+                    recovered_by = None
+                    if not resolved:
                         errors += 1
+                        unresolved_ids.append(str(jid))
                         results.append({
+                            "requested_job_id": jid,
                             "job_id": jid, "error": "unknown job_id",
                             "verdict": "unknown job_id", "history_kind": "error",
+                            "status": "unresolved", "unresolved": True,
+                            "next_action": (
+                                "provide the saved external source_job_id or canonical URL, "
+                                "or re-import the card to recover its internal job_id"
+                            ),
                         })
                         continue
-                    item = await _check_one(conn, jid, None, None, None, None, None)
+                    if resolved.get("_ambiguous"):
+                        errors += 1
+                        unresolved_ids.append(str(jid))
+                        results.append({
+                            "requested_job_id": jid, "job_id": jid,
+                            "error": "ambiguous job reference",
+                            "verdict": "ambiguous job reference", "history_kind": "error",
+                            "status": "unresolved", "unresolved": True,
+                            "candidate_job_ids": resolved.get("job_ids") or [],
+                            "next_action": "pass the exact internal job_id from candidate_job_ids",
+                        })
+                        continue
+                    internal_jid = str(resolved.get("id") or "")
+                    if internal_jid != str(jid):
+                        recovered_by = resolved.get("_resolved_by")
+                    job = resolved
+                    item = await _check_one(conn, internal_jid, None, None, None, None, None)
                     if item["history_kind"] not in ("none", "possible"):
                         prior_count += 1
-                    results.append({
-                        "job_id": jid,
+                    row = {
+                        "requested_job_id": jid,
+                        "job_id": internal_jid,
                         "title": job.get("title"),
                         "company": job.get("company"),
                         "url": job.get("url"),
+                        "external_id": job.get("source_job_id"),
                         "prior_application": item["history_kind"] not in ("none", "possible"),
                         **item,
-                    })
+                    }
+                    if recovered_by:
+                        row["recovered_by"] = recovered_by
+                        row["job_id_recovered"] = True
+                    results.append(row)
                 return {
                     "checked": len(batch),
                     "requested": len(clean_ids),
@@ -5549,18 +6362,51 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "remaining_job_ids": remaining,
                     "with_prior_application": prior_count,
                     "errors": errors,
+                    "unresolved_count": errors,
+                    "unresolved_job_ids": unresolved_ids,
+                    "unchecked": len(remaining) + errors,
+                    "unchecked_job_ids": remaining + unresolved_ids,
+                    "all_checked": (not remaining) and errors == 0,
                     "results": results,
                 }
-            item = await _check_one(
-                conn, job_id, url, title, company, source, source_job_id
-            )
+            ref = job_id or source_job_id or url
+            resolved = None
             if job_id:
-                job = await db.get_job(conn, job_id)
-                if not job:
-                    return {"error": f"unknown job_id {job_id}", "job_id": job_id}
-                item["job_id"] = job_id
-                item["title"] = job.get("title")
-                item["company"] = job.get("company")
+                resolved = await db.resolve_job_reference(
+                    conn, job_id, url=url, source=source,
+                    source_job_id=source_job_id,
+                )
+            if job_id and not resolved:
+                return {
+                    "error": f"unknown job_id {job_id}", "job_id": job_id,
+                    "requested_job_id": job_id, "status": "unresolved",
+                    "unresolved": True,
+                    "next_action": (
+                        "retry with the saved external source_job_id or canonical URL; "
+                        "the unresolved lookup was not treated as 'no prior application'"
+                    ),
+                }
+            if job_id and resolved and resolved.get("_ambiguous"):
+                return {
+                    "error": "ambiguous job reference", "job_id": job_id,
+                    "requested_job_id": job_id, "status": "unresolved",
+                    "unresolved": True,
+                    "candidate_job_ids": resolved.get("job_ids") or [],
+                    "next_action": "pass the exact internal job_id from candidate_job_ids",
+                }
+            internal_jid = str(resolved.get("id")) if resolved else job_id
+            item = await _check_one(
+                conn, internal_jid, url, title, company, source, source_job_id
+            )
+            if job_id and resolved:
+                item["requested_job_id"] = job_id
+                item["job_id"] = internal_jid
+                item["title"] = resolved.get("title")
+                item["company"] = resolved.get("company")
+                item["external_id"] = resolved.get("source_job_id")
+                if internal_jid != str(job_id):
+                    item["recovered_by"] = resolved.get("_resolved_by")
+                    item["job_id_recovered"] = True
             return item
 
     @mcp.tool()
@@ -5667,6 +6513,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     next_action="call evaluate_jobs(search_id=..., job_ids=[shortlisted...], completion_check=True)",
                 )
             async with db.connect(settings.db_path) as cconn:
+                await _reconcile_captured_findings(cconn, search_id)
                 completion = await _research_completion(
                     cconn, search_id, list(job_ids) if job_ids else None,
                 )
@@ -5749,9 +6596,27 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     return _error_payload(
                         "cv_pin_conflict",
                         f"search_id {search_id} is pinned to CV {pin_cv_id}; refusing {cv_id}",
-                        next_action="use the pinned CV or start a NEW search_id/evaluation for a different profile",
+                        next_action=(
+                            "use the pinned CV inside this search_id; for an interdisciplinary "
+                            "vacancy run a SEPARATE evaluate_jobs(job_ids=[...], cv_id=<other "
+                            "active CV>, assessments={... only quotes from that CV}) WITHOUT "
+                            "search_id; never change this search pin or merge evidence from two CVs"
+                        ),
                         pinned_cv_id=pin_cv_id, pinned_role_domain=pin_domain,
                     )
+                # Recover captured page cards missing from import before ranking
+                # or auto-selecting search jobs, so no finding silently disappears.
+                reconciled = await _reconcile_captured_findings(conn, search_id)
+                if reconciled.get("recovered"):
+                    saved_stats = {
+                        **saved_stats,
+                        "last_reconciliation": {
+                            "recovered_cards": reconciled.get("recovered_cards"),
+                            "recovered_job_ids": reconciled.get("recovered_job_ids"),
+                            "unresolved_count": reconciled.get("unresolved_count"),
+                            "at": now_iso(),
+                        },
+                    }
                 if not job_ids:
                     cur = await conn.execute(
                         "SELECT job_id, is_new, novelty FROM search_results WHERE search_id=? ORDER BY rank LIMIT ?",
@@ -5768,10 +6633,73 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             unique_requested_ids = list(dict.fromkeys(str(j) for j in raw_job_ids if j))
             duplicates_removed = len([j for j in raw_job_ids if j]) - len(unique_requested_ids)
             truncated_job_ids = unique_requested_ids[limit:]
-            clean_ids = unique_requested_ids[:limit]
-            if not clean_ids:
+            requested_clean_ids = unique_requested_ids[:limit]
+            if not requested_clean_ids:
                 return _error_payload("no_jobs", "no job_ids to evaluate",
                                       next_action="pass stored job_ids")
+            # Resolve internal IDs first; a saved external ID or canonical URL is
+            # allowed to recover a lost/truncated internal ID, never guessed.
+            resolved_clean_ids: list[str] = []
+            recovered_refs: list[dict[str, Any]] = []
+            unresolved_refs: list[dict[str, Any]] = []
+            for requested in requested_clean_ids:
+                direct = await db.get_job(conn, requested)
+                if direct:
+                    if requested not in resolved_clean_ids:
+                        resolved_clean_ids.append(requested)
+                    continue
+                ref_row = await db.resolve_job_reference(conn, requested)
+                if ref_row and not ref_row.get("_ambiguous"):
+                    internal = str(ref_row.get("id") or "")
+                    if internal:
+                        recovered_refs.append({
+                            "requested_job_id": requested,
+                            "job_id": internal,
+                            "resolved_by": ref_row.get("_resolved_by"),
+                            "title": ref_row.get("title"),
+                            "company": ref_row.get("company"),
+                            "external_id": ref_row.get("source_job_id"),
+                        })
+                        if internal not in resolved_clean_ids:
+                            resolved_clean_ids.append(internal)
+                elif ref_row and ref_row.get("_ambiguous"):
+                    unresolved_refs.append({
+                        "job_id": requested,
+                        "requested_job_id": requested,
+                        "error": "ambiguous job reference",
+                        "status": "unresolved",
+                        "candidate_job_ids": ref_row.get("job_ids") or [],
+                        "next_action": "pass the exact internal job_id from candidate_job_ids",
+                    })
+                else:
+                    unresolved_refs.append({
+                        "job_id": requested,
+                        "requested_job_id": requested,
+                        "error": "unknown job_id",
+                        "status": "unresolved",
+                        "next_action": (
+                            "retry with the saved external source_job_id or canonical URL; "
+                            "this reference was not evaluated and must not be reported as checked"
+                        ),
+                    })
+            job_id_resolution = {
+                "requested": requested_clean_ids,
+                "recovered": recovered_refs,
+                "unresolved": unresolved_refs,
+                "recovered_count": len(recovered_refs),
+                "unresolved_count": len(unresolved_refs),
+            }
+            clean_ids = resolved_clean_ids
+            if not clean_ids:
+                return _error_payload(
+                    "unknown_job_ids",
+                    "none of the requested job references could be resolved",
+                    next_action="recover the internal job_id by external source ID/canonical URL or re-import the captured card",
+                    job_id_resolution=job_id_resolution,
+                    errors=unresolved_refs,
+                    evaluated=0,
+                    unresolved_count=len(unresolved_refs),
+                )
             if search_id:
                 marks = ",".join("?" * len(clean_ids))
                 cur = await conn.execute(
@@ -5822,11 +6750,14 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
             assessment_map = assessments if isinstance(assessments, dict) else {}
             evaluated: list[dict[str, Any]] = []
-            errors: list[dict[str, Any]] = []
+            errors: list[dict[str, Any]] = list(unresolved_refs)
             for jid in clean_ids:
                 job = await db.get_job(conn, jid)
                 if not job:
-                    errors.append({"job_id": jid, "error": "unknown job_id"})
+                    errors.append({
+                        "job_id": jid, "requested_job_id": jid,
+                        "error": "unknown job_id", "status": "unresolved",
+                    })
                     continue
                 ctx = search_context_map.get(jid)
                 evaluated.append(await evaluation.evaluate_job(
@@ -5940,7 +6871,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "Strategic 80-89 only with Opportunity Value >= threshold, compensable gaps and acceptable confidence."
                 ),
                 "evidence_validation": True,
-                "match_engine_version": "evidence-match-v0.5.7",
+                "match_engine_version": MATCH_ENGINE_VERSION,
             }
             cv_info = {
                 "cv_id": chosen_cv_id, "filename": cv_filename,
@@ -5996,6 +6927,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "unique_requested": len(unique_requested_ids),
                 "duplicates_removed": duplicates_removed,
                 "truncated_job_ids": truncated_job_ids,
+                "job_id_resolution": job_id_resolution,
                 "evaluated": len(evaluated),
                 "unique_evaluated": len(unique_evaluated_ids),
                 "evaluated_job_ids": unique_evaluated_ids,
@@ -6160,6 +7092,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 ),
             }
             if offset == 0:
+                jr = snapshot.get("job_id_resolution") or {}
+                if jr.get("recovered_count") or jr.get("unresolved_count"):
+                    out["job_id_resolution"] = jr
                 if snapshot.get("research_completion"):
                     rc = snapshot["research_completion"]
                     out["research_completion"] = {
@@ -6167,6 +7102,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                             "status", "evaluated_current", "focus_total", "scope_jobs",
                             "unevaluated_total", "stale_or_wrong_cv_total",
                             "missing_evidence_total", "next_action",
+                            "search_stored_jobs", "search_evaluated_current",
+                            "unreviewed_stored_total", "raw_cards_total",
+                            "raw_capture_available", "raw_findings_pending",
+                            "raw_findings_unresolved", "all_findings_accounted",
+                            "coverage_status", "zero_loss_proven",
+                            "promising_boundary_unverified",
                         ) if k in rc
                     }
                 if snapshot.get("user_ranking"):
@@ -6413,6 +7354,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "rules": snapshot.get("rules") or {},
             "verdicts": snapshot.get("verdicts") or [],
             "truncated_job_ids": snapshot.get("truncated_job_ids") or [],
+            "job_id_resolution": snapshot.get("job_id_resolution") or {},
             "constraints_split": snapshot.get("constraints_split") or {},
             "evaluated_job_ids": snapshot.get("evaluated_job_ids") or [],
         }
@@ -6467,6 +7409,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "rules": snapshot.get("rules") or {},
             "verdicts": (snapshot.get("verdicts") or [])[:20],
             "truncated_job_ids": (snapshot.get("truncated_job_ids") or [])[:20],
+            "job_id_resolution": snapshot.get("job_id_resolution") or {},
             "constraints_split": snapshot.get("constraints_split") or {},
             "evaluated_job_ids": (snapshot.get("evaluated_job_ids") or [])[:30],
         }
@@ -6575,7 +7518,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "recommendations", "priority_clarification", "practical_groups", "rules",
                 "assessment_validation", "coverage_summary",
                 "unique_jobs_by_channel", "source_coverage",
-                "evaluated_job_ids", "truncated_job_ids",
+                "evaluated_job_ids", "truncated_job_ids", "job_id_resolution",
             ):
                 val = eval_diag_full.get(key)
                 if val in (None, {}, []):
@@ -6938,6 +7881,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         limit: int = 25,
         offset: int = 0,
         keyword_filter: str | None = None,
+        search_id: str | None = None,
     ) -> dict:
         """Extract deduplicated job listing cards + next-page control in ONE call.
 
@@ -6950,13 +7894,41 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         exact canonical links; cross-source identity resolution stays in the
         normal MCP dedup pipeline. Returns `pagination` (next_url and/or clickable
         next ref) and obeys limit/offset and a deterministic <=6 KB compact budget;
-        truncated pages expose has_more/next_offset/truncated_by_budget."""
+        truncated pages expose has_more/next_offset/truncated_by_budget.
+
+        Every actually read page is also persisted as a compact metadata-only
+        `page_cards` snapshot (no HTML). Pass search_id to link the page to the
+        current search immediately; otherwise the snapshot is linked when a card
+        from that page is later imported with search_id."""
         try:
             payload = await get_session(settings).extract_cards(
                 limit=limit, offset=offset, keyword_filter=keyword_filter,
             )
+            capture = await _capture_browser_page_cards(
+                payload,
+                method="browser_extract_cards",
+                search_id=search_id,
+                page_url=payload.get("url") if isinstance(payload, dict) else None,
+                page_offset=offset,
+                allow_empty=True,
+            )
+            if isinstance(payload, dict) and search_id and capture:
+                trial = dict(payload)
+                trial["page_capture_id"] = capture["snapshot_id"]
+                if len(_compact_json(trial).encode("utf-8")) <= 5900:
+                    payload = trial
             return CallToolResult(content=[TextContent(type="text", text=_compact_json(payload))])
         except Exception as exc:  # noqa: BLE001
+            await _capture_browser_page_cards(
+                {"ok": False, "status": "error", "error": str(exc)[:500]},
+                method="browser_extract_cards",
+                search_id=search_id,
+                page_offset=offset,
+                status="error",
+                reason=str(exc)[:300],
+                cards=[],
+                allow_empty=False,
+            )
             return {
                 "ok": False, "action": "extract_cards", "code": "extract_cards_failed",
                 "error": str(exc)[:800],
@@ -7133,7 +8105,19 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         try:
             return await get_session(settings).click(n, timeout_ms, include_snapshot=include_snapshot)
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "action": "click", "error": str(exc)[:800]}
+            msg = str(exc)
+            if "Transient navigation failure on paced source" in msg or "chrome-error://" in msg:
+                return {
+                    "ok": False, "action": "click", "code": "network_error",
+                    "error": msg[:800], "retryable": True,
+                    "next_action": (
+                        "None of the paced network retries succeeded. Record this source "
+                        "status='error' (not blocked/challenge_required), preserve already "
+                        "fetched findings, do not reopen in a burst, and continue with the "
+                        "direct/original-source fallback."
+                    ),
+                }
+            return {"ok": False, "action": "click", "error": msg[:800]}
 
     @mcp.tool()
     async def browser_set(n: int | str, value: str | list[str] | bool,
@@ -7238,10 +8222,32 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             return {"error": str(exc)}
 
     @mcp.tool()
-    async def browser_eval(js: str) -> dict:
-        """Evaluate JS on the page. Call this tool directly with {"js": "..."} and return compact JSON-serializable values; prefer browser_snapshot(extract="job"|"jobs") and browser_form for structured extraction/filling."""
+    async def browser_eval(js: str, search_id: str | None = None) -> dict:
+        """Evaluate JS on the page. Call this tool directly with {"js": "..."} and return compact JSON-serializable values; prefer browser_snapshot(extract="job"|"jobs") and browser_form for structured extraction/filling.
+
+        If the result contains a list/map of job cards (title + href/url/ID,
+        including inside jobs/cards/results/items), the compact unique card list
+        is also persisted as a page capture linked to search_id when supplied.
+        """
         try:
-            return await get_session(settings).evaluate(js)
+            result = await get_session(settings).evaluate(js)
+            try:
+                from . import findings as fm
+                cards = fm.extract_card_lists_from_eval(
+                    (result or {}).get("result") if isinstance(result, dict) else result
+                ) if isinstance(result, dict) else []
+                if cards:
+                    await _capture_browser_page_cards(
+                        result,
+                        method="browser_eval",
+                        search_id=search_id,
+                        cards=cards,
+                        page_url=(result.get("page_url") if isinstance(result, dict) else None),
+                        allow_empty=False,
+                    )
+            except Exception as exc:  # noqa: BLE001 - persistence never hides eval result
+                logger.warning("browser_eval card capture failed: %s", str(exc)[:160])
+            return result
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 

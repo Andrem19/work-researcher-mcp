@@ -161,10 +161,33 @@ async def cmd_sync_cvs(args) -> int:
 
 
 async def cmd_selftest(args) -> int:
-    """In-process smoke test of every tool layer (no MCP client needed)."""
+    """In-process smoke test of every tool layer (no MCP client needed).
+
+    Selftest is a test command and MUST run on isolated temporary paths; it
+    never mutates the live database, CV collection, applicant profile or
+    browser profile.
+    """
+    import tempfile
+    from dataclasses import replace
+
     from .config import ensure_dirs, load_settings
 
     settings = load_settings()
+    with tempfile.TemporaryDirectory(prefix="wr-selftest-") as td:
+        root = Path(td)
+        settings = replace(
+            settings,
+            data_dir=root / "data",
+            cv_dir=root / "cvs",
+            db_path=root / "data" / "work_researcher.db",
+        )
+        ensure_dirs(settings)
+        return await _selftest_isolated(settings)
+
+
+async def _selftest_isolated(settings) -> int:
+    from .config import ensure_dirs
+
     ensure_dirs(settings)
     results: dict[str, str] = {}
 

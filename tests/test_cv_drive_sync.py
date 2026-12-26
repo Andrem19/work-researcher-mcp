@@ -478,7 +478,7 @@ async def test_mcp_auto_sync_on_task_start_and_ttl_guard(
     mcp, _ = create_server(s)
 
     status = _payload(await mcp.call_tool("get_status", {}))
-    assert status["version"] == "0.5.12"
+    assert status["version"] == "0.5.13"
     assert status["cv_storage"]["mode"] == "google_drive_sync"
     assert len(status["cv_storage"]["cv_sync"]["documents"]) == 2
     assert drive.count() == 2
@@ -497,7 +497,7 @@ async def test_same_mcp_new_get_status_detects_google_change_without_ttl_wait(
     s = _settings(tmp_path, drive, min_interval=300)
     mcp, _ = create_server(s)
     first = _payload(await mcp.call_tool("get_status", {}))
-    assert first["version"] == "0.5.12" and drive.count() == 2
+    assert first["version"] == "0.5.13" and drive.count() == 2
     assert len(first["cv_storage"]["cv_sync"]["documents"]) == 2
 
     drive.files[GEO_ID] = make_cv_docx("engineering_geology", version="edited-in-drive")

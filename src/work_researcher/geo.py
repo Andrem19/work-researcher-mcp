@@ -21,7 +21,7 @@ import httpx
 
 from .config import Settings
 
-UA = "work-researcher-mcp/0.5.12 (job-search agent; contact via config)"
+UA = "work-researcher-mcp/0.5.13 (job-search agent; contact via config)"
 
 # Strong remote markers (not bare "work from home" buried in benefits).
 FULL_REMOTE_PAT = re.compile(
@@ -49,7 +49,21 @@ OFFICE_WITH_REMOTE_PAT = re.compile(
     re.I,
 )
 OFFICE_DAYS_RE = re.compile(
-    r"\b(\d)(?:\s*(?:-|to|–)\s*(\d))?\s*days?\s*(?:a|per)\s*week\s*(?:in(?:\s+the)?\s+)?(?:office|on[\s-]?site|studio)\b",
+    r"\b(\d)(?:\s*(?:-|to|–)\s*(\d))?\s*days?\s*(?:a|per)\s*week\s*"
+    r"(?:(?:in|at)\s+)?(?:the\s+|our\s+|your\s+)?(?:[A-Za-z][A-Za-z'’-]*\s+){0,3}"
+    r"(?:office|on[\s-]?site|studio)\b",
+    re.I,
+)
+OFFICE_DAYS_WORDS_RE = re.compile(
+    r"\b(one|two|three|four|five|six|seven)\s*days?\s*(?:a|per)\s*week\s*"
+    r"(?:(?:in|at)\s+)?(?:the\s+|our\s+|your\s+)?(?:[A-Za-z][A-Za-z'’-]*\s+){0,3}"
+    r"(?:office|on[\s-]?site|studio)\b",
+    re.I,
+)
+OFFICE_BEFORE_DAYS_RE = re.compile(
+    r"\b(?:in|at)\s+(?:the\s+|our\s+|your\s+)?(?:[A-Za-z][A-Za-z'’-]*\s+){0,3}"
+    r"(?:office|on[\s-]?site|studio)\b[^.;]{0,70}?\b(\d|one|two|three|four|five|six|seven)"
+    r"\s*days?\s*(?:a|per)\s*week\b",
     re.I,
 )
 OFFICE_DAYS_EXTRA = (
@@ -71,10 +85,11 @@ FIELD_PAT = re.compile(
     re.I,
 )
 EXPENSES_PAT = re.compile(
-    r"\b(paid\s+(?:travel\s+)?expenses?|expenses?\s+(?:and\s+subsistence\s+)?(?:are\s+|is\s+)?(?:paid|covered|reimbursed|provided)|"
+    r"\b(?:paid\s+(?:travel\s+)?expenses?|daily\s+expenses?|"
+    r"expenses?\s+(?:and\s+subsistence\s+)?(?:are\s+|is\s+)?(?:paid|covered|reimbursed|provided)|"
     r"travel\s+(?:and\s+)?subsistence|travel\s+expenses?|paid\s+expenses|mileage\s+(?:paid|allowance)|"
     r"accommodation\s+(?:paid|provided|covered)|overnight\s+allowance|lodge\s+allowance|"
-    r"company\s+(?:van|vehicle)|car\s+allowance|fuel\s+and\s+expenses?\s+cards?|disruption\s+allowance)\b",
+    r"fuel\s+and\s+expenses?\s+cards?|disruption\s+allowance)\b",
     re.I,
 )
 # Explicit primary field role phrasing outranks later benefit prose such as
@@ -153,7 +168,7 @@ def classify_rotation_pattern(title: str | None, description: str | None) -> str
 
 
 POSTCODE_RE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b", re.I)
-OUTCODE_RE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?)\b")
+OUTCODE_RE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?)\b", re.I)
 
 UK_REGIONS = {
     "north west": 25, "lancashire": 30, "cumbria": 55, "greater manchester": 35,
@@ -225,11 +240,20 @@ def extract_office_days(description: str | None) -> int | None:
         return None
     candidates = []
     for pat in (OFFICE_DAYS_RE, *OFFICE_DAYS_EXTRA):
-        m = pat.search(description)
-        if m:
+        for m in pat.finditer(description):
             vals = [int(g) for g in m.groups() if g and str(g).isdigit()]
             if vals:
                 candidates.append(max(vals))
+    words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7}
+    for m in OFFICE_DAYS_WORDS_RE.finditer(description):
+        val = words.get((m.group(1) or "").lower())
+        if val:
+            candidates.append(val)
+    for m in OFFICE_BEFORE_DAYS_RE.finditer(description):
+        raw = (m.group(1) or "").lower()
+        val = int(raw) if raw.isdigit() else words.get(raw)
+        if val:
+            candidates.append(val)
     return max(candidates) if candidates else None
 
 
@@ -249,39 +273,246 @@ def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.asin(math.sqrt(a))
 
 
+_UK_COUNTY_REGION = {
+    "greater manchester": "north west", "merseyside": "north west", "lancashire": "north west",
+    "cheshire": "north west", "cumbria": "north west",
+    "west yorkshire": "yorkshire and the humber", "north yorkshire": "yorkshire and the humber",
+    "south yorkshire": "yorkshire and the humber", "east riding of yorkshire": "yorkshire and the humber",
+    "west midlands": "west midlands", "warwickshire": "west midlands", "worcestershire": "west midlands",
+    "staffordshire": "west midlands", "shropshire": "west midlands", "herefordshire": "west midlands",
+    "east midlands": "east midlands", "derbyshire": "east midlands", "nottinghamshire": "east midlands",
+    "leicestershire": "east midlands", "northamptonshire": "east midlands", "lincolnshire": "east midlands",
+    "north east": "north east", "northumberland": "north east", "tyne and wear": "north east",
+    "county durham": "north east", "durham": "north east",
+    "south east": "south east", "kent": "south east", "surrey": "south east", "sussex": "south east",
+    "east sussex": "south east", "west sussex": "south east", "hampshire": "south east",
+    "berkshire": "south east", "oxfordshire": "south east", "buckinghamshire": "south east",
+    "south west": "south west", "cornwall": "south west", "devon": "south west", "dorset": "south west",
+    "somerset": "south west", "wiltshire": "south west", "gloucestershire": "south west",
+    "london": "london", "greater london": "london",
+    "wales": "wales", "scotland": "scotland", "northern ireland": "northern ireland",
+}
+_UK_COUNTRY_NAMES = {"england", "scotland", "wales", "northern ireland"}
+_UK_REGION_NAMES = set(UK_REGIONS) | _UK_COUNTRY_NAMES | {
+    "uk", "united kingdom", "great britain", "britain", "north west england",
+    "north east england", "south east england", "south west england",
+    "east of england", "east england", "yorkshire and the humber", "yorkshire",
+}
+_NON_GEOGRAPHIC_LOCATION_RE = re.compile(
+    r"^(?:remote|fully remote|home[\s-]?based|hybrid|on[\s-]?site|field|"
+    r"anywhere|nationwide|uk[\s-]?wide|flexible|work\s+from\s+home|wfh|"
+    r"various|multiple\s+locations?|various\s+locations?)$", re.I,
+)
+_PAREN_NOISE_RE = re.compile(
+    r"\b(?:hybrid|remote|on[\s-]?site|onsite|office|home[\s-]?working|homeworking|"
+    r"working|work|days?|week|per|minimum|min|maximum|max|at\s+least|flexible|"
+    r"also|near|undisclosed|employer\s+undisclosed|professional\s+services\s+business|"
+    r"plus|with|option|optional|available|days/week|a\s+week)\b", re.I,
+)
+
+
+def _norm_key(value: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
+
+
+def _clean_noise_phrase(value: str) -> str:
+    return re.sub(r"\s+", " ", _PAREN_NOISE_RE.sub(" ", value or "")).strip(" ,;/-()")
+
+
+def _parse_location_parts(place: str) -> tuple[str, list[str], str | None, str | None]:
+    """Return (primary settlement, admin hints, full postcode, outcode)."""
+    full_m = POSTCODE_RE.search(place)
+    full_pc = full_m.group(1).upper() if full_m else None
+    outcode = None
+    base = place
+    if full_m:
+        base = place[:full_m.start()] + " " + place[full_m.end():]
+    else:
+        # An outcode is only useful as a geographic key when it is the only
+        # code-like token in the location (e.g. 'Bolton BL1', 'Blackpool (FY4)').
+        for m in OUTCODE_RE.finditer(place):
+            code = m.group(1).upper()
+            if re.fullmatch(r"[A-Z]{1,2}\d[A-Z\d]?", code):
+                outcode = code
+                base = place[:m.start()] + " " + place[m.end():]
+                break
+    parens = re.findall(r"\(([^)]*)\)", base)
+    base_no_paren = re.sub(r"\([^)]*\)", " ", base)
+    segments = [s.strip(" ,;/-") for s in re.split(r"[,;]|(?<!\d)/", base_no_paren) if s.strip(" ,;/-")]
+    primary = segments[0] if segments else ""
+    # Slash form 'North West / Fylde Coast': keep the region as primary so it
+    # is recognised as a region rather than geocoded as a town.
+    slash = re.match(r"^\s*(north\s+west|north\s+east|south\s+east|south\s+west|east\s+midlands|west\s+midlands|yorkshire)\s*/",
+                     base_no_paren.strip(), re.I)
+    if slash:
+        primary = slash.group(1)
+    hints: list[str] = []
+    for seg in segments[1:]:
+        cleaned = _clean_noise_phrase(seg)
+        if cleaned:
+            hints.append(cleaned)
+    for block in parens:
+        for part in re.split(r"[;,/]", block):
+            cleaned = _clean_noise_phrase(part)
+            if cleaned:
+                hints.append(cleaned)
+    return primary.strip(), hints, full_pc, outcode
+
+
+def _is_region_only(primary: str, hints: list[str], full_pc: str | None, outcode: str | None) -> bool:
+    if full_pc or outcode:
+        return False
+    norm = _norm_key(primary)
+    if not norm:
+        return True
+    if _NON_GEOGRAPHIC_LOCATION_RE.fullmatch(norm):
+        return True
+    if norm in _UK_REGION_NAMES or norm in _UK_COUNTY_REGION:
+        return True
+    # 'North West England' etc. where a region/country phrase is the whole name.
+    if norm in ("north west england", "north east england", "south east england", "south west england"):
+        return True
+    return False
+
+
+def _candidate_level_score(cand: dict, hints: list[str]) -> int:
+    fields = [cand.get(k) for k in ("county_unitary", "district_borough", "region", "country")]
+    blob = _norm_key(" ".join(str(x) for x in fields if x))
+    tokens = set(blob.split())
+    best = 0
+    for hint in hints:
+        hn = _norm_key(hint)
+        if not hn:
+            continue
+        htokens = set(hn.split())
+        if hn in blob or (htokens and htokens <= tokens):
+            best = max(best, 2)
+            continue
+        mapped = _UK_COUNTY_REGION.get(hn)
+        region_n = _norm_key(cand.get("region") or cand.get("country") or "")
+        if mapped and (region_n == mapped or mapped in tokens):
+            best = max(best, 1)
+            continue
+        if hn in _UK_COUNTRY_NAMES and _norm_key(cand.get("country") or "") == hn:
+            best = max(best, 2)
+    return best
+
+
+def _hint_looks_admin(hints: list[str], candidates: list[dict]) -> bool:
+    known = _UK_REGION_NAMES | set(_UK_COUNTY_REGION)
+    for hint in hints:
+        hn = _norm_key(hint)
+        if hn in known:
+            return True
+    for cand in candidates:
+        if _candidate_level_score(cand, hints) > 0:
+            return True
+    return False
+
+
+def _cand_to_result(cand: dict, *, precision: str, matched_code: str) -> dict:
+    adm_d = cand.get("district_borough") or cand.get("admin_district") or ""
+    adm_c = cand.get("county_unitary") or cand.get("admin_county") or ""
+    region = cand.get("region") or ""
+    country = cand.get("country") or ""
+    name = cand.get("name_1") or cand.get("resolved_name") or cand.get("admin_district") or matched_code
+    return {
+        "lat": cand.get("latitude", cand.get("lat")),
+        "lon": cand.get("longitude", cand.get("lon")),
+        "name": name,
+        "admin_district": adm_d if isinstance(adm_d, str) else ", ".join(adm_d or []),
+        "admin_county": adm_c if isinstance(adm_c, str) else ", ".join(adm_c or []),
+        "region": region if isinstance(region, str) else ", ".join(region or []),
+        "country": country if isinstance(country, str) else ", ".join(country or []),
+        "precision": precision,
+        "matched_code": matched_code,
+    }
+
+
+def _cache_row_usable(row, place: str, full_pc: str | None, outcode: str | None,
+                      hints: list[str], candidates_for_hints: list[dict] | None = None) -> bool:
+    if row is None or row["lat"] is None or row["lon"] is None:
+        return False
+    keys = row.keys()
+    prec = row["precision"] if "precision" in keys else None
+    matched = row["matched_code"] if "matched_code" in keys else None
+    if full_pc:
+        want = re.sub(r"\s+", "", full_pc.upper())
+        if prec == "postcode":
+            return re.sub(r"\s+", "", (matched or "").upper()) == want
+        # Legacy caches stored only the place string, but when the cache key
+        # itself contains the exact same postcode its coordinates are safely
+        # reusable (keeps old seeded caches compatible).
+        return bool(prec is None and want in re.sub(r"[^A-Z0-9]", "", place.upper()))
+    if outcode:
+        if prec == "outcode":
+            return (matched or "").upper() == outcode
+        return False
+    # A place-keyed cache must be validated; legacy untyped rows in the old
+    # polluted cache can contain wholly wrong settlements (e.g. Bolton -> Scotland).
+    if prec != "place":
+        return False
+    fields = {
+        "county_unitary": row["admin_county"] if "admin_county" in keys else "",
+        "district_borough": row["admin_district"] if "admin_district" in keys else "",
+        "region": row["region"] if "region" in keys else "",
+        "country": row["country"] if "country" in keys else "",
+    }
+    if hints:
+        return _candidate_level_score(fields, hints) > 0
+    return True
+
+
 async def geocode(settings: Settings, place: str | None, conn=None) -> dict | None:
-    """Best-effort UK geocode: {lat, lon, name}. Cached in the locations table."""
+    """Validated UK geocode: postcode -> outcode -> admin-checked settlement.
+
+    Returns {lat, lon, name, admin_district, admin_county, region, country,
+    precision, matched_code}. Ambiguous settlements and region-only names are
+    deliberately left unresolved instead of being assigned a guessed point.
+    """
     if not place or not place.strip():
         return None
     place = re.sub(r"\s+", " ", place).strip()
-    cleaned = re.sub(r"\s*\([^)]*\)", "", place).strip() or place
+    primary, hints, full_pc, outcode = _parse_location_parts(place)
+    if _is_region_only(primary, hints, full_pc, outcode):
+        return None
+    if not primary and not full_pc and not outcode:
+        return None
     cached = None
     if conn is not None:
         cur = await conn.execute(
-            "SELECT lat, lon, resolved_name FROM locations WHERE place=?", (place.lower(),)
+            "SELECT * FROM locations WHERE place=?", (place.lower(),)
         )
         row = await cur.fetchone()
-        if row and row["lat"] is not None:
-            cached = {"lat": row["lat"], "lon": row["lon"], "name": row["resolved_name"]}
+        if row and _cache_row_usable(row, place, full_pc, outcode, hints):
+            row_prec = row["precision"] if "precision" in row.keys() else None
+            cached = {
+                "lat": row["lat"], "lon": row["lon"], "name": row["resolved_name"],
+                "admin_district": row["admin_district"] if "admin_district" in row.keys() else "",
+                "admin_county": row["admin_county"] if "admin_county" in row.keys() else "",
+                "region": row["region"] if "region" in row.keys() else "",
+                "country": row["country"] if "country" in row.keys() else "",
+                "precision": row_prec or ("postcode" if full_pc else "outcode" if outcode else "place"),
+                "matched_code": (row["matched_code"] if "matched_code" in row.keys() else "") or (full_pc.upper() if full_pc else (outcode or "")),
+            }
     if cached is not None:
         return cached
 
-    async def _store(lat, lon, name):
-        if conn is not None and lat is not None:
+    async def _store(res: dict) -> dict:
+        if conn is not None and res.get("lat") is not None:
             await conn.execute(
-                "INSERT OR REPLACE INTO locations (place, lat, lon, resolved_name, fetched_at) "
-                "VALUES (?,?,?,?,datetime('now'))",
-                (place.lower(), lat, lon, name),
+                "INSERT OR REPLACE INTO locations "
+                "(place, lat, lon, resolved_name, fetched_at, admin_district, admin_county, "
+                " region, country, precision, matched_code) "
+                "VALUES (?,?,?,?,datetime('now'),?,?,?,?,?,?)",
+                (
+                    place.lower(), res.get("lat"), res.get("lon"), res.get("name"),
+                    res.get("admin_district") or "", res.get("admin_county") or "",
+                    res.get("region") or "", res.get("country") or "",
+                    res.get("precision") or "", res.get("matched_code") or "",
+                ),
             )
-
-    full_pc = POSTCODE_RE.search(place)
-    outcode = OUTCODE_RE.search(place) if not full_pc else None
-
-    def _district_name(res: dict) -> str:
-        d = res.get("admin_district")
-        if isinstance(d, list):
-            return d[0] if d else place
-        return d or place
+        return res
 
     try:
         async with httpx.AsyncClient(
@@ -290,37 +521,83 @@ async def geocode(settings: Settings, place: str | None, conn=None) -> dict | No
             if full_pc:
                 resp = await client.get(
                     f"https://api.postcodes.io/postcodes/"
-                    f"{full_pc.group(1).replace(' ', '').upper()}"
+                    f"{full_pc.replace(' ', '').upper()}"
                 )
                 if resp.status_code == 200:
                     res = resp.json().get("result")
                     if res:
-                        name = _district_name(res)
-                        await _store(res["latitude"], res["longitude"], name)
-                        return {"lat": res["latitude"], "lon": res["longitude"], "name": name}
-            if outcode and len(outcode.group(1)) >= 2:
-                code = outcode.group(1).upper()
-                if re.fullmatch(r"[A-Z]{1,2}\d[A-Z\d]?", code):
-                    resp = await client.get(f"https://api.postcodes.io/outcodes/{code}")
-                    if resp.status_code == 200:
-                        res = resp.json().get("result")
-                        if res:
-                            name = _district_name(res)
-                            await _store(res["latitude"], res["longitude"], name)
-                            return {"lat": res["latitude"], "lon": res["longitude"], "name": name}
-            for candidate in (cleaned, cleaned.split(",")[0].strip()):
-                if not candidate:
-                    continue
-                resp = await client.get(
-                    "https://api.postcodes.io/places", params={"q": candidate, "limit": 1}
-                )
+                        out = _cand_to_result(res, precision="postcode", matched_code=full_pc.upper())
+                        return await _store(out)
+                # A supplied full postcode that does not resolve must not fall
+                # through to a same-named settlement elsewhere in the UK.
+                return None
+            if outcode:
+                resp = await client.get(f"https://api.postcodes.io/outcodes/{outcode}")
                 if resp.status_code == 200:
-                    results = resp.json().get("result", {})
-                    places = results.get("result") if isinstance(results, dict) else results
-                    if places:
-                        p0 = places[0] if isinstance(places, list) else places
-                        await _store(p0["latitude"], p0["longitude"], p0.get("name_1") or place)
-                        return {"lat": p0["latitude"], "lon": p0["longitude"], "name": p0.get("name_1") or place}
+                    res = resp.json().get("result")
+                    if res:
+                        ad = res.get("admin_district") or []
+                        ac = res.get("admin_county") or []
+                        out = _cand_to_result({
+                            **res,
+                            "district_borough": ad[0] if isinstance(ad, list) and ad else ad,
+                            "county_unitary": ac[0] if isinstance(ac, list) and ac else ac,
+                            "region": res.get("region") or "",
+                            "country": (res.get("country") or [""])[0] if isinstance(res.get("country"), list) else res.get("country") or "",
+                            "latitude": res.get("latitude"), "longitude": res.get("longitude"),
+                            "name_1": (ad[0] if isinstance(ad, list) and ad else outcode),
+                        }, precision="outcode", matched_code=outcode)
+                        return await _store(out)
+                return None
+            if not primary:
+                return None
+            resp = await client.get(
+                "https://api.postcodes.io/places", params={"q": primary, "limit": 100}
+            )
+            if resp.status_code != 200:
+                return None
+            results = resp.json().get("result", {})
+            places = results.get("result") if isinstance(results, dict) else results
+            if not places:
+                return None
+            if not isinstance(places, list):
+                places = [places]
+            # Exact settlement name only; never silently accept a fuzzy match
+            # such as Fylde -> Poulton-le-Fylde.
+            pkey = _norm_key(primary)
+            exact = [p for p in places if _norm_key(p.get("name_1") or "") == pkey]
+            if not exact:
+                return None
+            chosen: list[dict] = []
+            if hints:
+                scored = [(p, _candidate_level_score(p, hints)) for p in exact]
+                best = max((s for _p, s in scored), default=0)
+                if best > 0:
+                    chosen = [p for p, s in scored if s == best]
+                elif _hint_looks_admin(hints, exact):
+                    # The advert names a county/region/country but no exact
+                    # candidate lies there — stay unresolved.
+                    return None
+                else:
+                    chosen = exact
+            else:
+                chosen = exact
+            if len(chosen) == 1:
+                p0 = chosen[0]
+            else:
+                # Without a county/postcode, only a uniquely unambiguous
+                # city/town can be resolved; multiple same-name towns stay unknown.
+                major = [p for p in chosen if str(p.get("local_type") or "").lower() in ("city", "town")]
+                if len(major) == 1:
+                    p0 = major[0]
+                elif len(chosen) == 1:
+                    p0 = chosen[0]
+                else:
+                    return None
+            out = _cand_to_result(p0, precision="place", matched_code=p0.get("outcode") or "")
+            if out.get("lat") is None or out.get("lon") is None:
+                return None
+            return await _store(out)
     except Exception:  # noqa: BLE001 - geocoding is best-effort
         pass
     return None
@@ -330,7 +607,7 @@ def region_distance_hint(location_text: str, home_region_hints: list[str]) -> in
     """Fallback when geocoding fails: rough miles from known UK regions."""
     low = (location_text or "").lower()
     for region, miles in UK_REGIONS.items():
-        if region in low:
+        if region in low and "north weston" not in low:
             return miles
     return None
 
@@ -358,6 +635,7 @@ def evaluate_location(
     field_min_salary: int | None = None,
     field_requires_expenses: bool = False,
     max_office_days_far: int = 2,
+    geocode_precision: str | None = None,
 ) -> dict:
     """Evaluate candidate location suitability.
 
@@ -376,10 +654,19 @@ def evaluate_location(
             dist = hint
             distance_type = "region_estimate"
 
+    straight_line = dist if distance_type == "straight_line" else None
+    # Separate the verifiable straight-line distance from a labelled road-trip
+    # estimate. 1.27 is a generic UK detour factor, NOT a routing result; gates
+    # still fail only on verifiable straight-line facts and never on this estimate.
+    journey_est = round(straight_line * 1.27, 1) if straight_line is not None else None
     base = {
         "work_mode": work_mode,
         "distance_miles": dist,
         "distance_type": distance_type,
+        "straight_line_miles": straight_line,
+        "estimated_journey_miles": journey_est,
+        "journey_distance_type": "road_estimate_from_straight_line" if journey_est is not None else None,
+        "distance_precision": geocode_precision or ("region" if distance_type == "region_estimate" else None),
         "office_days_per_week": office_days_per_week,
         "expenses_paid": expenses_paid,
     }
@@ -402,6 +689,17 @@ def evaluate_location(
             **base,
             "location_status": "ok",
             "reason": "offshore/rotational role — daily commute distance does not apply; confirm rotation/travel terms",
+        }
+
+    if distance_type == "region_estimate":
+        return {
+            **base,
+            "location_status": "unknown",
+            "reason": (
+                f"Only a region/area-level location is stated ({job_location or 'unknown area'}; "
+                f"rough region hint {dist} mi is not a verified settlement) — confirm the exact town "
+                "and commute instead of treating the region as a local address"
+            ),
         }
 
     # Field roles beyond daily commute: check optional profile field thresholds

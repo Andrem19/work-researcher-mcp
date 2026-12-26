@@ -240,6 +240,9 @@ async def test_browser_open_challenge_response_has_no_auto_retry_and_forces_head
         "navigation_delay_min_s": 0, "navigation_delay_max_s": 0,
         "burst_cooldown_min_s": 0, "burst_cooldown_max_s": 0,
     }
+    # Keep this unit test hermetic: do not launch a real native Edge window.
+    import work_researcher.browser as browser_mod
+    monkeypatch.setattr(browser_mod, "find_native_edge_executable", lambda settings=None: None)
     page = FakePage("about:blank")
     sess = BrowserSession(s)
     sess._page = page

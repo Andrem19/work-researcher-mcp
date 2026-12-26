@@ -44,6 +44,9 @@ class ProviderReport(BaseModel):
     browser_required: bool = False
     browser_fallback: str | None = None
     reused: bool = False
+    stop_reason: str | None = None
+    pages_fetched: int | None = None
+    agency_filtered: int | None = None
 
 
 class SearchParams(BaseModel):

@@ -14,6 +14,8 @@ import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+from .safety import assert_disposable_path, is_test_mode
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -193,6 +195,7 @@ class Settings:
     evaluation: dict = field(default_factory=dict)
     search_profiles: dict = field(default_factory=dict)
     blocklist_companies: list = field(default_factory=list)
+    config_guard: dict = field(default_factory=dict)
 
     # -- derived helpers -------------------------------------------------
     @property
@@ -406,6 +409,15 @@ def _resolve_dir(raw_path: str, project_root: Path) -> Path:
 
 def load_settings(config_path: Path | None = None, profile: str | None = None) -> Settings:
     path = Path(config_path) if config_path is not None else default_config_path()
+    assert_disposable_path(path, kind="config")
+    guard_result: dict = {}
+    try:
+        is_live_config = path.resolve() == (PROJECT_ROOT / "config.toml").resolve()
+    except OSError:
+        is_live_config = False
+    if is_live_config and not is_test_mode():
+        from .config_guard import protect_live_config
+        guard_result = protect_live_config(path)
     raw = _read_config(path)
     profile_id, profiles = _select_profile(raw, profile)
     merged = _profile_merged_config(raw, profile_id, profiles)
@@ -451,6 +463,7 @@ def load_settings(config_path: Path | None = None, profile: str | None = None) -
         evaluation=merged.get("evaluation", {}),
         search_profiles=merged.get("search", {}).get("profiles", {}),
         blocklist_companies=list(merged.get("blocklist", {}).get("companies", [])),
+        config_guard=guard_result,
     )
     env_db = os.environ.get("WORK_RESEARCHER_DB", "").strip()
     s.db_path = Path(os.path.expanduser(env_db)) if env_db else (s.data_dir / "work_researcher.db")
@@ -463,6 +476,7 @@ def set_active_profile(config_path: Path, profile: str) -> Settings:
     The replacement is intentionally surgical: comments, ordering and secrets
     remain byte-for-byte unchanged outside the one selector line.
     """
+    assert_disposable_path(config_path, kind="config")
     selected = load_settings(config_path, profile=profile)  # validate first
     text = config_path.read_text(encoding="utf-8")
     lines = text.splitlines(keepends=True)
@@ -502,6 +516,9 @@ def set_active_profile(config_path: Path, profile: str) -> Settings:
 
 
 def ensure_dirs(settings: Settings) -> None:
+    for value, kind in ((settings.data_dir, "data_dir"), (settings.db_path, "database"),
+                        (settings.cv_dir, "cv_dir"), (settings.browser_profile_dir, "browser_profile")):
+        assert_disposable_path(value, kind=kind)
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     settings.cv_dir.mkdir(parents=True, exist_ok=True)
     settings.screenshots_dir.mkdir(parents=True, exist_ok=True)

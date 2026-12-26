@@ -121,6 +121,55 @@ def seniority_conflicts(title1: str | None, title2: str | None) -> bool:
     return False
 
 
+
+# Role-function families used to prevent false duplicates between e.g.
+# "Software Test Engineer" and "Software Engineer" at the same employer.
+# Broad/legal tokens and skills do not create a family; only explicit function
+# families do.  Two titles are compatible when their family sets agree (or
+# both are empty).  Shared board ID / shared requisition ID remains stronger
+# evidence and is handled before this check.
+_ROLE_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("qa", re.compile(r"(?<![a-z])(?:test|testing|tester|qa|q[.]a[.]|quality[ -]+assurance|sdet|software[ -]+test)(?![a-z])", re.I)),
+    ("platform_devops", re.compile(r"(?<![a-z])(?:devops|dev[ -]+ops|sre|site[ -]+reliability|platform|infrastructure|cloud)(?![a-z])", re.I)),
+    ("frontend", re.compile(r"(?<![a-z])(?:frontend|front[ -]+end|ui|ux|react|angular|vue)(?![a-z])", re.I)),
+    ("backend", re.compile(r"(?<![a-z])(?:backend|back[ -]+end|server[ -]+side|api[ -]+developer|api[ -]+engineer)(?![a-z])", re.I)),
+    ("mobile", re.compile(r"(?<![a-z])(?:ios|android|mobile)(?![a-z])", re.I)),
+    ("data_analytics", re.compile(r"(?<![a-z])(?:data[ -]+analyst|data[ -]+analytics|data[ -]+scientist|machine[ -]+learning|artificial[ -]+intelligence|ml[ -]+engineer|ai[ -]+engineer|bi[ -]+analyst|business[ -]+intelligence|insights?[ -]+analyst|decision[ -]+science)(?![a-z])", re.I)),
+    ("data_engineering", re.compile(r"(?<![a-z])(?:data[ -]+engineer|data[ -]+engineering|data[ -]+platform|etl[ -]+(?:developer|engineer)|database[ -]+(?:developer|engineer|administrator)|bi[ -]+developer|sql[ -]+developer)(?![a-z])", re.I)),
+    ("security", re.compile(r"(?<![a-z])(?:security|cyber|penetration|soc[ -]+analyst)(?![a-z])", re.I)),
+    ("embedded", re.compile(r"(?<![a-z])(?:embedded|firmware|electronics|hardware)(?![a-z])", re.I)),
+    ("networking", re.compile(r"(?<![a-z])(?:network|networking|noc)(?![a-z])", re.I)),
+    ("support", re.compile(r"(?<![a-z])(?:helpdesk|help[ -]+desk|application[ -]+support|technical[ -]+support|it[ -]+support|service[ -]+desk)(?![a-z])", re.I)),
+    ("research", re.compile(r"(?<![a-z])(?:research[ -]+(?:scientist|engineer|associate)|postdoc|postdoctoral)(?![a-z])", re.I)),
+    ("product_project", re.compile(r"(?<![a-z])(?:product[ -]+(?:owner|manager)|project[ -]+(?:manager|engineer)|programme[ -]+manager|delivery[ -]+manager|scrum[ -]+master)(?![a-z])", re.I)),
+)
+
+
+def role_function_families(title: str | None) -> set[str]:
+    text = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not text:
+        return set()
+    # A "test analyst" is QA, not a generic analyst.
+    if re.search(r"(?<![a-z])(?:test|qa|quality)[ -]+(?:analyst|engineer|specialist)(?![a-z])", text, re.I):
+        families = {"qa"}
+        if re.search(r"(?<![a-z])data[ -]+test(?![a-z])", text, re.I):
+            families.add("data_analytics")
+        return families
+    return {name for name, pat in _ROLE_FAMILY_PATTERNS if pat.search(text)}
+
+
+def role_function_conflicts(title1: str | None, title2: str | None) -> bool:
+    """True when two titles name materially different job functions.
+
+    Similar titles at the same employer are not enough to merge a different
+    function (e.g. Software Test Engineer vs Software Engineer).  Different
+    languages/skill parentheticals do not create a conflict.
+    """
+    if not title1 or not title2:
+        return False
+    return role_function_families(title1) != role_function_families(title2)
+
+
 def _host_family(host: str) -> str:
     h = host.lower().removeprefix("www.")
     if h.endswith("indeed.com"):
@@ -467,6 +516,8 @@ def _fuzzy_match(card: JobCard, row: dict, cid: dict, rid: dict) -> tuple[bool, 
         return False, "distinct_company"
     if seniority_conflicts(card.title, row.get("title")):
         return False, "distinct_seniority"
+    if role_function_conflicts(card.title, row.get("title")):
+        return False, "distinct_function"
     if not _locations_compatible(card.location_text, row.get("location_text")):
         return False, "distinct_location"
     if not (c1 and c2):
@@ -544,9 +595,35 @@ def resolve_detailed(card: JobCard, chash: str, pool: list[dict]) -> dict[str, A
             if seniority_conflicts(card.title, row.get("title")):
                 first_conflict = first_conflict or "same_url_different_seniority"
                 continue
+            if role_function_conflicts(card.title, row.get("title")):
+                # A legacy false merge attached a Software Test Engineer URL to a
+                # Software Engineer record; similar title/company alone is not
+                # enough for an exact-URL link either when functions differ.
+                first_conflict = first_conflict or "same_url_different_function"
+                continue
             if via_primary and _external_ids_conflict(cid, rid):
                 first_conflict = first_conflict or "same_url_different_external_id"
                 continue
+            if via_alt:
+                # A stale alternate URL on the same board must not absorb a
+                # different posting ID; cross-board alt URLs stay allowed when
+                # title/function/company agree.
+                bad_alt = False
+                for alt in row.get("_alt_sources") or []:
+                    if _url_key(alt.get("source_url")) not in url_keys:
+                        continue
+                    alt_id = extract_external_identity(
+                        source=alt.get("source"), source_job_id=alt.get("source_job_id"),
+                        url=alt.get("source_url"), title=card.title,
+                    )
+                    if (alt_id.get("host_family") == cid.get("host_family")
+                            and alt_id.get("external_id") and cid.get("external_id")
+                            and alt_id.get("external_id") != cid.get("external_id")):
+                        bad_alt = True
+                        break
+                if bad_alt:
+                    first_conflict = first_conflict or "same_url_different_external_id"
+                    continue
             return {
                 "canonical_hash": row["content_hash"],
                 "match_type": "exact_url",
@@ -574,6 +651,9 @@ def resolve_detailed(card: JobCard, chash: str, pool: list[dict]) -> dict[str, A
             if seniority_conflicts(card.title, row.get("title")):
                 first_conflict = first_conflict or "hash_collision_distinct_seniority"
                 continue
+            if role_function_conflicts(card.title, row.get("title")):
+                first_conflict = first_conflict or "hash_collision_distinct_function"
+                continue
             return {
                 "canonical_hash": row["content_hash"],
                 "match_type": "exact_hash",
@@ -591,6 +671,9 @@ def resolve_detailed(card: JobCard, chash: str, pool: list[dict]) -> dict[str, A
                     continue
                 if seniority_conflicts(card.title, row.get("title")):
                     first_conflict = first_conflict or "same_source_id_different_seniority"
+                    continue
+                if role_function_conflicts(card.title, row.get("title")):
+                    first_conflict = first_conflict or "same_source_id_different_function"
                     continue
                 return {
                     "canonical_hash": row["content_hash"],

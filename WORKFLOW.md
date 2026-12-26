@@ -1,4 +1,4 @@
-# Workflow and lessons learned (v0.5.3)
+# Workflow and lessons learned (v0.5.3; stabilization v0.5.13)
 
 One compact path from a request to a verified, honest answer:
 
@@ -175,6 +175,27 @@ get_status / manage_profiles list
   Bash/Base64/credential workarounds.
 - "Submitted" must never be written from an ambiguous portal response; keep
   `pending_verification`, verify, then update the same row idempotently.
+
+## Stabilization additions (v0.5.13)
+
+- Never edit `config.toml` destructively; the automatic last-good guard restores a truncated config
+  and test runs are confined to disposable paths.
+- Findings are captured before import and reconciled on resume; recover a lost internal `job_id`
+  via external ID/canonical URL, keep unresolved cases explicit, and never move `submitted`
+  history by similar title/company alone.
+- Candidate Match uses owner-confirmed conditions (including night-shift refusal), quote-to-skill
+  validation, degree-route alternatives and day-to-day duty evidence for Opportunity Value.
+- Interdisciplinary vacancy: evaluate once under the pinned `search_id`/CV, then separately with
+  the other active CV via `evaluate_jobs(job_ids=[...], cv_id=... )` WITHOUT `search_id`; label
+  both by CV and never merge evidence or change the search pin.
+- For protected pagination, preserve query/location/filters; one bounded transient retry may drop
+  only stale `ak_bmsc` (auth cookies preserved). Reed continues past an agency-heavy first page and
+  reports `stop_reason`; never weaken the agency filter.
+- `evaluate_jobs(completion_check=True)` hashes the same merged owner-profile applicant as
+  `evaluate_jobs`; do not treat a shortlist as stale when only config-vs-profile values differ.
+- Explicit field duties (soil/rock logging, in-situ testing, ground-investigation supervision)
+  establish permanent field travel even without the phrase "field-based"; apply field salary and
+  paid-expenses gates to those roles, and recognise plain `daily expenses` package lines.
 
 ## Verification map
 
