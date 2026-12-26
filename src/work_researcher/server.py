@@ -37,6 +37,7 @@ from . import applicant_profile as profile_mod
 from . import persistence as db
 from . import statement as statement_mod
 from . import tracker as tracker_mod
+from .browser import pacing_config
 from .config import Settings, ensure_dirs, load_settings, set_active_profile
 from .domain import JobCard, SearchParams
 from .providers import BROWSER_ONLY_NOTES, run_search
@@ -56,7 +57,7 @@ INSTRUCTIONS = (
     "keep the pin, a different role starts a NEW search_id; current user constraints override config "
     "defaults. (2) Run synonym queries with the same search_id + context_window=1000000, page via "
     "next_cursor; then browser pass with THIS server's browser_* tools only for applicable browser/blocked "
-    "sources (Indeed, GOV.UK Work Hub /jobs/search?keywords=..., Totaljobs if blocked, CV-Library, "
+    "sources (Indeed, GOV.UK Work Hub /jobs/search?keywords=..., Totaljobs browser-first, CV-Library, "
     "Glassdoor UK, LinkedIn manual) and submit_job_observations(search_id=...) BEFORE reporting. "
     "(3) Use get_job/list_stored_jobs (never Bash/SQL on the DB) -> fetch_job_description(search_id=..., "
     "job_ids=2-3) -> evaluate_jobs(search_id=..., constraints=...) for verified_match/verified_fail/unknown "
@@ -79,6 +80,7 @@ INSTRUCTIONS = (
     "pass structured arguments as JSON objects/arrays (never JSON strings). State persists after compaction: reuse search_id / "
     "cv_pinning / coverage / list_stored_jobs; retry a failed operation at most once with a different approach, "
     "then report an honest blocker.\n"
+    "V0.5.8 PACED ANTI-BOT POLICY (MANDATORY): Indeed, Totaljobs, Glassdoor, CV-Library, LinkedIn and learned/configured blocked hosts run in the real headed Edge profile with engine pacing (random 1-2s action delay, 2-4s navigation delay, max 3 consecutive navigations then 10-20s cooldown); do NOT pass headless=true, manually reopen pages in a burst, bypass delays, or open multiple protected pages in one call. get_status().browser_pacing shows the active policy; extra hosts are learned and persisted after the first challenge. On status/code=challenge_required or Cloudflare/Akamai/403/429: STOP automatic retries for that source immediately, keep already fetched data, ask the user to complete verification in the visible Edge window, then call browser_snapshot/browser_wait to confirm the real page; retry ONLY pending_challenge_job_ids once if needed. Never bypass CAPTCHA/MFA/paywall or automatically reopen a challenged URL. Use manual_review_url/direct link or the original employer/ATS posting when manual verification is unavailable. fetch_job_description processes at most ONE protected job per call (fast official ATS jobs stay batched) and returns challenge_required_job_ids, pending_challenge_job_ids and manual_review_urls; record browser-pass statuses honestly (challenge_required|manual_review|blocked...). "
     "V0.5.6 WORKFLOW (MANDATORY): search_jobs/browser_extract_cards/submit_job_observations are PRELIMINARY only. "
     "Pin explicit cv_id+role_domain on the first search_jobs and every NEW browser context; an existing search_id inherits its stored CV/domain and rejects conflicts "
     "(needs_cv_selection/cv_pin_conflict/domain_pin_conflict; NEVER silent Engineering Geology fallback). "
@@ -127,6 +129,10 @@ ResponseProfile = Literal["auto", "compact", "balanced", "wide"]
 _PAGE_BYTE_BUDGET = 28_000
 FETCH_BATCH_BUDGET_S = 24.0
 FETCH_ITEM_TIMEOUT_S = 12.0
+# Paced anti-bot sources process ONE shortlisted job per call, with extra time
+# for navigation delay/burst cooldown before the real Edge browser may load it.
+FETCH_PACED_BATCH_BUDGET_S = 45.0
+FETCH_PACED_ITEM_TIMEOUT_S = 40.0
 
 # Final serialized-response budget (Stage 2 card 01). The whole JSON-RPC line
 # (tool payload + MCP content wrapper + framing) is kept under 40 000 UTF-8
@@ -142,6 +148,7 @@ _SEARCH_COVERAGE_KEYS = (
     "source", "status", "method", "ok", "reason", "browser_required",
     "browser_fallback", "queries_attempted", "queries_ok", "queries_empty",
     "queries_error", "queries_blocked", "queries_browser_required",
+    "queries_challenge_required", "queries_manual_review",
     "queries_reused", "jobs_sum", "new_jobs_sum", "cards_sum",
     "unique_jobs_in_run",
 )
@@ -609,6 +616,8 @@ def _aggregate_source_coverage(
             "queries_error": 0,
             "queries_blocked": 0,
             "queries_browser_required": 0,
+            "queries_challenge_required": 0,
+            "queries_manual_review": 0,
             "queries_reused": 0,
             "jobs_sum": 0,
             "new_jobs_sum": 0,
@@ -632,6 +641,10 @@ def _aggregate_source_coverage(
             e["queries_blocked"] += 1
         elif st == "browser_required":
             e["queries_browser_required"] += 1
+        elif st == "challenge_required":
+            e["queries_challenge_required"] += 1
+        elif st == "manual_review":
+            e["queries_manual_review"] += 1
         elif st == "error":
             e["queries_error"] += 1
         if rep.get("reused"):
@@ -696,6 +709,12 @@ def _aggregate_source_coverage(
             elif "empty" in browser_statuses:
                 agg = "empty"
                 e["method"] = "browser"
+            elif "challenge_required" in browser_statuses:
+                agg = "challenge_required"
+                e["method"] = "browser"
+            elif "manual_review" in browser_statuses:
+                agg = "manual_review"
+                e["method"] = "browser"
             elif "blocked" in browser_statuses:
                 agg = "blocked"
             elif "error" in browser_statuses:
@@ -721,6 +740,10 @@ def _aggregate_source_coverage(
             agg = "not_configured"
         elif uniq == {"browser_required"}:
             agg = "browser_required"
+        elif uniq == {"challenge_required"}:
+            agg = "challenge_required"
+        elif uniq == {"manual_review"}:
+            agg = "manual_review"
         elif uniq == {"blocked"}:
             agg = "blocked"
         elif len(uniq) == 1:
@@ -728,7 +751,10 @@ def _aggregate_source_coverage(
         elif any(s in ("ok", "empty") for s in statuses):
             agg = "partial"
         else:
-            for priority in ("blocked", "browser_required", "not_configured", "skipped_by_domain", "error"):
+            for priority in (
+                "challenge_required", "manual_review", "blocked",
+                "browser_required", "not_configured", "skipped_by_domain", "error",
+            ):
                 if priority in uniq:
                     agg = priority
                     break
@@ -749,6 +775,8 @@ def _aggregate_source_coverage(
         "empty_sources": [e["source"] for e in entries if e["status"] == "empty"],
         "partial_sources": [e["source"] for e in entries if e["status"] == "partial"],
         "browser_required_sources": [e["source"] for e in entries if e["status"] == "browser_required"],
+        "challenge_required_sources": [e["source"] for e in entries if e["status"] == "challenge_required"],
+        "manual_review_sources": [e["source"] for e in entries if e["status"] == "manual_review"],
         "blocked_sources": [e["source"] for e in entries if e["status"] == "blocked"],
         "not_configured_sources": [e["source"] for e in entries if e["status"] == "not_configured"],
         "skipped_sources": [e["source"] for e in entries if e["status"] == "skipped_by_domain"],
@@ -1644,6 +1672,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         """Health/config snapshot + concise source_plan (built-in vs browser
         sources, readiness, fallback paths). Call first in a session."""
         await _auto_sync_cvs("get_status")
+        pacing_cfg = pacing_config(settings)
+        browser_first_sources = {
+            str(x).strip().lower() for x in pacing_cfg.get("browser_first_sources") or []
+            if str(x).strip()
+        }
         async with db.connect(settings.db_path) as conn:
             jobs = await db.count_rows(conn, "jobs")
             apps = await db.count_rows(conn, "applications")
@@ -1675,7 +1708,17 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             elif name == "reed":
                 s_type, ready, fallback = ("api" if key_ok else "html"), enabled, "HTML local search with pagination (no key needed)"
             elif name == "totaljobs":
-                s_type, ready, fallback = "html_or_browser", enabled, "if blocked/challenge page, search via browser_* tools"
+                if "totaljobs" in browser_first_sources:
+                    s_type, ready, fallback = (
+                        "browser", enabled,
+                        "browser-first paced visible Edge (random delays, burst cooldown, "
+                        "stop on challenge) → submit_job_observations",
+                    )
+                else:
+                    s_type, ready, fallback = (
+                        "html_or_browser", enabled,
+                        "if blocked/challenge page, use paced visible Edge browser_* tools",
+                    )
             elif name == "earthworks":
                 s_type, ready, fallback = "html_niche", enabled, "geoscience queries only; on reset check earthworks-jobs.com in browser"
             elif name == "jooble":
@@ -1695,9 +1738,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "ready": ready, "fallback": fallback,
             })
         for bname, note in (
-            ("indeed", "browser_open uk.indeed.com → submit_job_observations"),
-            ("cv-library", "browser_open www.cv-library.co.uk → submit_job_observations"),
-            ("glassdoor", "browser_open www.glassdoor.co.uk → submit_job_observations"),
+            ("indeed", "paced visible Edge browser_open uk.indeed.com → submit_job_observations"),
+            ("cv-library", "paced visible Edge browser_open www.cv-library.co.uk → submit_job_observations"),
+            ("glassdoor", "paced visible Edge browser_open www.glassdoor.co.uk → submit_job_observations"),
             ("linkedin", "careful/manual only (ToS); save links via submit_job_observations"),
         ):
             source_plan.append({
@@ -1763,6 +1806,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "playwright": pw,
             "browser_profile": str(settings.browser_profile_dir),
             "browser_channel": settings.browser.get("channel"),
+            "browser_pacing": pacing_config(settings),
             "search_profiles": {k: v.get("query") for k, v in settings.search_profiles.items()},
             "home": {
                 "location": settings.applicant.get("home_location"),
@@ -3046,6 +3090,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "external_identity": extra.get("external_identity"),
                     "verification_status": extra.get("verification_status"),
                     "attractiveness_reasons": extra.get("attractiveness_reasons"),
+                    "manual_review_required": bool(extra.get("manual_review_required")),
+                    "manual_review_reason": extra.get("manual_review_reason"),
+                    "manual_review_url": extra.get("manual_review_url"),
+                    "challenge_required_at": extra.get("challenge_required_at"),
                     "first_seen": job.get("first_seen"),
                     "last_seen": job.get("last_seen"),
                 })
@@ -3189,11 +3237,25 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         never overwrites a good description with a cookie stub, enforces a 24s batch budget
         and a per-item timeout so one slow page never discards the rest of the batch.
         Failed items are reported per item and may be retried by passing only their job_ids.
-        Re-runs seller, geo/work_mode, and requirements checks."""
+        Re-runs seller, geo/work_mode, and requirements checks.
+
+        Anti-bot protected sources (indeed/totaljobs/glassdoor/cv-library/linkedin and
+        configured extra hosts) are processed ONE job per call in the paced, visible
+        Edge profile. On the first challenge/403 the call stops that source WITHOUT
+        automatic retry, preserves already-fetched descriptions and returns
+        status=challenge_required + manual_review_urls + pending_challenge_job_ids;
+        ask the user to complete verification (or use the direct link/original ATS)
+        and retry only those IDs later."""
         from . import geo as geo_mod
         from . import requirements as req_mod
         from . import seller as seller_mod
-        from .browser import get_session
+        from .browser import (
+            ChallengeRequiredError,
+            detect_challenge_page,
+            get_session,
+            is_paced_url,
+            source_for_url,
+        )
 
         if not job_ids:
             return _error_payload("empty_ids", "job_ids list is empty",
@@ -3227,6 +3289,31 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 cv_id = cv_id or pin_cv
         batch_ids = clean_ids[:10]
         deferred_ids = clean_ids[10:]
+        # Keep fast official-ATS jobs batched, but NEVER open more than ONE
+        # protected page in a single call: trim at the first paced job and
+        # defer everything after it. If the first batch is all fast sources,
+        # keep the normal batch of 10; later paced jobs are trimmed next call.
+        paced_mode = False
+        url_by_id: dict[str, str] = {}
+        if batch_ids:
+            async with db.connect(settings.db_path) as pconn:
+                map_ids = clean_ids[:100]
+                marks_p = ",".join("?" * len(map_ids))
+                cur_p = await pconn.execute(
+                    f"SELECT id, url, apply_url FROM jobs WHERE id IN ({marks_p})",  # noqa: S608
+                    map_ids,
+                )
+                url_by_id = {str(r["id"]): (r["apply_url"] or r["url"] or "") for r in await cur_p.fetchall()}
+            first_paced_idx = next(
+                (i for i, jid in enumerate(batch_ids)
+                 if is_paced_url(settings, url_by_id.get(jid) or "")),
+                None,
+            )
+            if first_paced_idx is not None:
+                # Include preceding fast jobs + this one protected job only.
+                batch_ids = batch_ids[: first_paced_idx + 1]
+                deferred_ids = clean_ids[first_paced_idx + 1:]
+                paced_mode = True
 
         results: list[dict[str, Any]] = []
         jobs: list[dict[str, Any]] = []
@@ -3242,6 +3329,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     })
                 else:
                     jobs.append(job)
+        if jobs:
+            paced_mode = any(
+                is_paced_url(settings, (j.get("apply_url") or j.get("url") or "")) for j in jobs
+            )
         if not jobs:
             return {
                 "results": results, "requested": len(clean_ids),
@@ -3253,10 +3344,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
         sess = get_session(settings)
         batch_start = time.monotonic()
-        batch_budget_s = FETCH_BATCH_BUDGET_S
-        per_item_timeout_s = FETCH_ITEM_TIMEOUT_S
+        batch_budget_s = FETCH_PACED_BATCH_BUDGET_S if paced_mode else FETCH_BATCH_BUDGET_S
         remaining_ids: list[str] = list(deferred_ids)
         retryable_ids: list[str] = []
+        challenge_required_ids: list[str] = []
+        pending_challenge_job_ids: list[str] = []
+        manual_review_urls: list[dict[str, Any]] = []
         succeeded = 0
 
         async def _process(job: dict[str, Any], eval_res: dict[str, Any]) -> dict[str, Any]:
@@ -3344,6 +3437,12 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "closed_checked_at": checked_at,
                     "jd_is_stub": is_stub,
                 })
+                if not is_stub and not kept_old:
+                    for k in (
+                        "manual_review_required", "manual_review_reason",
+                        "manual_review_url", "challenge_required_at",
+                    ):
+                        extra.pop(k, None)
                 await conn.execute(
                     "UPDATE jobs SET description=?, fetched_at=?, extra=? WHERE id=?",
                     (final_desc, checked_at, json.dumps(extra, ensure_ascii=False), jid),
@@ -3371,6 +3470,31 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "closed_checked_at": checked_at,
                 "cv_used": cv_pick,
             }
+
+        async def _mark_job_challenge(jid: str, kind: str, url: str) -> None:
+            """Record challenge/manual-review state without consuming JD attempts."""
+            try:
+                async with db.connect(settings.db_path) as cconn:
+                    cur_c = await cconn.execute("SELECT extra FROM jobs WHERE id=?", (jid,))
+                    rc = await cur_c.fetchone()
+                    ex_c = {}
+                    if rc and rc["extra"]:
+                        try:
+                            ex_c = json.loads(rc["extra"] or "{}")
+                        except (TypeError, ValueError):
+                            ex_c = {}
+                    ex_c["last_description_fetch_error"] = f"challenge_required:{kind}"[:120]
+                    ex_c["challenge_required_at"] = now_iso()
+                    ex_c["manual_review_required"] = True
+                    ex_c["manual_review_reason"] = f"anti-bot challenge/403: {kind}"
+                    ex_c["manual_review_url"] = url
+                    await cconn.execute(
+                        "UPDATE jobs SET extra=? WHERE id=?",
+                        (json.dumps(ex_c, ensure_ascii=False), jid),
+                    )
+                    await cconn.commit()
+            except Exception:  # noqa: BLE001 - accounting must never break the batch
+                pass
 
         async def _bump_fetch_attempt(jid: str, reason: str) -> None:
             try:
@@ -3408,15 +3532,93 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "error_message": "no URL", "retryable": False,
                 })
                 continue
-            timeout_s = min(per_item_timeout_s, max(2.0, remaining_budget))
+            job_paced = is_paced_url(settings, url)
+            item_timeout_s = FETCH_PACED_ITEM_TIMEOUT_S if job_paced else FETCH_ITEM_TIMEOUT_S
+            timeout_s = min(item_timeout_s, max(2.0, remaining_budget))
 
             async def _do_fetch(target_url: str = url) -> dict[str, Any]:
-                await sess.open(target_url)
+                # Keep the single-argument call contract used by test doubles and
+                # existing wrappers; BrowserSession.open returns the challenge
+                # payload directly when the protected page is blocked.
+                opened = await sess.open(target_url)
+                if isinstance(opened, dict) and opened.get("status") == "challenge_required":
+                    raise ChallengeRequiredError(opened)
+                if isinstance(opened, dict) and opened.get("ok") is False and opened.get("code") == "pacing_blocked":
+                    raise ChallengeRequiredError(opened)
                 await sess._active().wait_for_timeout(900)
-                return await sess.evaluate(_EXTRACT_JD_JS) or {}
+                payload = await sess.evaluate(_EXTRACT_JD_JS) or {}
+                open_status = opened.get("http_status") if isinstance(opened, dict) else None
+                open_title = opened.get("title") if isinstance(opened, dict) else ""
+                text_sample = str(payload.get("text") or payload.get("body_text_sample") or "")
+                if detect_challenge_page(open_status, open_title, text_sample):
+                    note_fn = getattr(sess, "note_challenge", None)
+                    ch = (
+                        note_fn(target_url, open_status, open_title, text_sample,
+                                action="fetch_job_description")
+                        if callable(note_fn) else None
+                    )
+                    raise ChallengeRequiredError({
+                        "status": "challenge_required",
+                        "source": source_for_url(target_url, settings),
+                        "challenge": ch,
+                        "http_status": open_status,
+                        "error": "Anti-bot challenge detected while fetching description — automatic retries are disabled.",
+                        "next_action": (
+                            "Ask the user to complete verification in the visible Edge window, then call "
+                            "browser_snapshot/browser_wait and retry only pending_challenge_job_ids once; "
+                            "otherwise use manual_review_urls/direct link or resolve the original employer/ATS posting."
+                        ),
+                    })
+                return payload
 
             try:
                 eval_res = await asyncio.wait_for(_do_fetch(), timeout=timeout_s)
+            except ChallengeRequiredError as exc:
+                blocked = exc.payload
+                ch = blocked.get("challenge") if isinstance(blocked.get("challenge"), dict) else {}
+                kind = str(ch.get("kind") or "challenge")
+                src = source_for_url(url, settings)
+                await _mark_job_challenge(job["id"], kind, url)
+                # Stop this source on the first challenge: no automatic retry.
+                block_map = {
+                    k: ch.get(k) for k in (
+                        "kind", "http_status", "title", "marker", "url", "detected_at",
+                    ) if ch.get(k) is not None
+                }
+                results.append({
+                    "job_id": job["id"], "ok": False, "status": "challenge_required",
+                    "url": url, "source": src,
+                    "manual_review_url": blocked.get("manual_review_url") or url,
+                    "challenge": block_map,
+                    "user_action_required": True,
+                    "retryable": False,
+                    "error": {
+                        "code": "challenge_required",
+                        "message": blocked.get("error") or "Anti-bot challenge detected",
+                        "retryable": False,
+                        "next_action": blocked.get("next_action") or (
+                            "Complete the verification in the visible Edge window (or use the direct link/"
+                            "original source), then retry only pending_challenge_job_ids once."
+                        ),
+                        "auto_retry": False,
+                    },
+                    "error_message": f"challenge_required: {kind}",
+                })
+                challenge_required_ids.append(job["id"])
+                manual_review_urls.append({"job_id": job["id"], "url": url, "source": src})
+                all_remaining_ids = [j["id"] for j in jobs[idx + 1:]] + deferred_ids
+                pending_same = [
+                    job["id"],
+                    *[
+                        rid for rid in all_remaining_ids
+                        if source_for_url(url_by_id.get(rid, ""), settings) == src
+                    ],
+                ]
+                for pid in pending_same:
+                    if pid not in pending_challenge_job_ids:
+                        pending_challenge_job_ids.append(pid)
+                remaining_ids = [j["id"] for j in jobs[idx + 1:]] + deferred_ids
+                break
             except asyncio.TimeoutError:
                 retryable_ids.append(job["id"])
                 await _bump_fetch_attempt(job["id"], f"timeout after {timeout_s:.1f}s")
@@ -3471,12 +3673,22 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "failed": len(results) - succeeded,
             "remaining_job_ids": remaining_ids,
             "retryable_job_ids": retryable_ids,
+            "challenge_required_job_ids": challenge_required_ids,
+            "pending_challenge_job_ids": pending_challenge_job_ids,
+            "manual_review_urls": manual_review_urls,
+            "user_action_required": bool(challenge_required_ids),
+            "auto_retry": False if challenge_required_ids else None,
             "has_more": bool(remaining_ids),
             "truncated": False,
             "page_limited_by_budget": bool(remaining_ids),
             "note": (
-                f"Batch budget ({batch_budget_s:.0f}s) reached; call again for remaining_job_ids"
-                if remaining_ids else ("partial: retry retryable_job_ids only" if retryable_ids else "ok")
+                "Anti-bot challenge/403 stopped this source; automatic retry is disabled. Complete "
+                "verification in the visible Edge window (or use manual_review_urls/original source), "
+                "then call browser_snapshot/browser_wait and retry only pending_challenge_job_ids once."
+                if challenge_required_ids else (
+                    f"Batch budget ({batch_budget_s:.0f}s) reached; call again for remaining_job_ids"
+                    if remaining_ids else ("partial: retry retryable_job_ids only" if retryable_ids else "ok")
+                )
             ),
         }
 
@@ -3854,7 +4066,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         Validates each item; one bad row never discards valid rows. `source_statuses`
         records an honest browser pass even with zero findings, e.g.
         {"cv-library": "empty", "glassdoor": "partial"}; allowed statuses are
-        ok|empty|partial|blocked|browser_required|error.
+        ok|empty|partial|blocked|browser_required|error|challenge_required|manual_review.
 
         Compact default returns <=6 KB pages of concise per-job records (id/title/
         company/location/preliminary score/status/url/<=200-char rationale) with
@@ -3865,7 +4077,10 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         from .textutils import is_salary_estimate_text, parse_salary
 
         status_map: dict[str, str] = {}
-        allowed_statuses = {"ok", "empty", "partial", "blocked", "browser_required", "error"}
+        allowed_statuses = {
+            "ok", "empty", "partial", "blocked", "browser_required", "error",
+            "challenge_required", "manual_review",
+        }
         for raw_src, raw_st in (source_statuses or {}).items():
             src = str(raw_src or "").strip().lower()
             st = str(raw_st or "").strip().lower()
@@ -3875,7 +4090,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 return _error_payload(
                     "invalid_source_status",
                     f"invalid status {st!r} for source {src!r}",
-                    next_action="use ok|empty|partial|blocked|browser_required|error",
+                    next_action=("use ok|empty|partial|blocked|browser_required|error|"
+                                 "challenge_required|manual_review"),
                 )
             status_map[src] = st
         valid_cards: list[JobCard] = []

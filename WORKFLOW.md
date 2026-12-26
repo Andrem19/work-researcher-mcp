@@ -11,7 +11,8 @@ get_status / manage_profiles list
          forms (light + open Shadow DOM + iframes), compact browser_open/set/upload/click,
          include_snapshot=true only when full DOM/text is needed; submit_job_observations
   → list_stored_jobs(search_id) / get_job (no SQL, no Bash on the DB)
-  → fetch_job_description(search_id, job_ids=[2–3])  (24s budget; retry failed only)
+  → fetch_job_description(search_id, job_ids=[2–3])  (24s budget; retry failed only;
+     paced protected sources: ONE job per call, stop on challenge)
   → evaluate_jobs(search_id, job_ids, constraints=<current request>)
       → compact final Candidate Match pages (<=6 KB); include_matrix/compact=false for full matrix
       → hard gates verified_match / verified_fail / unknown + source URL + date
@@ -102,6 +103,17 @@ get_status / manage_profiles list
   `actual_cv_id`/`actual_cv_filename`. Unknown/ambiguous result → `pending_verification`
   (never submit, never resubmit); repeats are idempotent; foreign/mismatched confirmations
   are refused.
+- **Paced anti-bot browser (v0.5.8):** anti-bot protected sources (Indeed, Totaljobs,
+  Glassdoor, CV-Library, LinkedIn + configured/learned blocked hosts) always use the
+  real headed Edge profile with engine pacing (1-2s action delay, 2-4s navigation delay,
+  max 3 consecutive navigations then 10-20s cooldown); official ATS/API pages are not
+  slowed. Challenge/403/429/Cloudflare/Akamai returns `status="challenge_required"` with
+  `user_action_required=true`, `auto_retry=false`, `manual_review_url`, stops that source,
+  preserves already fetched data and never reopens automatically. `fetch_job_description`
+  keeps fast ATS jobs batched but includes at most one protected job per call and returns
+  `challenge_required_job_ids`/`pending_challenge_job_ids`/`manual_review_urls`; manual
+  verification in visible Edge (confirm via `browser_snapshot`/`browser_wait`) is required
+  before any one-time retry, otherwise use manual review/direct link and honest status.
 - **Browser bridge:** `browser_upload` accepts one concrete file inside the profile
   `cv_dir`/`data_dir` (hidden input, chooser, iframe and popup supported), verifies
   filename+size and returns `upload.confirmed`/`sha256`; refs are stable per DOM node and

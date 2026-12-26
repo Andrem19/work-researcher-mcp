@@ -26,15 +26,15 @@ REGISTRY: dict[str, str] = {
 BROWSER_BOARDS: dict[str, dict[str, str]] = {
     "indeed": {
         "status": "browser_required",
-        "fallback": "browser_open https://uk.indeed.com/jobs?q=<keywords>&l=<location> → scrape cards → submit_job_observations(search_id=...)",
+        "fallback": "paced visible Edge: browser_open https://uk.indeed.com/jobs?q=<keywords>&l=<location> → extract_cards → submit_job_observations(search_id=...); stop on challenge",
     },
     "cv-library": {
         "status": "browser_required",
-        "fallback": "browser_open https://www.cv-library.co.uk/search-jobs?keywords=<keywords> → submit_job_observations(search_id=...)",
+        "fallback": "paced visible Edge: browser_open https://www.cv-library.co.uk/search-jobs?keywords=<keywords> → submit_job_observations(search_id=...); stop on challenge",
     },
     "glassdoor": {
         "status": "browser_required",
-        "fallback": "browser_open https://www.glassdoor.co.uk → select UK country/region → search → submit_job_observations(search_id=...)",
+        "fallback": "paced visible Edge: browser_open https://www.glassdoor.co.uk → select UK country/region → search → submit_job_observations(search_id=...); stop on challenge",
     },
     "linkedin": {
         "status": "skipped_by_domain",
@@ -51,9 +51,9 @@ NON_RETRYABLE_PRIOR = frozenset({
 })
 
 BROWSER_ONLY_NOTES = {
-    "indeed": "Indeed blocks non-browser clients. Use the harness browser "
-              "(or work-researcher browser tools) and submit_job_observations.",
-    "cv-library": "CV-Library blocks non-browser clients. Same as Indeed.",
+    "indeed": "Indeed blocks non-browser clients. Use the paced visible Edge "
+              "work-researcher browser tools, stop on challenge, submit_job_observations.",
+    "cv-library": "CV-Library blocks non-browser clients. Use paced visible Edge; stop on challenge.",
     "linkedin": "LinkedIn aggressively blocks automation and its ToS forbid it. "
                 "Manual or careful browser use only.",
     "glassdoor": "Glassdoor blocks non-browser clients. Browser only — select the UK "
@@ -158,6 +158,21 @@ async def run_search(
                 reused=True,
             )
             return name, [], rep
+        pacing_cfg = (settings.browser or {}).get("pacing") or {}
+        browser_first = {
+            str(x).strip().lower() for x in pacing_cfg.get("browser_first_sources") or []
+            if str(x).strip()
+        }
+        if name in browser_first and getattr(mod, "__name__", "") == REGISTRY.get(name):
+            # Totaljobs HTTP is consistently blocked by Akamai challenge; route
+            # the real provider straight to the paced visible Edge browser pass.
+            return name, [], ProviderReport(
+                provider=name, ok=True, status="browser_required", jobs=0,
+                error=("browser-first policy: HTTP anti-bot challenge risk — use the paced "
+                       "visible Edge browser via browser_open and submit_job_observations"),
+                duration_ms=0, method="browser", query=query.query,
+                browser_required=True, browser_fallback=fallback,
+            )
         if not hasattr(mod, "fetch"):
             return name, [], ProviderReport(
                 provider=name, ok=True, status="browser_required", jobs=0,

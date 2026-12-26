@@ -1,4 +1,4 @@
-# Work Researcher MCP v0.5.6
+# Work Researcher MCP v0.5.8
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -13,8 +13,9 @@ embedded browser with persistent logins.
 you: "find trainee/junior jobs within 25 miles, or remote"
       │
       ▼
-search_jobs ──► Totaljobs, Reed, Adzuna, Earthworks (HTTP/API)
-      │         + Indeed/CV-Library/GOV.UK via the agent's browser
+search_jobs ──► Reed, Adzuna, Earthworks (HTTP/API)
+      │         + Totaljobs browser-first; Indeed/CV-Library/Glassdoor/GOV.UK
+      │           via the paced visible-Edge browser
       ▼
 dedup + rank + filter:
   ✂ cross-board duplicates merged
@@ -33,10 +34,11 @@ record_application ──► SQLite memory: never apply to the same job twice
 
 ## Features
 
-- **Multi-board search** — Totaljobs, Reed, Earthworks over plain HTTP;
-  Adzuna and Jooble via free API keys; browser-only boards (Indeed,
-  CV-Library, LinkedIn, GOV.UK Work Hub) feed into the same store through
-  `submit_job_observations`.
+- **Multi-board search** — Reed and Earthworks over plain HTTP (Adzuna and
+  Jooble via free API keys); Totaljobs is browser-first and anti-bot
+  protected boards (Indeed, CV-Library, Glassdoor, LinkedIn, GOV.UK Work
+  Hub) feed into the same store through `submit_job_observations` using the
+  paced visible-Edge policy (v0.5.8).
 - **Cross-board deduplication** — the same vacancy posted on several boards
   merges into one canonical job (exact hash + fuzzy title/company matching).
 - **Paid-training-ad guard** — course marketing dressed up as "trainee"
@@ -173,6 +175,49 @@ drive_file_id = "1pLauXGAd-Z9SGsacZisp0BXj6qhpaYnJ"
   warning; never delete working files or corrupt the index. A local file that
   is missing/corrupt while Drive is unreachable is marked unavailable and the
   MCP refuses to start/record an application with an unverified CV.
+
+## v0.5.8: Paced anti-bot browser architecture for protected job boards
+
+Production history showed repeated anti-bot refusals concentrated on **Totaljobs**
+(Akamai `Challenge Validation`, 131 HTTP challenge hits across recent runs), **Indeed**
+(Cloudflare/403), **Glassdoor** detail pages (403), **CV-Library** (403) and a few
+corporate portals (`adnoc.ae`, `qatarenergy.qa`, `saipem.com`, `geoxyz.com`). v0.5.8
+moves those sources to a careful, human-paced visible browser workflow without trying to
+defeat protection:
+
+- **Paced visible Edge:** Indeed, Totaljobs, Glassdoor, CV-Library, LinkedIn and configured
+  blocked hosts always open in the real headed Edge persistent profile (even if
+  `headless=true` was requested); official ATS/API sources are not slowed.
+- **Engine-controlled pacing:** random 1-2s before click/set/type/press/upload, random
+  2-4s before each navigation, max 3 consecutive navigations per source, then a 10-20s
+  burst cooldown. Read-only snapshot/extract/wait calls are not slowed. `get_status()`
+  exposes `browser_pacing`.
+- **Browser-first Totaljobs:** `search_jobs` skips the repeatedly challenged HTTP provider
+  and returns a browser fallback; browser-pass observations and `challenge_required` /
+  `manual_review` statuses are aggregated honestly in source coverage.
+- **Stop-on-challenge, no auto retry:** Cloudflare/Akamai/403/429 pages return
+  `status="challenge_required"`, `user_action_required=true`, `auto_retry=false`,
+  `manual_review_url` and `challenge.kind`; the source stops immediately and preserves
+  fetched data. The agent asks the user to complete verification in visible Edge, confirms
+  with `browser_snapshot`/`browser_wait`, and retries only pending challenge IDs once;
+  otherwise it uses the direct/original employer link. CAPTCHA/MFA/paywall bypass and
+  stealth/proxy tricks are explicitly forbidden.
+- **One protected page at a time:** `fetch_job_description` keeps fast official-ATS jobs
+  batched but trims a batch at the first protected job and returns
+  `challenge_required_job_ids`, `pending_challenge_job_ids`, `manual_review_urls`; job
+  extras persist `manual_review_required`, `manual_review_reason`, `manual_review_url`,
+  `challenge_required_at` without consuming description attempts.
+- **Learned hosts:** hosts that serve their first challenge are paced automatically and
+  persisted to `data/pacing_learned_hosts.json`; historical blocked corporate portals are
+  in `[browser.pacing].extra_paced_hosts` defaults.
+- **Skill/instructions v0.5.8:** adds a mandatory Paced anti-bot policy to the local
+  Work Researcher Skill and server instructions, including honest manual-review fallback.
+- **Verification:** 298 tests pass on Windows and WSL Linux (12 new v0.5.8 pacing/challenge
+  tests); controlled real Edge (msedge) scenario verified forced headed launch, pacing delay,
+  `challenge_required` (`auto_retry=false`) and immediate block of repeated open; production
+  SQLite audited read-only (95 searches in last 3 days; Totaljobs 131 HTTP blocked hits /
+  166 all-history challenge responses; Indeed browser pass 8 blocked vs 5 ok; Glassdoor 8
+  partial vs 3 ok). No real applications submitted (`AWAITING_USER_SELECTION`).
 
 ## v0.5.6: Workflow reliability & production acceptance — mandatory evaluation, CV pinning, completeness and Browser Extract Cards
 

@@ -21,11 +21,13 @@ import asyncio
 import hashlib
 import json
 import os
+import random
 import re
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .config import Settings
 from .textutils import detect_currency
@@ -1780,6 +1782,7 @@ _EXTRACT_CARDS_JS = r"""
   if (next) { delete next.score; delete next._delta; }
   return {
     url: location.href, title: document.title || '',
+    body_text_sample: clean(document.body && document.body.innerText || '', 2000),
     cards, pagination: next,
     shadow_roots_visited: roots.length - 1, next_ref: nextRef,
   };
@@ -2281,6 +2284,457 @@ class BrowserError(RuntimeError):
     pass
 
 
+class ChallengeRequiredError(RuntimeError):
+    """Raised by batch helpers when an anti-bot challenge stops the source."""
+
+    def __init__(self, payload: dict[str, Any]):
+        super().__init__(str(payload.get("error") or "challenge_required"))
+        self.payload = dict(payload)
+
+
+# Sources known to serve Cloudflare/Akamai anti-bot challenges. These are paced
+# ONLY when the browser is driven on them; official ATS/API sources are untouched.
+SOURCE_HOST_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "indeed": ("indeed.com", "indeed.co.uk", "indeed.ie", "indeed.ca", "indeed.com.au"),
+    "totaljobs": ("totaljobs.com",),
+    "glassdoor": ("glassdoor.co.uk", "glassdoor.com", "glassdoor.ie"),
+    "cv-library": ("cv-library.co.uk",),
+    "linkedin": ("linkedin.com",),
+}
+
+PACING_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "force_headed": True,
+    "paced_sources": ["indeed", "totaljobs", "glassdoor", "cv-library", "linkedin"],
+    "extra_paced_hosts": ["adnoc.ae", "qatarenergy.qa", "saipem.com", "geoxyz.com"],
+    "persist_learned_hosts": True,
+    "browser_first_sources": ["totaljobs"],
+    "click_delay_min_s": 1.0,
+    "click_delay_max_s": 2.0,
+    "navigation_delay_min_s": 2.0,
+    "navigation_delay_max_s": 4.0,
+    "max_consecutive_navigations": 3,
+    "burst_cooldown_min_s": 10.0,
+    "burst_cooldown_max_s": 20.0,
+}
+
+_CLOUDFLARE_MARKERS = (
+    "just a moment", "checking your browser", "verify you are human",
+    "cf-turnstile", "cf-chl", "cf_chl", "challenges.cloudflare.com",
+    "attention required! | cloudflare", "enable javascript and cookies to continue",
+    "cloudflare ray id",
+)
+_AKAMAI_MARKERS = (
+    "challenge validation", "cp_clge_done", "akamai bot manager",
+    "reference #18.", "akamai reference",
+)
+
+
+def url_hostname(url_or_host: str | None) -> str:
+    raw = str(url_or_host or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        try:
+            host = (urlparse(raw).hostname or "").lower()
+        except Exception:  # noqa: BLE001
+            host = ""
+    else:
+        host = raw.split("/")[0].split(":")[0].lower()
+    return host.removeprefix("www.")
+
+
+def source_for_host(host: str) -> str:
+    h = str(host or "").strip().lower().removeprefix("www.")
+    if not h:
+        return "unknown"
+    for source, suffixes in SOURCE_HOST_SUFFIXES.items():
+        for suffix in suffixes:
+            if h == suffix or h.endswith("." + suffix):
+                return source
+    return h
+
+
+def pacing_config(settings: Settings) -> dict[str, Any]:
+    browser_cfg = getattr(settings, "browser", None) or {}
+    raw = browser_cfg.get("pacing") if isinstance(browser_cfg, dict) else None
+    cfg = dict(PACING_DEFAULTS)
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if key in ("paced_sources", "extra_paced_hosts", "browser_first_sources"):
+                if isinstance(value, (list, tuple, set)):
+                    cfg[key] = [str(x) for x in value if str(x).strip()]
+                continue
+            cfg[key] = value
+    return cfg
+
+
+def _learned_hosts_path(settings: Settings | Any) -> Path | None:
+    data_dir = getattr(settings, "data_dir", None)
+    if not data_dir:
+        return None
+    try:
+        return Path(data_dir) / "pacing_learned_hosts.json"
+    except (TypeError, ValueError):
+        return None
+
+
+def _load_learned_hosts(settings: Settings | Any) -> list[str]:
+    path = _learned_hosts_path(settings)
+    if path is None or not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return []
+    items = raw.get("hosts") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        return []
+    out: list[str] = []
+    for item in items:
+        host = str(item or "").strip().lower().removeprefix("www.")
+        if host and host not in out and len(host) <= 253:
+            out.append(host)
+    return out[:200]
+
+
+def _save_learned_hosts(settings: Settings | Any, hosts: set[str] | list[str]) -> None:
+    path = _learned_hosts_path(settings)
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        hosts_sorted = sorted({
+            str(h).strip().lower().removeprefix("www.")
+            for h in hosts if str(h).strip()
+        })
+        payload = json.dumps({"hosts": hosts_sorted}, ensure_ascii=False, indent=2)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def is_paced_url(settings: Settings, url: str | None) -> bool:
+    """True only for configured/learned anti-bot sources (no ATS/API slowdown)."""
+    cfg = pacing_config(settings)
+    if not bool(cfg.get("enabled", True)):
+        return False
+    host = url_hostname(url)
+    if not host:
+        return False
+    paced = {str(x).strip().lower() for x in cfg.get("paced_sources") or [] if str(x).strip()}
+    if source_for_host(host) in paced:
+        return True
+    extras = [str(x).strip().lower().removeprefix("www.") for x in cfg.get("extra_paced_hosts") or [] if str(x).strip()]
+    if any(host == x or host.endswith("." + x) for x in extras):
+        return True
+    if bool(cfg.get("persist_learned_hosts", True)):
+        learned = _load_learned_hosts(settings)
+        return any(host == x or host.endswith("." + x) for x in learned)
+    return False
+
+
+def detect_challenge_page(http_status: Any, title: str | None, text: str | None) -> dict[str, Any] | None:
+    """Classify Cloudflare/Akamai/403/429 anti-bot pages; None for normal pages."""
+    try:
+        status = int(http_status) if http_status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    t = str(title or "").strip()
+    raw_text = str(text or "")
+    title_low = t.lower()
+    hay = (title_low + " " + raw_text[:3000].lower())
+    kind = None
+    marker = None
+    for m in _CLOUDFLARE_MARKERS:
+        if m in hay:
+            kind, marker = "cloudflare", m
+            break
+    if kind is None:
+        for m in _AKAMAI_MARKERS:
+            if m in hay:
+                kind, marker = "akamai", m
+                break
+    if kind is None and "access denied" in title_low:
+        kind, marker = "access_denied", "title:access denied"
+    if kind is None and status in (401, 403) and "access denied" in hay:
+        kind, marker = "access_denied", "access denied"
+    if kind is None and status == 429:
+        kind, marker = "rate_limited", "HTTP 429"
+    if kind is None and status == 403:
+        kind, marker = "http_403", "HTTP 403"
+    if kind is None:
+        return None
+    return {
+        "detected": True,
+        "kind": kind,
+        "http_status": status,
+        "title": t[:160],
+        "marker": marker,
+    }
+
+
+class PacingPolicy:
+    """Careful paced browser policy for anti-bot protected job boards.
+
+    - real headed Edge/profile is enforced by BrowserSession when force_headed;
+    - random 1-2s delay before interactive actions (click/type/set/press/upload);
+    - random 2-4s delay before each new navigation;
+    - at most N consecutive navigations, then a 10-20s burst cooldown;
+    - first challenge/403 stops the source: no automatic retry, user_action_required.
+    Only paced hosts are affected; all other sites stay fast.
+    """
+
+    def __init__(self, settings: Settings):
+        cfg = pacing_config(settings)
+        self.settings = settings
+        self.config = cfg
+        self.enabled = bool(cfg.get("enabled", True))
+        self.force_headed = bool(cfg.get("force_headed", True))
+        self.paced_sources = {
+            str(x).strip().lower() for x in cfg.get("paced_sources") or [] if str(x).strip()
+        }
+        self.extra_hosts = [
+            str(x).strip().lower().removeprefix("www.")
+            for x in cfg.get("extra_paced_hosts") or [] if str(x).strip()
+        ]
+        self.click_min = max(0.0, float(cfg.get("click_delay_min_s", 1.0)))
+        self.click_max = max(self.click_min, float(cfg.get("click_delay_max_s", 2.0)))
+        self.nav_min = max(0.0, float(cfg.get("navigation_delay_min_s", 2.0)))
+        self.nav_max = max(self.nav_min, float(cfg.get("navigation_delay_max_s", 4.0)))
+        self.max_consecutive_navigations = max(1, int(cfg.get("max_consecutive_navigations", 3)))
+        self.cooldown_min = max(0.0, float(cfg.get("burst_cooldown_min_s", 10.0)))
+        self.cooldown_max = max(self.cooldown_min, float(cfg.get("burst_cooldown_max_s", 20.0)))
+        # Injectable clock/random/sleep hooks keep unit tests deterministic.
+        self._random = random.uniform
+        self._sleep = asyncio.sleep
+        self._clock = time.monotonic
+        self._last_action: dict[str, float] = {}
+        self._last_navigation: dict[str, float] = {}
+        self._nav_count: dict[str, int] = {}
+        self._cooldown_until: dict[str, float] = {}
+        self._challenge: dict[str, dict[str, Any]] = {}
+        self.persist_learned_hosts = bool(cfg.get("persist_learned_hosts", True))
+        self._learned_hosts: set[str] = (
+            set(_load_learned_hosts(settings)) if self.persist_learned_hosts else set()
+        )
+        self.events: list[dict[str, Any]] = []
+
+    # -- host/source helpers ------------------------------------------------
+    def host_of(self, url_or_host: str | None) -> str:
+        return url_hostname(url_or_host)
+
+    def source_key(self, url_or_host: str | None) -> str:
+        host = self.host_of(url_or_host)
+        if not host:
+            return "unknown"
+        mapped = source_for_host(host)
+        if mapped != host:
+            return mapped
+        for extra in self.extra_hosts:
+            if host == extra or host.endswith("." + extra):
+                return extra
+        for learned in sorted(self._learned_hosts, key=len, reverse=True):
+            if host == learned or host.endswith("." + learned):
+                return learned
+        return host
+
+    def is_paced_host(self, url_or_host: str | None) -> bool:
+        if not self.enabled:
+            return False
+        host = self.host_of(url_or_host)
+        if not host:
+            return False
+        key = self.source_key(url_or_host)
+        if key in self.paced_sources:
+            return True
+        if any(host == x or host.endswith("." + x) for x in self.extra_hosts):
+            return True
+        if any(host == x or host.endswith("." + x) for x in self._learned_hosts):
+            return True
+        return False
+
+    def _record(self, event: str, **fields: Any) -> None:
+        item = {"event": event, "at": round(self._clock(), 3), **fields}
+        self.events.append(item)
+        if len(self.events) > 200:
+            self.events = self.events[-200:]
+
+    def _uniform(self, lo: float, hi: float) -> float:
+        if hi <= lo:
+            return float(lo)
+        try:
+            value = float(self._random(lo, hi))
+        except Exception:  # noqa: BLE001
+            value = (lo + hi) / 2.0
+        return round(max(lo, min(hi, value)), 2)
+
+    # -- challenge state ----------------------------------------------------
+    def active_challenge(self, url: str | None) -> dict[str, Any] | None:
+        key = self.source_key(url)
+        state = self._challenge.get(key)
+        return dict(state) if isinstance(state, dict) and state.get("active") else None
+
+    def mark_challenge(self, url: str, detection: dict[str, Any], *,
+                       action: str = "open", http_status: Any = None) -> dict[str, Any]:
+        host = self.host_of(url)
+        key = self.source_key(url)
+        if host:
+            self._learned_hosts.add(host)
+            if self.persist_learned_hosts:
+                _save_learned_hosts(self.settings, self._learned_hosts)
+        state = {
+            "active": True,
+            "source": key,
+            "host": host,
+            "kind": str(detection.get("kind") or "challenge"),
+            "http_status": detection.get("http_status", http_status),
+            "title": detection.get("title"),
+            "marker": detection.get("marker"),
+            "url": url,
+            "action": action,
+            "detected_at": round(self._clock(), 3),
+        }
+        self._challenge[key] = state
+        self._nav_count[key] = 0
+        self._cooldown_until.pop(key, None)
+        self._record("challenge_detected", source=key, host=host, kind=state["kind"],
+                     http_status=state.get("http_status"), url=url, action=action)
+        return dict(state)
+
+    def observe_page(self, url: str | None, title: str | None, text: str | None, *,
+                     http_status: Any = None, action: str = "page_observe") -> dict[str, Any] | None:
+        detection = detect_challenge_page(http_status, title, text)
+        key = self.source_key(url)
+        if detection:
+            return self.mark_challenge(str(url or ""), detection, action=action, http_status=http_status)
+        if key in self._challenge:
+            # Only clear after a visible real page has appeared (e.g. the user
+            # completed the challenge and browser_snapshot/browser_wait shows it).
+            if str(title or "").strip() or len(str(text or "").strip()) >= 30:
+                self._challenge.pop(key, None)
+                self._nav_count[key] = 0
+                self._cooldown_until.pop(key, None)
+                self._record("challenge_cleared", source=key, url=url)
+        return None
+
+    def _challenge_blocked(self, key: str, challenge: dict[str, Any], action: str) -> dict[str, Any]:
+        return {
+            "paced": True,
+            "blocked": True,
+            "blocked_reason": "challenge_active",
+            "source": key,
+            "action": action,
+            "challenge": dict(challenge),
+        }
+
+    # -- timing -------------------------------------------------------------
+    async def before_navigation(self, url: str) -> dict[str, Any]:
+        if not self.is_paced_host(url):
+            return {"paced": False}
+        key = self.source_key(url)
+        active = self.active_challenge(url)
+        if active:
+            return self._challenge_blocked(key, active, "open")
+        navs = int(self._nav_count.get(key, 0))
+        burst = 0.0
+        if navs >= self.max_consecutive_navigations:
+            burst = self._uniform(self.cooldown_min, self.cooldown_max)
+            await self._sleep(burst)
+            self._nav_count[key] = 0
+            navs = 0
+        delay = self._uniform(self.nav_min, self.nav_max)
+        await self._sleep(delay)
+        self._nav_count[key] = navs + 1
+        self._last_navigation[key] = self._clock()
+        info = {
+            "paced": True,
+            "source": key,
+            "host": self.host_of(url),
+            "action": "open",
+            "delay_s": round(delay + burst, 2),
+            "navigation_delay_s": round(delay, 2),
+            "burst_cooldown_s": round(burst, 2),
+            "consecutive_navigations": navs + 1,
+            "max_consecutive_navigations": self.max_consecutive_navigations,
+        }
+        self._record("navigation_paced", **{k: info[k] for k in ("source", "delay_s", "burst_cooldown_s", "consecutive_navigations")}, url=url)
+        return info
+
+    async def before_action(self, url: str | None, action: str) -> dict[str, Any]:
+        if not self.is_paced_host(url):
+            return {"paced": False}
+        key = self.source_key(url)
+        active = self.active_challenge(url)
+        if active:
+            return self._challenge_blocked(key, active, action)
+        navs = int(self._nav_count.get(key, 0))
+        burst = 0.0
+        if navs >= self.max_consecutive_navigations:
+            burst = self._uniform(self.cooldown_min, self.cooldown_max)
+            await self._sleep(burst)
+            self._nav_count[key] = 0
+            navs = 0
+        delay = self._uniform(self.click_min, self.click_max)
+        await self._sleep(delay)
+        self._last_action[key] = self._clock()
+        info = {
+            "paced": True,
+            "source": key,
+            "host": self.host_of(url),
+            "action": action,
+            "delay_s": round(delay + burst, 2),
+            "click_delay_s": round(delay, 2),
+            "burst_cooldown_s": round(burst, 2),
+            "consecutive_navigations": navs,
+            "max_consecutive_navigations": self.max_consecutive_navigations,
+        }
+        self._record("action_paced", **{k: info[k] for k in ("source", "action", "delay_s", "burst_cooldown_s", "consecutive_navigations")}, url=url)
+        return info
+
+    def note_navigation(self, url: str | None, via: str = "click") -> dict[str, Any] | None:
+        if not self.is_paced_host(url):
+            return None
+        key = self.source_key(url)
+        navs = int(self._nav_count.get(key, 0)) + 1
+        self._nav_count[key] = navs
+        self._last_navigation[key] = self._clock()
+        info = {
+            "paced": True,
+            "source": key,
+            "via": via,
+            "consecutive_navigations": navs,
+            "max_consecutive_navigations": self.max_consecutive_navigations,
+            "cooldown_next": navs >= self.max_consecutive_navigations,
+        }
+        self._record("click_navigation", source=key, via=via, consecutive_navigations=navs, url=url)
+        return info
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "force_headed": self.force_headed,
+            "paced_sources": sorted(self.paced_sources),
+            "extra_paced_hosts": list(self.extra_hosts),
+            "click_delay_s": [self.click_min, self.click_max],
+            "navigation_delay_s": [self.nav_min, self.nav_max],
+            "max_consecutive_navigations": self.max_consecutive_navigations,
+            "burst_cooldown_s": [self.cooldown_min, self.cooldown_max],
+            "persist_learned_hosts": self.persist_learned_hosts,
+            "active_challenges": sorted(self._challenge),
+            "learned_hosts": sorted(self._learned_hosts),
+        }
+
+
+def source_for_url(url: str | None, settings: Settings | None = None) -> str:
+    host = url_hostname(url)
+    if settings is not None:
+        return PacingPolicy(settings).source_key(url)
+    return source_for_host(host)
+
+
 class BrowserSession:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -2299,6 +2753,9 @@ class BrowserSession:
         self._last_action_sig: str | None = None
         self._no_change_streak: int = 0
         self._recent_evals: list[dict[str, Any]] = []
+        self._pacing = PacingPolicy(settings)
+        self._headless: bool | None = None
+        self._channel_used: str | None = None
 
     @property
     def running(self) -> bool:
@@ -2319,6 +2776,7 @@ class BrowserSession:
             if self._pw is None:
                 self._pw = await async_playwright().start()
             headless = self.settings.browser.get("headless", False) if headless is None else headless
+            self._headless = bool(headless)
             configured_channel = str(self.settings.browser.get("channel", "") or "").strip()
             candidate_channels = candidate_browser_channels(configured_channel)
             self.settings.browser_profile_dir.mkdir(parents=True, exist_ok=True)
@@ -2332,11 +2790,13 @@ class BrowserSession:
             )
             last_exc: Exception | None = None
             killed_once = False
+            chosen_channel: str | None = None
             for ch in candidate_channels:
                 kwargs = {**launch, "channel": ch} if ch else launch
                 try:
                     self._context = await self._pw.chromium.launch_persistent_context(**kwargs)
                     last_exc = None
+                    chosen_channel = ch
                     break
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc
@@ -2347,6 +2807,7 @@ class BrowserSession:
                         try:
                             self._context = await self._pw.chromium.launch_persistent_context(**kwargs)
                             last_exc = None
+                            chosen_channel = ch
                             break
                         except Exception as exc2:  # noqa: BLE001
                             last_exc = exc2
@@ -2356,6 +2817,7 @@ class BrowserSession:
                     f"Could not launch browser (tried channels={candidate_channels}): {last_exc}. "
                     "On Linux ensure Chromium/Playwright is installed (`uv run playwright install chromium`)."
                 ) from last_exc
+            self._channel_used = chosen_channel or "bundled"
             self._context.set_default_timeout(
                 int(self.settings.browser.get("default_timeout_ms", 15000))
             )
@@ -2864,6 +3326,32 @@ class BrowserSession:
         elif action == "upload":
             if isinstance(snap.get("upload"), dict):
                 payload["upload"] = snap["upload"]
+        pacing = snap.get("pacing") if isinstance(snap.get("pacing"), dict) else None
+        if pacing is None and isinstance(meta, dict) and isinstance(meta.get("pacing"), dict):
+            pacing = meta["pacing"]
+        if isinstance(pacing, dict) and pacing.get("paced"):
+            payload["pacing"] = pacing
+        challenge = snap.get("challenge")
+        if isinstance(challenge, dict) and challenge.get("active"):
+            payload["ok"] = False
+            payload["status"] = "challenge_required"
+            payload["code"] = "challenge_required"
+            payload["error"] = "Anti-bot challenge detected — automatic retries are disabled."
+            payload["challenge"] = {
+                k: challenge.get(k) for k in (
+                    "kind", "http_status", "title", "marker", "url", "source",
+                    "action", "detected_at",
+                ) if challenge.get(k) is not None
+            }
+            payload["user_action_required"] = True
+            payload["auto_retry"] = False
+            payload["manual_review_url"] = challenge.get("url") or snap.get("url")
+            payload["next_action"] = (
+                "Stop automatic retries. Ask the user to complete the verification in the visible "
+                "Edge window, then call browser_snapshot or browser_wait to confirm the real page "
+                "loaded and continue once. Do not reopen the same URL automatically. If this is a "
+                "job-detail page, use manual_review_url or resolve the original employer/ATS posting."
+            )
         full_evidence = {"action": action, "snapshot": snap, "summary": summary}
         return _fit_compact_payload(
             payload,
@@ -2872,15 +3360,106 @@ class BrowserSession:
             full_evidence=full_evidence,
         )
 
+    def _challenge_blocked_payload(self, action: str, url: str,
+                                   info: dict[str, Any] | None = None,
+                                   *, http_status: Any = None) -> dict[str, Any]:
+        info = info or {}
+        ch = info.get("challenge") if isinstance(info.get("challenge"), dict) else None
+        ch = ch or self._pacing.active_challenge(url) or {}
+        source = info.get("source") or ch.get("source") or self._pacing.source_key(url)
+        return {
+            "ok": False,
+            "action": action,
+            "status": "challenge_required",
+            "code": "challenge_required",
+            "url": url,
+            "source": source,
+            "http_status": ch.get("http_status", http_status),
+            "pacing": {
+                "paced": True,
+                "source": source,
+                "stopped": True,
+                "auto_retry": False,
+            },
+            "challenge": {
+                k: ch.get(k) for k in (
+                    "kind", "http_status", "title", "marker", "url", "source",
+                    "action", "detected_at",
+                ) if ch.get(k) is not None
+            },
+            "error": "Anti-bot challenge detected — automatic retries are disabled.",
+            "user_action_required": True,
+            "auto_retry": False,
+            "manual_review_url": ch.get("url") or url,
+            "next_action": (
+                "Stop automatic retries. Ask the user to complete the verification in the visible "
+                "Edge window, then call browser_snapshot or browser_wait to confirm the real page "
+                "loaded and continue once. Do not reopen the same URL automatically. If this is a "
+                "job-detail page, use manual_review_url or resolve the original employer/ATS posting."
+            ),
+        }
+
+    def note_challenge(self, url: str, http_status: Any = None, title: str = "",
+                       text: str = "", action: str = "fetch_job_description") -> dict[str, Any] | None:
+        """Public helper for non-snapshot callers (e.g. fetch_job_description)."""
+        detection = detect_challenge_page(http_status, title, text)
+        if detection:
+            return self._pacing.mark_challenge(url, detection, action=action, http_status=http_status)
+        return self._pacing.active_challenge(url)
+
+    def _attach_snap_challenge(self, snap: dict[str, Any], url: str | None,
+                               http_status: Any = None) -> dict[str, Any] | None:
+        url = str(url or snap.get("url") or "")
+        ch = self._pacing.observe_page(
+            url, snap.get("title"), str(snap.get("text") or ""),
+            http_status=http_status, action="page_observe",
+        )
+        if ch:
+            snap["challenge"] = ch
+            snap["challenge_required"] = True
+            if isinstance(snap.get("action"), dict):
+                snap["action"]["status"] = "challenge_required"
+        return ch
+
+    def _attach_pacing(self, snap: dict[str, Any], info: dict[str, Any] | None) -> None:
+        if isinstance(info, dict) and info.get("paced"):
+            snap["pacing"] = {
+                k: info.get(k) for k in (
+                    "paced", "source", "host", "action", "delay_s", "click_delay_s",
+                    "navigation_delay_s", "burst_cooldown_s", "consecutive_navigations",
+                    "max_consecutive_navigations",
+                ) if info.get(k) is not None
+            }
+            if isinstance(snap.get("action"), dict):
+                snap["action"]["pacing"] = snap["pacing"]
+
     # ------------------------------------------------------------- actions ----
     async def open(self, url: str, headless: bool | None = None,
                    extract: str | None = None, include_snapshot: bool = True) -> dict:
         if extract not in (None, "jobs", "job"):
             raise BrowserError("extract must be 'jobs', 'job' or omitted")
+        paced_requested = self._pacing.is_paced_host(url)
+        if paced_requested and self._pacing.force_headed:
+            # These boards are always opened in the REAL headed Edge persistent
+            # profile; a previously launched headless session is replaced once.
+            if self.running and self._headless is True:
+                await self.close()
+            headless = False
+        pre = await self._pacing.before_navigation(url)
+        if pre.get("blocked"):
+            return self._challenge_blocked_payload("open", url, pre)
         page = await self.ensure(headless)
         try:
             resp = await page.goto(url, wait_until="domcontentloaded")
-        except Exception:  # noqa: BLE001 - transient h2/anti-bot drops: retry once
+        except Exception as exc:  # noqa: BLE001
+            if paced_requested:
+                # Never auto-repeat a navigation on a protected source after a
+                # failure/challenge; the caller must stop or use fallback.
+                raise BrowserError(
+                    "Navigation failed on a paced anti-bot source; automatic retry is disabled. "
+                    "Complete any user verification in the visible Edge window, or use the "
+                    "direct link/original-source fallback without reopening repeatedly."
+                ) from exc
             await page.wait_for_timeout(1500)
             resp = await page.goto(url, wait_until="domcontentloaded")
         await self._settle()
@@ -2900,6 +3479,14 @@ class BrowserSession:
                 "status": "ok" if nav_ok else "http_error",
             },
         }
+        self._attach_pacing(out, pre)
+        challenge = self._attach_snap_challenge(out, url, status)
+        if challenge:
+            return self._challenge_blocked_payload(
+                "open", url,
+                {"challenge": challenge, "source": self._pacing.source_key(url)},
+                http_status=status,
+            )
         self._state_sig = await self._quick_state()
         out["state_changed"] = True
         return await self._compact_action_response(
@@ -2917,9 +3504,15 @@ class BrowserSession:
         if extract not in (None, "jobs", "job"):
             raise BrowserError("extract must be 'jobs', 'job' or omitted")
         if modal_only:
-            return await self._snap_modal(filter_text)
-        return await self._snap(text_chars=text_chars, focus=focus,
+            snap = await self._snap_modal(filter_text)
+            self._attach_snap_challenge(snap, snap.get("url"))
+            return snap
+        snap = await self._snap(text_chars=text_chars, focus=focus,
                                 filter_text=filter_text, extract=extract)
+        # Read-only observation: after the user resolves a challenge in the
+        # visible window this clears the per-source block once a real page shows.
+        self._attach_snap_challenge(snap, snap.get("url"))
+        return snap
 
     async def inspect_form(
         self,
@@ -3253,6 +3846,12 @@ class BrowserSession:
         current page (light DOM + nested open shadowRoots + accessible frames)
         in one browser round-trip."""
         page = self._active()
+        active_challenge = self._pacing.active_challenge(page.url)
+        if active_challenge:
+            return self._challenge_blocked_payload(
+                "extract_cards", page.url,
+                {"challenge": active_challenge, "source": self._pacing.source_key(page.url)},
+            )
         limit = max(1, min(int(limit), 100))
         offset = max(0, int(offset))
         raw_cards: list[dict[str, Any]] = []
@@ -3260,10 +3859,11 @@ class BrowserSession:
         inaccessible: list[dict[str, Any]] = []
         main_url = page.url
         main_title = ""
+        main_text = ""
         shadow_roots_visited = 0
 
         async def _scan_frames() -> None:
-            nonlocal pagination, main_url, main_title, shadow_roots_visited
+            nonlocal pagination, main_url, main_title, main_text, shadow_roots_visited
             frames = self._page_frames(page)
             current_offset = self._next_ref
             for idx, frame in enumerate(frames):
@@ -3292,6 +3892,7 @@ class BrowserSession:
                 if idx == 0:
                     main_url = str(data.get("url") or main_url)
                     main_title = str(data.get("title") or main_title)
+                    main_text = str(data.get("body_text_sample") or main_text)
                 try:
                     shadow_roots_visited += int(data.get("shadow_roots_visited") or 0)
                 except (TypeError, ValueError):
@@ -3319,6 +3920,15 @@ class BrowserSession:
                 await _scan_frames()
             except Exception:  # noqa: BLE001
                 pass
+
+        challenge = self._pacing.observe_page(
+            main_url, main_title, main_text, action="extract_cards",
+        )
+        if challenge:
+            return self._challenge_blocked_payload(
+                "extract_cards", main_url,
+                {"challenge": challenge, "source": self._pacing.source_key(main_url)},
+            )
 
         def _pagination_out(p: dict[str, Any] | None) -> dict[str, Any]:
             if not isinstance(p, dict):
@@ -3664,8 +4274,11 @@ class BrowserSession:
         guard = self._loop_guard(action_sig)
         if guard:
             return guard
-        before = await self._quick_state()
         page = self._active()
+        pacing = await self._pacing.before_action(page.url, "set")
+        if pacing.get("blocked"):
+            return self._challenge_blocked_payload("set", page.url, pacing)
+        before = await self._quick_state()
         tag = ""
         if isinstance(ref, int):
             el = await self._locate(ref)
@@ -3773,6 +4386,8 @@ class BrowserSession:
             "outcome": "set",
             "state_changed": snap.get("state_changed"),
         }
+        self._attach_pacing(snap, pacing)
+        self._attach_snap_challenge(snap, page.url)
         summary = await self._page_summary()
         return await self._compact_action_response(
             "set", snap, include_snapshot=include_snapshot, summary=summary,
@@ -3836,6 +4451,10 @@ class BrowserSession:
         guard = self._loop_guard(action_sig)
         if guard:
             return guard
+        page = self._active()
+        pacing = await self._pacing.before_action(page.url, "click")
+        if pacing.get("blocked"):
+            return self._challenge_blocked_payload("click", page.url, pacing)
         before = await self._quick_state()
         el = await self._locate(ref)
         target_info: dict[str, Any] = {}
@@ -3877,6 +4496,12 @@ class BrowserSession:
                     break
         snap = await self._snap(text_chars=800 if include_snapshot else 400)
         snap = self._annotate_state(snap, before, after_state, action_sig)
+        if active.url != before_url:
+            nav_info = self._pacing.note_navigation(active.url, via="click")
+            if nav_info:
+                pacing = {**pacing, "click_navigation": nav_info}
+        self._attach_pacing(snap, pacing)
+        self._attach_snap_challenge(snap, active.url)
         summary = await self._page_summary()
         is_submission = _looks_like_submission(target_info)
         submission: dict[str, Any] | None = None
@@ -3953,6 +4578,10 @@ class BrowserSession:
         guard = self._loop_guard(action_sig)
         if guard:
             return guard
+        page = self._active()
+        pacing = await self._pacing.before_action(page.url, "type")
+        if pacing.get("blocked"):
+            return self._challenge_blocked_payload("type", page.url, pacing)
         before = await self._quick_state()
         el = await self._locate(ref)
         await el.click()
@@ -3961,7 +4590,10 @@ class BrowserSession:
             await el.press("Enter")
         await self._settle()
         snap = await self._snap()
-        return self._annotate_state(snap, before, await self._quick_state(), action_sig)
+        snap = self._annotate_state(snap, before, await self._quick_state(), action_sig)
+        self._attach_pacing(snap, pacing)
+        self._attach_snap_challenge(snap, page.url)
+        return snap
 
     async def select(self, ref: int | str, values: list[str]) -> dict:
         action_sig = f"select:{ref}:{values}"
@@ -4244,6 +4876,9 @@ class BrowserSession:
                 "upload", snap, include_snapshot=include_snapshot, summary=summary,
             )
 
+        pacing = await self._pacing.before_action(page.url, "upload")
+        if pacing.get("blocked"):
+            return self._challenge_blocked_payload("upload", page.url, pacing)
         before = await self._upload_page_state(page)
         baseline_texts = {str(s["text"]).strip().lower() for s in before["snippets"]}
         el = await self._locate(ref)
@@ -4455,6 +5090,8 @@ class BrowserSession:
             "status": status,
             "confirmed": confirmed,
         }
+        self._attach_pacing(snap, pacing)
+        self._attach_snap_challenge(snap, page.url)
         summary = await self._page_summary()
         return await self._compact_action_response(
             "upload", snap, include_snapshot=include_snapshot, summary=summary,
@@ -4462,9 +5099,19 @@ class BrowserSession:
 
     async def press(self, key: str) -> dict:
         page = self._active()
+        pacing = await self._pacing.before_action(page.url, "press")
+        if pacing.get("blocked"):
+            return self._challenge_blocked_payload("press", page.url, pacing)
+        before_url = page.url
         await page.keyboard.press(key)
         await self._settle()
-        return await self._snap()
+        active = self._active()
+        snap = await self._snap()
+        if active.url != before_url:
+            self._pacing.note_navigation(active.url, via="press")
+        self._attach_pacing(snap, pacing)
+        self._attach_snap_challenge(snap, active.url)
+        return snap
 
     async def _wait_text(self, needle: str, *, gone: bool = False, timeout_ms: int = 10000) -> None:
         page = self._active()
@@ -4511,6 +5158,7 @@ class BrowserSession:
         if seconds:
             await page.wait_for_timeout(int(seconds * 1000))
         snap = await self._snap(text_chars=400)
+        self._attach_snap_challenge(snap, snap.get("url"))
         after = await self._quick_state()
         self._state_sig = after
         return snap
@@ -4638,7 +5286,11 @@ class BrowserSession:
         captcha or unexpected consent screen returns needs_user=true — the
         agent must stop and ask.
         """
-        await self.open(url)
+        opened = await self.open(url)
+        if isinstance(opened, dict) and opened.get("status") == "challenge_required":
+            opened = dict(opened)
+            opened["needs_user"] = True
+            return opened
         await self._dismiss_consent()
 
         async def _wait_for_content(snap: dict) -> dict:
@@ -4743,6 +5395,10 @@ class BrowserSession:
                 found_signin = False
                 for path in self.SIGNIN_PATHS:
                     probe = await self.open(urljoin(origin, path))
+                    if isinstance(probe, dict) and probe.get("status") == "challenge_required":
+                        probe = dict(probe)
+                        probe["needs_user"] = True
+                        return probe
                     await self._active().wait_for_timeout(2500)
                     await self._dismiss_consent()
                     probe = await self._snap(text_chars=4000)

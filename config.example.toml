@@ -103,6 +103,24 @@ channel = "msedge"                 # real Edge: passes Windows App Control and
                                    # anti-bot; auto-falls back to bundled Chromium
 default_timeout_ms = 15000
 
+# Paced visible-Edge policy for anti-bot protected job boards (v0.5.8).
+# Only these sources/learned-blocked hosts are slowed; official ATS/API sources
+# stay fast. Edit only if you need different delay/cooldown limits.
+[browser.pacing]
+enabled = true
+force_headed = true
+paced_sources = ["indeed", "totaljobs", "glassdoor", "cv-library", "linkedin"]
+extra_paced_hosts = ["adnoc.ae", "qatarenergy.qa", "saipem.com", "geoxyz.com"]
+persist_learned_hosts = true
+browser_first_sources = ["totaljobs"]
+click_delay_min_s = 1.0
+click_delay_max_s = 2.0
+navigation_delay_min_s = 2.0
+navigation_delay_max_s = 4.0
+max_consecutive_navigations = 3
+burst_cooldown_min_s = 10.0
+burst_cooldown_max_s = 20.0
+
 [providers.totaljobs]
 enabled = true
 

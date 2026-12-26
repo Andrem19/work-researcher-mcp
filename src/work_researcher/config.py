@@ -7,6 +7,7 @@ live in config.toml (gitignored) or in environment variables; env always wins.
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import tomllib
@@ -79,6 +80,29 @@ DEFAULTS: dict = {
         "headless": False,
         "channel": "msedge",  # Windows: msedge; Linux: auto/chromium/chrome
         "default_timeout_ms": 15000,
+        # Paced, human-like browser policy for anti-bot protected UK boards:
+        # real headed Edge (persistent profile), randomized delays, bounded
+        # consecutive navigations, cooldown after a burst, and stop-on-challenge.
+        # Pacing is applied ONLY to these sources; official ATS/API stay fast.
+        "pacing": {
+            "enabled": True,
+            "force_headed": True,
+            "paced_sources": ["indeed", "totaljobs", "glassdoor", "cv-library", "linkedin"],
+            # Corporate career portals already observed serving 403/429 or
+            # Akamai/Cloudflare challenges in production history. More hosts
+            # are learned automatically after their first challenge and saved
+            # under data_dir/pacing_learned_hosts.json.
+            "extra_paced_hosts": ["adnoc.ae", "qatarenergy.qa", "saipem.com", "geoxyz.com"],
+            "persist_learned_hosts": True,
+            "browser_first_sources": ["totaljobs"],
+            "click_delay_min_s": 1.0,
+            "click_delay_max_s": 2.0,
+            "navigation_delay_min_s": 2.0,
+            "navigation_delay_max_s": 4.0,
+            "max_consecutive_navigations": 3,
+            "burst_cooldown_min_s": 10.0,
+            "burst_cooldown_max_s": 20.0,
+        },
     },
     "auth": {
         # Pre-approved by the user: the agent may click "Sign in with Google"
@@ -188,12 +212,14 @@ class Settings:
 
 
 def _merge(base: dict, override: dict) -> dict:
-    out = dict(base)
+    # Deep-copy defaults/lists so callers (profiles, tests, runtime overrides)
+    # can never mutate shared DEFAULTS or another Settings instance.
+    out = copy.deepcopy(base)
     for k, v in override.items():
         if isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _merge(out[k], v)
         else:
-            out[k] = v
+            out[k] = copy.deepcopy(v)
     return out
 
 

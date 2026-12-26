@@ -1,7 +1,7 @@
 # Setup Guide
 
-Search works out of the box (Totaljobs, Reed HTML, Earthworks — no keys
-needed). The steps below unlock the rest.
+Search works out of the box (Reed HTML, Earthworks, and browser-first paced
+Totaljobs — no keys needed). The steps below unlock the rest.
 
 ## 1. Applicant profile (2 minutes)
 
@@ -78,8 +78,22 @@ candidate even if another task changes the default profile in `config.toml`.
 | Reed | https://www.reed.co.uk/developers (free partner key) | `[providers.reed]` `api_key` or env `REED_API_KEY` |
 | Jooble | https://jooble.org/api/about (request a key) | `[providers.jooble]` `api_key` or env `JOOBLE_API_KEY` |
 
-Without keys the server still searches Totaljobs + Reed(HTML) + Earthworks
-and tells you which providers are missing credentials in `get_status`.
+Without keys the server still searches Reed(HTML) + Earthworks and provides the
+browser-first paced Totaljobs pass; `get_status` shows missing credentials.
+
+## 2b. Anti-bot protected job boards (v0.5.8)
+
+Indeed, Totaljobs, Glassdoor, CV-Library, LinkedIn and configured/learned blocked
+hosts always use the real headed Edge profile with engine pacing: random 1-2s
+action delay, random 2-4s navigation delay, at most 3 consecutive navigations per
+source then a 10-20s cooldown. Official ATS/API pages stay fast. On a Cloudflare,
+Akamai, 403 or 429 page the browser returns `status="challenge_required"`,
+`user_action_required=true`, `auto_retry=false` and `manual_review_url`: stop the
+source, complete verification manually in the visible Edge window if the user is
+available, then `browser_snapshot`/`browser_wait` and retry pending IDs once;
+otherwise use the direct/original link. Never bypass CAPTCHA/MFA/paywall. Hosts
+that first challenge are learned and persisted under `data/pacing_learned_hosts.json`;
+thresholds are configurable in `[browser.pacing]` (`config.example.toml`).
 
 ## 3. Two canonical CVs with automatic Google Drive sync
 
