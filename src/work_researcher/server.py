@@ -85,6 +85,7 @@ INSTRUCTIONS = (
     "pass structured arguments as JSON objects/arrays (never JSON strings). State persists after compaction: reuse search_id / "
     "cv_pinning / coverage / list_stored_jobs; retry a failed operation at most once with a different approach, "
     "then report an honest blocker.\n"
+        "V0.5.12 LEARNED FORM ANSWERS (MANDATORY): when browser_form returns profile_questions or ask_user/unknown fields, ask the user in ONE message for the missing answers; never invent personal/legal/equal-opportunity/right-to-work/education/experience/salary answers. After the user answers, fill those fields with browser_form(employer=..., job_source=..., fill_values={...}, remember_answers=true) so the MCP fills them and persists each user-confirmed answer to the local candidate profile learned_answers (source=user-confirmed, confirmed_at). Set remember_answers=true ONLY for the user's actual answers to previously unresolved (ask_user/unknown) questions; never for invented values, already-resolved profile facts, file uploads, or employer-specific/consent/reference answers without passing employer. Future identical normalized questions resolve automatically (source=learned-answer) and are not asked again; employer-scoped learned answers are reused only for the same employer; generic/ambiguous labels are skipped. If the user corrects an existing canonical fact, use manage_profiles(action='profile_update', updates={...}, source='user-confirmed'); latest confirmation wins. "
         "V0.5.11 TOTALJOBS & BOUNDED NATIVE-EDGE CAPTCHA (MANDATORY): Totaljobs browser-first search uses canonical localized URL https://www.totaljobs.com/jobs/<query-slug>/in-<place-slug> (MCP normalizes legacy /jobs/<query>-in-<place> and drops radius); browser_extract_cards reads real DOM article[data-at='job-item'] cards (company/location/salary/timeago/snippet, numeric source_job_id, excludes company-logo/facet links and duplicates) and pagination.next_url (?siteId=4&page=2); full JD via fetch_job_description (HTTP 200, [data-at='job-ad-content']); verify search inputs show query+location, otherwise record partial honestly. Paced sources retry ONCE after pacing delay on transient network/protocol/timeout errors (ERR_HTTP2_PROTOCOL_ERROR etc; max_network_retries=1, pacing.network_retries); exhausted -> source status=error (not blocked/challenge); challenge/403/429/Cloudflare/Akamai are NEVER network-retried. Indeed challenge_required -> computer_use_required=true with computer_use{skill:computer-use:computer-use, tool:mcp__node_repl__js, main_agent_only:true, max_attempts:10 (hard cap 1-10), verify_timeout_s:35, native_edge{launched,pid,close_hint,resume_call,...}}. On Windows MCP releases the Playwright profile and opens a NORMAL non-Playwright visible Edge window on the Work Researcher persistent profile and challenged URL. Immediately switch main agent only (never a subagent) to computer-use:computer-use via mcp__node_repl__js, attach to native_edge.pid window, dismiss Restore pages / first-run prompts; never stealth/proxy/fingerprint tricks or third-party CAPTCHA solvers. Bounded loop max 10 consecutive attempts: observe screenshot+AX; real Indeed jobs page visible = success; if Turnstile checkbox 'Verify you are human' is present re-query current elements and click its fresh index (never stale index); if no checkbox reload under computer-use and count next attempt; after each click wait/poll verify_timeout_s (35s) with fresh observations because 'Additional Verification Required' is often transitional and can redirect to jobs after several seconds (do not fail immediately). On success close native Edge GRACEFULLY via native_edge.close_hint/CloseMainWindow (wait process exit so cf_clearance flushes), then call browser_open(url, captcha_verified=true) ONCE to clear the challenge block, reopen the Playwright profile and confirm the real HTTP 200 page; then continue search/extract. If Playwright still challenged resume only remaining attempts; never exceed 10 consecutive. If all 10 fail or native launch is impossible stop, record source status=challenge_required, report manual_review_url/ask user. MCP never auto-retries CAPTCHA. Other challenge sources ask the user. "
     "V0.5.9 GLASSDOOR & CV-LIBRARY (MANDATORY): Glassdoor UK search uses browser_open('https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=<q>&sc.location=<place>') — MCP resolves the UK location to the canonical location SERP URL; browser_extract_cards returns Glassdoor cards with source_page_url (never treat 'Show more' show-more-cta as pagination; it expands the JD pane). Pass source_page_url to submit_job_observations (auto-filled from the active SERP if omitted); NEVER open /job-listing/ directly (Cloudflare 403) — fetch_job_description (ONE Glassdoor job per call) automatically reopens source_page_url with ?jl=<source_job_id> and extracts the full JD from the selected SERP pane (5k+ chars); relative ages like 30d+/17d are accepted. CV-Library uses the direct SEO URL https://www.cv-library.co.uk/<query-slug>-jobs-in-<place-slug>?distance=<radius> (provided in browser fallback; not the generic search-jobs page); extract_cards returns company/location/work_mode/salary/contract/posted/snippet + pagination.next_url (?page_number=2); read all card pages then next_url, save relevant direct-employer cards even when most are agencies, and report partial/empty honestly; fetch_job_description (one job per call) extracts JobView_jobDescription from HTTP 200 detail pages. "
     "V0.5.8 PACED ANTI-BOT POLICY (MANDATORY): Indeed, Totaljobs, Glassdoor, CV-Library, LinkedIn and learned/configured blocked hosts run in the real headed Edge profile with engine pacing (random 1-2s action delay, 2-4s navigation delay, max 3 consecutive navigations then 10-20s cooldown); do NOT pass headless=true, manually reopen pages in a burst, bypass delays, or open multiple protected pages in one call. get_status().browser_pacing shows the active policy; extra hosts are learned and persisted after the first challenge. On status/code=challenge_required or Cloudflare/Akamai/403/429: STOP automatic retries for that source immediately, keep already fetched data, complete verification (for Indeed / computer_use_required=true use the V0.5.11 native-Edge computer-use flow; otherwise ask the user), then confirm the real page (browser_open(url, captcha_verified=true) after native Edge; browser_snapshot/browser_wait if a Playwright page remains); retry ONLY pending_challenge_job_ids once if needed. Never bypass via stealth/proxy/fingerprint/HTTP tricks or automatically reopen a challenged URL. Use manual_review_url/direct link or the original employer/ATS posting when verification is unavailable. fetch_job_description processes at most ONE protected job per call (fast official ATS jobs stay batched) and returns challenge_required_job_ids, pending_challenge_job_ids and manual_review_urls; record browser-pass statuses honestly (challenge_required|manual_review|blocked...). "
@@ -1576,7 +1577,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         demand, never during search). ``profile_update`` applies a partial update to
         ``permanent_facts`` / ``standing_preferences`` / ``employer_specific`` /
         ``application_specific``; every leaf records source and confirmation date and
-        the latest confirmation wins. Use it for new confirmed answers only."""
+        the latest confirmation wins. Use it for new confirmed answers only. User-confirmed
+        answers to previously unresolved form questions are saved automatically by
+        ``browser_form(..., fill_values=..., remember_answers=true)`` into the local
+        ``learned_answers`` map (exact normalized question match; employer-scoped when
+        employer-specific/consent/reference)."""
         if action == "profile_get":
             target = settings
             if profile and profile != settings.profile_id:
@@ -6961,7 +6966,8 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
     async def browser_form(employer: str | None = None,
                            job_source: str | None = None,
                            autofill: bool = False,
-                           fill_values: dict | None = None) -> dict:
+                           fill_values: dict | None = None,
+                           remember_answers: bool = False) -> dict:
         """The dominant form with human labels per field + submit buttons.
 
         When the active candidate has a local permanent profile, also returns
@@ -6975,7 +6981,13 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
         (verified values returned in ``autofill.results``/``fields_after``) and
         leaves only ask_user/unknown/cv_upload/dynamic fields in
         ``profile_suggestions_remaining``. fill_values={n_or_label: value}
-        overrides/adds specific fields. Does not submit the form."""
+        overrides/adds specific fields. Set remember_answers=true ONLY when
+        fill_values contains answers the user just confirmed for previously
+        unresolved (ask_user/unknown) questions: the MCP fills them and saves
+        each confirmed answer to the local candidate profile's learned_answers
+        so identical future questions resolve automatically. Never set it for
+        invented values, already-resolved profile facts, file uploads, or
+        employer-specific answers without passing employer. Does not submit."""
         try:
             session = get_session(settings)
             data = await session.form()
@@ -6998,6 +7010,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
 
             fields_by_n = {f.get("n"): f for f in (data.get("fields") or [])}
             assignments: dict[Any, dict[str, Any]] = {}
+            user_assignments: dict[Any, dict[str, Any]] = {}
             for sg in suggestions:
                 if sg.get("status") == "resolved" and sg.get("value") is not None:
                     assignments[sg.get("n")] = {
@@ -7021,17 +7034,73 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                             target = f.get("n")
                             break
                 if target is not None:
-                    assignments[target] = {
+                    item = {
                         "n": target, "value": value,
                         "field": (fields_by_n.get(target) or {}).get("name"),
                         "label": (fields_by_n.get(target) or {}).get("label"),
                     }
+                    assignments[target] = item
+                    user_assignments[target] = item
             result = await session.fill_many(list(assignments.values()))
+            learned_summary: dict[str, Any] | None = None
+            if remember_answers:
+                if profile_loaded:
+                    unresolved_ns = {
+                        sg.get("n") for sg in suggestions
+                        if sg.get("status") in ("ask_user", "unknown")
+                    }
+                    unresolved_fields = {
+                        sg.get("n"): sg.get("field")
+                        for sg in suggestions
+                        if sg.get("status") in ("ask_user", "unknown") and sg.get("field")
+                    }
+                else:
+                    unresolved_ns = {
+                        f.get("n") for f in (data.get("fields") or [])
+                        if str(f.get("type") or f.get("tag") or "").lower()
+                        not in ("file", "hidden", "submit", "button", "password")
+                    }
+                    unresolved_fields = {}
+                result_by_n = {r.get("n"): r for r in (result.get("results") or [])}
+                learn_items: list[dict[str, Any]] = []
+                for n, item in user_assignments.items():
+                    r = result_by_n.get(n)
+                    if not r or r.get("status") != "filled":
+                        continue
+                    val = r.get("value")
+                    if isinstance(val, list):
+                        val = val[0] if len(val) == 1 else ", ".join(str(x) for x in val)
+                    if val is None:
+                        val = item.get("value")
+                    learn_items.append({"n": n, "value": val, "label": item.get("label")})
+                learned_summary = profile_mod.learn_form_answers(
+                    settings, data.get("fields") or [], learn_items,
+                    employer=employer, source="user-confirmed", only_ns=unresolved_ns,
+                    canonical_fields=unresolved_fields,
+                )
+                if not fill_values:
+                    learned_summary["reason"] = "fill_values is required to learn answers"
+                if learned_summary.get("saved_count"):
+                    updated_profile = profile_mod.load_profile(settings)
+                    _, questions = profile_mod.resolve_form_fields(
+                        result.get("fields_after") or [], updated_profile,
+                        settings=settings, employer=employer, job_source=job_source,
+                    )
             remaining = [
                 sg for sg in suggestions
                 if sg.get("status") not in ("resolved",) or sg.get("n") not in assignments
             ]
-            return {
+            next_action = (
+                "Verify filled values in autofill.results/fields_after; handle remaining "
+                "ask_user/unknown/cv_upload fields separately (browser_upload for CV; ask "
+                "the user for ask_user answers), then submit/next with browser_click."
+            )
+            if learned_summary and learned_summary.get("saved_count"):
+                next_action += (
+                    f" Saved {learned_summary['saved_count']} user-confirmed answer(s) to the "
+                    "local profile; identical future questions resolve automatically."
+                )
+            response = {
                 "url": data.get("url"),
                 "profile_loaded": profile_loaded,
                 "autofill": {
@@ -7046,12 +7115,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "submit_buttons": result.get("submit_buttons") or data.get("submit_buttons") or [],
                 "profile_questions": questions,
                 "profile_suggestions_remaining": remaining,
-                "next_action": (
-                    "Verify filled values in autofill.results/fields_after; handle remaining "
-                    "ask_user/unknown/cv_upload fields separately (browser_upload for CV; ask "
-                    "the user for ask_user answers), then submit/next with browser_click."
-                ),
+                "next_action": next_action,
             }
+            if remember_answers:
+                response["learned_answers"] = learned_summary
+            return response
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 

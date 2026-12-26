@@ -661,6 +661,26 @@ SUCCESSFACTORS_FORM = """
 """
 
 
+LEARNED_FORM = """
+<h1>Employer ATS — Learned answers mock</h1>
+<form action="/submit" method="post" enctype="multipart/form-data">
+  <input type="hidden" name="flow" value="learned-profile">
+  <label for="l_name">Full name</label><input id="l_name" name="full_name">
+  <label for="l_colour">What is your favourite colour?</label><input id="l_colour" name="favourite_colour" required>
+  <label for="l_passport">Do you hold a valid passport?</label>
+  <select id="l_passport" name="valid_passport" required>
+    <option value="">Select</option><option value="yes">Yes</option><option value="no">No</option>
+  </select>
+  <label for="l_prev">Have you previously worked for this employer?</label>
+  <select id="l_prev" name="previously_worked" required>
+    <option value="">Select</option><option value="yes">Yes</option><option value="no">No</option>
+  </select>
+  <label for="l_details">Please provide details</label><input id="l_details" name="details" required>
+  <label for="l_cv">Upload CV</label><input id="l_cv" type="file" name="cv_file" accept=".docx,.pdf">
+  <button type="submit">Submit application</button>
+</form>
+"""
+
 ASHBY_FORM = """
 <h1>Ashby — mock</h1>
 <form action="/submit" method="post" enctype="multipart/form-data">
@@ -1035,6 +1055,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, _page("SuccessFactors mock", SUCCESSFACTORS_FORM))
         elif path == "/ats/ashby":
             self._send(200, _page("Ashby mock", ASHBY_FORM))
+        elif path == "/ats/learned-form":
+            self._send(200, _page("Learned answers mock", LEARNED_FORM))
         elif path == "/dynamic":
             self._send(200, _page("Dynamic ATS", DYNAMIC_FORM))
         elif path == "/iframe":

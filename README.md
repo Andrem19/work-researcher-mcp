@@ -1,4 +1,4 @@
-# Work Researcher MCP v0.5.11
+# Work Researcher MCP v0.5.12
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -175,6 +175,12 @@ drive_file_id = "1pLauXGAd-Z9SGsacZisp0BXj6qhpaYnJ"
   warning; never delete working files or corrupt the index. A local file that
   is missing/corrupt while Drive is unreachable is marked unavailable and the
   MCP refuses to start/record an application with an unverified CV.
+
+## v0.5.12: Learned answers for new application-form questions
+
+- **Ask once, reuse automatically:** when `browser_form` returns `profile_questions` or `ask_user`/`unknown` fields, the agent asks the user in one message. After the user answers, `browser_form(employer=..., job_source=..., fill_values={...}, remember_answers=true)` fills the fields and persists each user-confirmed answer to the local candidate profile (`learned_answers`, `source=user-confirmed`, `confirmed_at`). Future forms with the same normalized question resolve automatically (`source=learned-answer`) and are not asked again.
+- **Safe scoping:** only previously unresolved fields are learned; existing canonical profile facts are never overwritten; file uploads, generic/ambiguous labels, and employer-specific/consent/reference questions without employer context are skipped. Employer-scoped answers are reused only for the same employer; global answers only for exact normalized question text. Latest confirmation wins; stale confirmations cannot overwrite newer answers.
+- **Profile visibility:** `manage_profiles(action="profile_get")` exposes `learned_answers`; `plan.applicant_profile.learned_answers_count` reports the count; `browser_form` returns `learned_answers{saved,skipped,saved_count}` when `remember_answers=true`. Skill/instructions v0.5.12 updated; 34 tools; evaluation engine unchanged (`evidence-match-v0.5.7`).
 
 ## v0.5.11: Totaljobs localized DOM and native-Edge CAPTCHA loop (max 10 attempts)
 

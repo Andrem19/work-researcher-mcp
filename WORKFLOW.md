@@ -103,6 +103,16 @@ get_status / manage_profiles list
   `actual_cv_id`/`actual_cv_filename`. Unknown/ambiguous result → `pending_verification`
   (never submit, never resubmit); repeats are idempotent; foreign/mismatched confirmations
   are refused.
+- **Learned form answers (v0.5.12):** when `browser_form` returns `profile_questions` or
+  `ask_user`/`unknown` fields, ask the user in one message. After the user answers, fill
+  them with `browser_form(employer=..., job_source=..., fill_values={...},
+  remember_answers=true)`; the MCP fills the fields and saves each user-confirmed answer
+  to the local candidate profile `learned_answers` (`source=user-confirmed`,
+  `confirmed_at`). Identical normalized questions resolve automatically next time
+  (`source=learned-answer`) and are not asked again. Only previously unresolved fields
+  are learned; canonical profile facts are never overwritten; employer-specific/consent/
+  reference answers are scoped to that employer and skipped without employer context;
+  generic/ambiguous labels and file uploads are skipped; latest confirmation wins.
 - **Totaljobs & bounded native-Edge CAPTCHA (v0.5.11):** Totaljobs opens the canonical
   localized URL `https://www.totaljobs.com/jobs/<query>/in-<place>` (legacy hyphen URLs are
   normalized, `radius` dropped), extracts real `article[data-at="job-item"]` cards + `next_url`

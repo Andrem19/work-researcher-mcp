@@ -81,6 +81,21 @@ candidate even if another task changes the default profile in `config.toml`.
 Without keys the server still searches Reed(HTML) + Earthworks and provides the
 browser-first paced Totaljobs pass; `get_status` shows missing credentials.
 
+## 2a. Learned answers for new application questions (v0.5.12)
+
+When `browser_form` returns `profile_questions` or `ask_user`/`unknown` fields, ask the
+user for the missing answers in one message. After the user answers, call
+`browser_form(employer=..., job_source=..., fill_values={...}, remember_answers=true)`:
+the MCP fills those fields and saves each user-confirmed answer to the local candidate
+profile (`<data_dir>/applicant_profile.json` → `learned_answers`, with `source` and
+`confirmed_at`). Future forms with the same exact normalized question text resolve
+automatically (`source=learned-answer`) and are not asked again. Only previously
+unresolved fields are learned; canonical profile facts are never overwritten; file
+uploads, generic/ambiguous labels, and employer-specific/consent/reference questions
+without `employer` context are skipped. Employer-scoped answers are reused only for the
+same employer; latest confirmation wins. `manage_profiles(action="profile_get")` shows
+the learned answers.
+
 ## 2b. Anti-bot protected job boards (v0.5.8+; Totaljobs + native-Edge CAPTCHA v0.5.11)
 
 **Transient network errors:** paced sources automatically retry ONCE after pacing delay

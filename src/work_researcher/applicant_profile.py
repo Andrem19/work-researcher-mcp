@@ -193,6 +193,27 @@ _STANDING_KEYS = {
 _APPLICATION_KEYS = {"salary_expectation"}
 _KNOWN_ANSWERS = _PERMANENT_KEYS | _STANDING_KEYS
 
+# Learned answers are user-confirmed replies to form questions that were not
+# covered by the canonical profile schema. They are stored locally per candidate
+# and matched only by exact normalized question text (never fuzzy-guessed).
+_GENERIC_LEARNED_LABELS = {
+    "please provide details", "provide details", "details", "additional information",
+    "additional details", "additional comments", "comments", "comment", "other",
+    "please specify", "specify", "explain", "please explain", "reason",
+    "please provide more information", "more information", "anything else",
+    "please give details", "give details", "please describe", "describe",
+}
+_EMPLOYER_SCOPED_RE = re.compile(
+    r"\b(this|our|the) (employer|company|organisation|organization|business)\b"
+    r"|\bpreviously (worked|employed)\b"
+    r"|\b(previous|former|formerly)\b.*\b(employ|work)"
+    r"|\bworked (for|at|with) (us|this|our)\b"
+    r"|\bworked (for|at|with) (this|our|the) (employer|company|organisation|organization)\b"
+    r"|\bprivacy\b|\bconsent\b|\breferences?\b|\breferees?\b|\bauthori[sz]e\b"
+    r"|\bdeclaration\b|\bterms (and|&) conditions\b|\bdata protection\b"
+    r"|\bwhy (do you want|are you applying)\b|\bcover letter\b|\bmotivation\b"
+)
+
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
@@ -226,6 +247,7 @@ def _empty_profile(settings: Any) -> dict[str, Any]:
         "created_at": _now_iso(),
         "updated_at": _now_iso(),
         "sections": {name: {} for name in SECTION_NAMES},
+        "learned_answers": {},
     }
 
 
@@ -238,6 +260,7 @@ def _normalize_stored(raw: Any, settings: Any) -> dict[str, Any]:
     base["profile_id"] = raw.get("profile_id") or _safe_profile_id(settings)
     base["created_at"] = raw.get("created_at") or base["created_at"]
     base["updated_at"] = raw.get("updated_at") or base["updated_at"]
+    base["learned_answers"] = _normalize_learned_answers(raw.get("learned_answers"))
     sections = raw.get("sections") if isinstance(raw.get("sections"), dict) else {}
     for section in SECTION_NAMES:
         src = sections.get(section)
@@ -283,8 +306,45 @@ def _normalize_entry(value: Any) -> dict[str, Any]:
     return {"value": value, "source": None, "confirmed_at": None}
 
 
+def _normalize_learned_answers(raw: Any) -> dict[str, Any]:
+    """Defensively normalize the learned-answer map stored in the profile."""
+    out: dict[str, Any] = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, val in raw.items():
+        if not isinstance(val, dict):
+            continue
+        question = str(val.get("question") or "").strip()
+        qk = str(val.get("question_key") or _learned_question_key(question))
+        if not qk:
+            continue
+        scope = str(val.get("scope") or "global").strip().lower()
+        if scope not in ("global", "employer"):
+            scope = "global"
+        employer = val.get("employer")
+        if employer is not None:
+            employer = str(employer).strip() or None
+        entry: dict[str, Any] = {
+            "question": question or qk,
+            "question_key": qk,
+            "answer": val.get("answer", val.get("value")),
+            "field_type": val.get("field_type"),
+            "scope": scope,
+            "employer": employer,
+            "source": val.get("source"),
+            "confirmed_at": val.get("confirmed_at"),
+        }
+        if val.get("note"):
+            entry["note"] = str(val["note"])
+        out[str(key)] = entry
+    return out
+
+
 def _is_profile_empty(profile: dict[str, Any]) -> bool:
-    return not any(profile.get("sections", {}).get(s) for s in SECTION_NAMES)
+    return (
+        not any(profile.get("sections", {}).get(s) for s in SECTION_NAMES)
+        and not (profile.get("learned_answers") or {})
+    )
 
 
 def load_profile(settings: Any) -> dict[str, Any]:
@@ -679,6 +739,7 @@ def public_profile(profile: dict[str, Any], settings: Any = None,
         "updated_at": profile.get("updated_at"),
         "path": None,
         "sections": sections_out,
+        "learned_answers": profile.get("learned_answers") or {},
         "values": values,
         "meta": meta,
         "derived": derived,
@@ -710,6 +771,7 @@ def plan_profile_payload(profile: dict[str, Any], settings: Any,
         "employer": employer or None,
         "employer_specific": employer_block,
         "application_specific": {k: v for k, v in values.items() if k in _APPLICATION_KEYS},
+        "learned_answers_count": len(profile.get("learned_answers") or {}),
         "sources_recorded": sum(1 for m in meta.values() if m.get("confirmed_at")),
         "employer_specific_available_without_match": sorted(
             k for k in (sections.get("employer_specific") or {}) if _normalize_employer(k) != _normalize_employer(emp_key)
@@ -750,6 +812,224 @@ def _norm_text(value: Any) -> str:
 
 def _norm_opt(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+
+
+def _learned_question_key(label: Any) -> str:
+    """Exact normalized question text used as the learned-answer key."""
+    return _norm_text(label)
+
+
+def _learned_scope(label: str, employer: str | None = None,
+                   intent: dict[str, Any] | None = None) -> str:
+    """Classify a learned answer as global or employer-scoped.
+
+    Employer-specific/consent/reference questions must never leak to another
+    employer. When in doubt, prefer the narrower employer scope.
+    """
+    q = _norm_text(label)
+    if intent and str(intent.get("field") or "").startswith("employer."):
+        return "employer"
+    if _EMPLOYER_SCOPED_RE.search(q):
+        return "employer"
+    if employer:
+        emp = _norm_text(employer)
+        if emp and emp in q:
+            return "employer"
+    return "global"
+
+
+def _learned_storage_key(question_key: str, scope: str, employer: str | None) -> str:
+    if scope == "employer":
+        return f"employer:{_normalize_employer(employer)}:{question_key}"
+    return f"global:{question_key}"
+
+
+def find_learned_answer(profile: dict[str, Any], label: str,
+                        employer: str | None = None) -> dict[str, Any] | None:
+    """Return the newest matching learned answer for this exact question.
+
+    Employer-scoped entries match only the same normalized employer and take
+    precedence over a global entry for the same question.
+    """
+    qk = _learned_question_key(label)
+    if not qk:
+        return None
+    learned = profile.get("learned_answers") or {}
+    if not isinstance(learned, dict):
+        return None
+    matches: list[tuple[int, datetime, dict[str, Any]]] = []
+    for entry in learned.values():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("question_key") != qk:
+            continue
+        scope = entry.get("scope") or "global"
+        if scope == "employer":
+            if not employer or _normalize_employer(entry.get("employer")) != _normalize_employer(employer):
+                continue
+            specificity = 1
+        else:
+            specificity = 0
+        confirmed = _parse_iso(entry.get("confirmed_at")) or datetime.min.replace(tzinfo=UTC)
+        matches.append((specificity, confirmed, entry))
+    if not matches:
+        return None
+    matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return matches[0][2]
+
+
+def learn_form_answers(settings: Any, fields: list[dict[str, Any]],
+                       answers: list[dict[str, Any]] | dict[Any, Any],
+                       *, employer: str | None = None,
+                       source: str = "user-confirmed",
+                       confirmed_at: str | None = None,
+                       only_ns: set[Any] | None = None,
+                       canonical_fields: dict[Any, str] | None = None) -> dict[str, Any]:
+    """Persist user-confirmed answers to previously unresolved form questions.
+
+    Only answers explicitly supplied by the caller are stored; existing profile
+    facts are never overwritten. Employer-specific/consent/reference questions
+    are scoped to the normalized employer and skipped when no employer context
+    is supplied. Generic/ambiguous labels are skipped rather than guessed.
+    """
+    fields_by_n = {f.get("n"): f for f in (fields or []) if isinstance(f, dict)}
+    items: list[dict[str, Any]] = []
+    if isinstance(answers, dict):
+        for key, value in answers.items():
+            target = None
+            if key in fields_by_n:
+                target = key
+            elif str(key).isdigit() and int(key) in fields_by_n:
+                target = int(key)
+            else:
+                key_low = str(key).strip().lower()
+                for f in fields_by_n.values():
+                    if key_low and (
+                        key_low == str(f.get("label") or "").strip().lower()
+                        or key_low == str(f.get("name") or "").strip().lower()
+                    ):
+                        target = f.get("n")
+                        break
+            if target is not None:
+                items.append({"n": target, "value": value})
+    elif isinstance(answers, list):
+        for item in answers:
+            if isinstance(item, dict) and item.get("n") is not None:
+                items.append(item)
+
+    profile = load_profile(settings)
+    profile["profile_id"] = _safe_profile_id(settings)
+    profile.pop("exists", None)
+    learned = profile.get("learned_answers")
+    if not isinstance(learned, dict):
+        learned = {}
+        profile["learned_answers"] = learned
+    when = confirmed_at or _now_iso()
+    when_dt = _parse_iso(when)
+    source = str(source or "user-confirmed").strip() or "user-confirmed"
+    saved: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    canonical_updates: dict[str, dict[str, Any]] = {}
+
+    for item in items:
+        n = item.get("n")
+        field = fields_by_n.get(n)
+        if not field:
+            skipped.append({"n": n, "reason": "field not found"})
+            continue
+        label = str(field.get("label") or field.get("name") or "").strip()
+        ftype = str(field.get("type") or field.get("tag") or "").lower()
+        if not label:
+            skipped.append({"n": n, "reason": "empty label"})
+            continue
+        if ftype in ("file", "hidden", "submit", "button", "password"):
+            skipped.append({"n": n, "label": label, "reason": "non-answer field"})
+            continue
+        if only_ns is not None and n not in only_ns:
+            skipped.append({"n": n, "label": label,
+                            "reason": "field was already resolved from the profile"})
+            continue
+        qk = _learned_question_key(label)
+        if not qk or len(qk) < 4 or qk in _GENERIC_LEARNED_LABELS:
+            skipped.append({"n": n, "label": label,
+                            "reason": "generic/ambiguous label is not safe to reuse"})
+            continue
+        value = item.get("value")
+        if isinstance(value, (list, tuple)):
+            value = value[0] if len(value) == 1 else ", ".join(str(v) for v in value)
+        if isinstance(value, str):
+            value = value.strip()
+        if value is None or (isinstance(value, str) and not value):
+            skipped.append({"n": n, "label": label, "reason": "empty answer"})
+            continue
+        scope = _learned_scope(label, employer=employer)
+        if scope == "employer" and not employer:
+            skipped.append({"n": n, "label": label,
+                            "reason": "employer-specific question requires employer context"})
+            continue
+        key = _learned_storage_key(qk, scope, employer)
+        existing = learned.get(key)
+        old_dt = _parse_iso(existing.get("confirmed_at")) if isinstance(existing, dict) else None
+        if old_dt is not None and when_dt is not None and when_dt < old_dt:
+            skipped.append({"n": n, "label": label, "reason": "stale confirmation"})
+            continue
+        entry = {
+            "question": label,
+            "question_key": qk,
+            "answer": value,
+            "field_type": ftype or None,
+            "scope": scope,
+            "employer": employer if scope == "employer" else None,
+            "source": source,
+            "confirmed_at": when,
+        }
+        # If this unresolved field maps onto a known canonical profile leaf
+        # (e.g. Salary expectations, Notice period, Preferred pronouns), fill
+        # that empty leaf too so plan.questions_for_user stops asking again.
+        canonical_field = str((canonical_fields or {}).get(n) or "").strip()
+        canonical_section = None
+        if canonical_field in _APPLICATION_KEYS:
+            canonical_section = "application_specific"
+        elif canonical_field in _STANDING_KEYS:
+            canonical_section = "standing_preferences"
+        elif canonical_field in _PERMANENT_KEYS:
+            canonical_section = "permanent_facts"
+        canonical_saved = False
+        if canonical_section and not canonical_field.startswith("employer."):
+            existing_leaf = (profile.get("sections", {}).get(canonical_section) or {}).get(canonical_field)
+            existing_val = _entry_value(existing_leaf)
+            existing_ask = isinstance(existing_leaf, dict) and bool(existing_leaf.get("ask_user"))
+            if existing_val not in (None, "") and not existing_ask:
+                skipped.append({
+                    "n": n, "label": label,
+                    "reason": "canonical profile fact already resolved",
+                })
+                continue
+            canonical_updates.setdefault(canonical_section, {})[canonical_field] = value
+            canonical_saved = True
+        learned[key] = entry
+        saved.append({
+            "n": n, "question": label, "answer": value, "scope": scope,
+            "employer": entry["employer"], "key": key, "confirmed_at": when,
+            "canonical_field": canonical_field if canonical_saved else None,
+        })
+
+    updated_at = profile.get("updated_at")
+    if saved:
+        profile["updated_at"] = _now_iso()
+        _save_profile(settings, profile)
+        updated_at = profile["updated_at"]
+        if canonical_updates:
+            upd = update_profile(settings, canonical_updates, source=source, confirmed_at=when)
+            updated_at = upd.get("updated_at") or updated_at
+    return {
+        "ok": True,
+        "profile_id": profile["profile_id"],
+        "saved": saved,
+        "skipped": skipped,
+        "saved_count": len(saved),
+        "updated_at": updated_at if saved else None,
+    }
 
 
 def _match_option(label: str, field: dict[str, Any], value: Any) -> tuple[Any, str] | None:
@@ -1133,8 +1413,13 @@ def _field_answer(field: dict[str, Any], values: dict[str, Any],
         return {**base, "status": "ask_user", "value": None,
                 "reason": intent.get("reason") or "ask the user"}
     field_key = str(intent.get("field") or "")
+    # Learned answers are exact-question user confirmations stored separately
+    # from the canonical profile schema; they never overwrite canonical facts.
+    if intent.get("learned"):
+        value = intent.get("value")
+        source, confirmed = "learned-answer", intent.get("confirmed_at")
     # Employer-specific values come from the matched employer block only.
-    if field_key.startswith("employer."):
+    elif field_key.startswith("employer."):
         effective_employer = employer or intent.get("employer_key")
         ek, efields = employer_matches(profile, effective_employer)
         if not ek or not efields:
@@ -1224,7 +1509,7 @@ def _field_answer(field: dict[str, Any], values: dict[str, Any],
             display = "Yes" if payload_value else "No"
     else:
         payload_value = _fmt_answer(value)
-    return {
+    result = {
         **base,
         "status": "resolved",
         "value": payload_value,
@@ -1234,6 +1519,36 @@ def _field_answer(field: dict[str, Any], values: dict[str, Any],
         "confirmed_at": confirmed,
         "conditional": condition,
     }
+    if intent.get("learned"):
+        result["learned"] = True
+        result["learned_question_key"] = intent.get("question_key")
+    return result
+
+
+def _intent_has_profile_value(intent: dict[str, Any] | None, values: dict[str, Any],
+                              employer: str | None, profile: dict[str, Any]) -> bool:
+    """Whether the resolved intent already has a real confirmed profile value.
+
+    Several intent rules carry a default display value while ``_field_answer``
+    actually reads the canonical profile value; those count as missing until the
+    candidate's profile supplies them, so a learned answer may fill the gap.
+    """
+    if intent is None or intent.get("ask_user"):
+        return False
+    if intent.get("prefer_intent") and intent.get("value") is not None:
+        return True
+    field_key = str(intent.get("field") or "")
+    if field_key.startswith("employer."):
+        effective_employer = employer or intent.get("employer_key")
+        ek, efields = employer_matches(profile, effective_employer)
+        if not ek or not efields:
+            return False
+        leaf = field_key.split(".", 1)[1]
+        raw = _entry_value(efields.get(leaf))
+        if raw is None and leaf == "previously_employed":
+            raw = False
+        return raw is not None
+    return values.get(field_key) is not None
 
 
 def resolve_form_fields(fields: list[dict[str, Any]], profile: dict[str, Any],
@@ -1261,16 +1576,32 @@ def resolve_form_fields(fields: list[dict[str, Any]], profile: dict[str, Any],
         if ftype in ("hidden", "submit", "button") or not label:
             continue
         intent = _resolve_intent(label, values, meta, employer, job_source)
+        if not _intent_has_profile_value(intent, values, employer, profile):
+            learned_entry = find_learned_answer(profile, label, employer=employer)
+            if learned_entry is not None:
+                intent = {
+                    "field": (intent or {}).get("field") or "learned_answer",
+                    "value": learned_entry.get("answer"),
+                    "learned": True,
+                    "confirmed_at": learned_entry.get("confirmed_at"),
+                    "question_key": learned_entry.get("question_key"),
+                    "condition": "learned from a user-confirmed answer to the same question",
+                }
         if intent is None:
             suggestions.append({
                 "n": field.get("n"), "label": label, "field": None,
                 "status": "unknown", "value": None,
-                "reason": "question not mapped to a confirmed profile fact — ask the user if required",
+                "reason": "question not mapped to a confirmed profile fact or learned answer — ask the user if required",
             })
             if field.get("required"):
-                questions.append(f"{label}: not covered by the permanent profile — ask the user")
+                questions.append(f"{label}: not covered by the permanent profile or learned answers — ask the user")
             continue
-        if intent.get("value") is None and not intent.get("ask_user") and not intent.get("prefer_intent"):
+        if (
+            intent.get("value") is None
+            and not intent.get("ask_user")
+            and not intent.get("prefer_intent")
+            and not intent.get("learned")
+        ):
             # fill values may be computed derived keys
             intent["value"] = values.get(str(intent.get("field") or ""))
         suggestion = _field_answer(field, values, meta, intent, employer, job_source, profile)
