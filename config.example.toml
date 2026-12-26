@@ -123,8 +123,13 @@ burst_cooldown_max_s = 20.0
 # One paced retry for transient network errors (ERR_HTTP2_PROTOCOL_ERROR/timeout);
 # anti-bot challenge/403/429 responses are never retried automatically.
 max_network_retries = 1
-# Challenge handoff to ZCode computer-use in the same visible Edge window.
+# Challenge handoff to ZCode computer-use; on Windows MCP releases Playwright and opens a
+# normal native Edge window on the same persistent profile so Cloudflare verification can pass.
 computer_use_sources = ["indeed"]
+# Hard cap for consecutive CAPTCHA attempts (clamped 1-10) and per-click wait for the real page.
+captcha_max_attempts = 10
+captcha_verify_timeout_s = 35.0
+native_edge_verification = true
 
 [providers.totaljobs]
 enabled = true

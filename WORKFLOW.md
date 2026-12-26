@@ -103,13 +103,21 @@ get_status / manage_profiles list
   `actual_cv_id`/`actual_cv_filename`. Unknown/ambiguous result → `pending_verification`
   (never submit, never resubmit); repeats are idempotent; foreign/mismatched confirmations
   are refused.
-- **Network retry & Indeed computer-use (v0.5.10):** paced sources retry once after
-  pacing on transient network errors (`ERR_HTTP2_PROTOCOL_ERROR`, connection reset/timeout;
-  challenge/403/429 never retried); `fetch_job_description` and browser challenge payloads
-  propagate `computer_use_required`/`computer_use` for Indeed so the main agent can switch
-  to `computer-use:computer-use` in the visible Edge window, confirm the real page with
-  `browser_snapshot`/`browser_wait`, and resume. On retry exhaustion record `error`, not
-  `blocked`.
+- **Totaljobs & bounded native-Edge CAPTCHA (v0.5.11):** Totaljobs opens the canonical
+  localized URL `https://www.totaljobs.com/jobs/<query>/in-<place>` (legacy hyphen URLs are
+  normalized, `radius` dropped), extracts real `article[data-at="job-item"]` cards + `next_url`
+  and fetches full JDs from `[data-at="job-ad-content"]`. On Indeed `challenge_required`,
+  Playwright releases its profile and the MCP launches a normal non-Playwright Edge window;
+  the main agent (only) uses `computer-use:computer-use` with `max_attempts=10` and
+  `verify_timeout_s=35`: click `Verify you are human` with a fresh index, poll/wait after each
+  click (`Additional Verification Required` is often transitional), close native Edge
+  gracefully to flush `cf_clearance`, then call `browser_open(url, captcha_verified=true)` once
+  and continue. Never exceed 10 consecutive attempts; no stealth/proxy/fingerprint/third-party
+  solvers; MCP never auto-retries.
+- **Network retry & Indeed handoff (v0.5.10):** paced sources retry once after pacing on
+  transient network errors (`ERR_HTTP2_PROTOCOL_ERROR`, connection reset/timeout; challenge/403/429
+  never retried) and propagate `computer_use_required`/`computer_use`; on retry exhaustion record
+  `error`, not `blocked`.
 - **Glassdoor/CV-Library extraction (v0.5.9):** Glassdoor friendly search URLs with
   `sc.location` resolve to the canonical SERP URL; cards include `source_page_url` and
   `source_job_id` (`jl`), and full JDs are fetched from the SERP `?jl=` detail pane (never

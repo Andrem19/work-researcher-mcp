@@ -107,8 +107,13 @@ DEFAULTS: dict = {
             # challenge/403/429 responses are NEVER retried automatically.
             "max_network_retries": 1,
             # Sources that hand off a CAPTCHA/challenge to ZCode's computer-use
-            # skill in the SAME visible Edge window (main agent only).
+            # skill. On Windows a normal native Edge window is launched after
+            # releasing the Playwright profile so Cloudflare verification can
+            # succeed and persist the clearance cookie back into the profile.
             "computer_use_sources": ["indeed"],
+            "captcha_max_attempts": 10,
+            "captcha_verify_timeout_s": 35.0,
+            "native_edge_verification": True,
         },
     },
     "auth": {

@@ -1,6 +1,6 @@
 """Totaljobs.com — HTTP HTML search (no key needed).
 
-Search: https://www.totaljobs.com/jobs/{slug} or /jobs/{slug}-in-{location-slug}
+Search: https://www.totaljobs.com/jobs/{slug} or /jobs/{slug}/in-{location-slug}
 Cards expose stable data-at / data-testid attributes even though classes are
 hashed by the CSS-in-JS build.
 """
@@ -147,7 +147,7 @@ async def fetch(query: SearchQuery, cfg: dict) -> list[JobCard]:
     slug = slugify(query.query)
     loc = query.location.strip()
     if loc and loc.upper() not in ("UK", "UNITED KINGDOM", "ENGLAND", "GREAT BRITAIN", ""):
-        url = f"{BASE}/jobs/{slug}-in-{slugify(loc)}"
+        url = f"{BASE}/jobs/{slug}/in-{slugify(loc)}"
     else:
         url = f"{BASE}/jobs/{slug}"
     cards: list[JobCard] = []

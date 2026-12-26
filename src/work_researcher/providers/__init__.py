@@ -137,8 +137,15 @@ def _fallback_for(name: str, query: SearchQuery) -> str | None:
         from ..textutils import slugify
 
         loc = query.location.strip()
-        suffix = f"-in-{slugify(loc)}" if loc and loc.upper() not in ("UK", "UNITED KINGDOM") else ""
-        return f"browser_open https://www.totaljobs.com/jobs/{slugify(query.query)}{suffix} → submit_job_observations(search_id=...)"
+        suffix = (
+            f"/in-{slugify(loc)}"
+            if loc and loc.upper() not in ("UK", "UNITED KINGDOM", "ENGLAND", "GREAT BRITAIN")
+            else ""
+        )
+        return (
+            f"browser_open https://www.totaljobs.com/jobs/{slugify(query.query)}{suffix} "
+            "→ browser_extract_cards (all offsets + next_url) → submit_job_observations(search_id=...)"
+        )
     if name == "earthworks":
         return "browser_open https://www.earthworks-jobs.com/ → submit_job_observations(search_id=...)"
     return None

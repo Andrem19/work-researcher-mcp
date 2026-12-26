@@ -81,7 +81,7 @@ candidate even if another task changes the default profile in `config.toml`.
 Without keys the server still searches Reed(HTML) + Earthworks and provides the
 browser-first paced Totaljobs pass; `get_status` shows missing credentials.
 
-## 2b. Anti-bot protected job boards (v0.5.8+; network retry + Indeed computer-use v0.5.10)
+## 2b. Anti-bot protected job boards (v0.5.8+; Totaljobs + native-Edge CAPTCHA v0.5.11)
 
 **Transient network errors:** paced sources automatically retry ONCE after pacing delay
 on transient protocol/timeout errors (`net::ERR_HTTP2_PROTOCOL_ERROR`, connection reset,
@@ -89,11 +89,23 @@ navigation timeout; `[browser.pacing].max_network_retries=1`). Challenge/403/429
 are never retried. If the retry still fails, record source status `error` and use the
 fallback link.
 
-**Indeed CAPTCHA:** an Indeed `challenge_required` response carries
-`computer_use_required=true` and `computer_use` instructions (`computer-use:computer-use`
-via `mcp__node_repl__js`, main agent only, visible Edge window). Complete verification
-through computer-use in the same visible Edge window, wait for the real page, then call
-`browser_snapshot`/`browser_wait` once and continue; never auto-loop CAPTCHA.
+**Indeed CAPTCHA (v0.5.11):** an Indeed `challenge_required` response releases Playwright
+and launches a normal non-Playwright Edge window with the Work Researcher persistent profile;
+`computer_use` carries `max_attempts=10`, `verify_timeout_s=35` and `native_edge{pid,close_hint,
+resume_call}`. The main agent (only) uses `computer-use:computer-use` via `mcp__node_repl__js`
+on that window, clicks `Verify you are human` with a fresh index, and waits/polls up to 35s after
+each click because `Additional Verification Required` is often transitional. On success close
+native Edge gracefully (`CloseMainWindow`/Close X) so `cf_clearance` is flushed, then call
+`browser_open(url, captcha_verified=true)` once to reopen the profile and continue. Hard cap 10
+consecutive attempts; never auto-loop, never use stealth/proxy/fingerprint/third-party solvers;
+after 10 failures report `challenge_required`/`manual_review_url`.
+
+**Totaljobs (v0.5.11):** open the canonical localized URL
+`https://www.totaljobs.com/jobs/<query-slug>/in-<place-slug>` (legacy
+`/jobs/<query>-in-<place>` URLs are normalized and `radius` dropped; MCP normalizes automatically).
+Confirm search inputs show the query and location; `browser_extract_cards` reads real
+`article[data-at="job-item"]` cards + pagination `next_url`, and `fetch_job_description` extracts
+`[data-at="job-ad-content"]` from HTTP 200 detail pages.
 
 **Glassdoor:** use `browser_open("https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=<query>&sc.location=<place>")`
 — the MCP resolves the UK location to the canonical SERP URL (e.g. Blackpool `IC3527387`)

@@ -23,6 +23,7 @@ import json
 import os
 import random
 import re
+import subprocess
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1158,6 +1159,10 @@ _EXTRACT_CARDS_JS = r"""
     let sourceId = attrOf(card, a, [
       'data-job-id', 'data-jobkey', 'data-jk', 'data-source-job-id', 'data-jobid', 'data-id',
     ]);
+    if (!sourceId && card && card.getAttribute) {
+      const mcid = String(card.getAttribute('id') || '').match(/^job-item-(\d{4,})$/i);
+      if (mcid) sourceId = clean(mcid[1], 60);
+    }
     let reqId = attrOf(card, a, [
       'data-requisition-id', 'data-req-id', 'data-requisition', 'data-requisitionid',
     ]);
@@ -1218,6 +1223,10 @@ _EXTRACT_CARDS_JS = r"""
           let mnum = s.match(/^(\d{4,})[_-]/);
           if (mnum && !sourceId && /(?:rigzone|totaljobs|cv-library|halliburton|bakerhughes|reed|linkedin)\./.test(host)) {
             sourceId = clean(mnum[1], 60);
+          }
+          if (!sourceId && /(?:^|\.)totaljobs\.com$/.test(host)) {
+            const mjob = s.match(/-job(\d{4,})$/i);
+            if (mjob) sourceId = clean(mjob[1], 60);
           }
           // Airswift / NES Fircroft job cards: /jobs/<slug>-<numeric-id> or /job/<slug>-<numeric-id>
           if (/(?:^|\.)(?:airswift|nesfircroft)\.com$/.test(host) && !sourceId) {
@@ -1385,6 +1394,7 @@ _EXTRACT_CARDS_JS = r"""
     return null;
   };
   const strongCardSel = '[data-job-id],[data-jobid],[data-jobkey],[data-jk],[data-requisition-id],'
+    + '[data-at="job-item"],[data-testid="job-item"],'
     + '[data-qa*="job-card" i],[data-testid*="job-card" i],[data-test="jobListing"],'
     + '[class*="JobCard_jobCard" i],[class*="JobsList_jobListItem" i],[class*="job-card" i],'
     + '[class*="job-result" i],[class*="job-listing" i],[class*="job-item" i],'
@@ -1395,6 +1405,9 @@ _EXTRACT_CARDS_JS = r"""
     if (!el) return false;
     if (el.hasAttribute('data-job-id') || el.hasAttribute('data-jobid') || el.hasAttribute('data-jobkey') || el.hasAttribute('data-jk')
         || el.hasAttribute('data-requisition-id')) return true;
+    if ((el.getAttribute('data-at') || '') === 'job-item'
+        || (el.getAttribute('data-testid') || '') === 'job-item'
+        || /^job-item-\d+$/i.test(el.id || '')) return true;
     if (/^joblisting$/i.test(el.getAttribute('data-test') || '')) return true;
     const cls = ' ' + [el.getAttribute('class') || '', el.getAttribute('data-qa') || '',
       el.getAttribute('data-testid') || ''].join(' ') + ' ';
@@ -1453,6 +1466,13 @@ _EXTRACT_CARDS_JS = r"""
     }
     if (/(?:^|\.)cv-library\.co\.uk$/.test(host)) {
       return /^\/job\/\d{5,}(?:\/|$)/i.test(path);
+    }
+    if (/(?:^|\.)totaljobs\.com$/.test(host)) {
+      // Real Totaljobs cards link to /job/<slug>/<company>-job<id> (or
+      // /job/<company>-job<id>). Company logo links (/jobs/<company>?cmpId=...)
+      // and facet/search URLs (/jobs/<kw>/in-<loc>?...) are not vacancies.
+      return /^\/job\/(?:[^/]+\/)?[^/]+-job\d{4,}\/?$/i.test(path)
+        || /^\/job\/(?:[^/]+\/)?\d{4,}\/?$/.test(path);
     }
     if (/(?:^|\.)rigzone\.com$/.test(host)) return /\/oil\/jobs\/postings\/\d+/.test(path);
     if (/myworkdayjobs\.com$|\.wd\d+\.myworkdayjobs\.com$/.test(host)) {
@@ -1520,17 +1540,20 @@ _EXTRACT_CARDS_JS = r"""
           && !/\d{4,}/.test(href)) continue;
       const container = card || a.parentElement || a;
       let company = fieldText(container, [
+        '[data-at="job-item-company-name"]', '[data-testid="job-item-company-name"]',
         '[data-company]', '[data-qa*="company" i]', '[data-testid*="employerName" i]',
         '[class*="compactEmployerName" i]', '[class*="employerName" i]',
         '[itemprop="hiringOrganization"]', '[class*="company" i]',
         '[class*="employer" i]', '[class*="recruiter" i]', '[data-testid*="company" i]',
       ]) || null;
       let locationText = fieldText(container, [
+        '[data-at="job-item-location"]', '[data-testid="job-item-location"]',
         '[data-location]', '[data-qa*="location" i]', '[data-testid="emp-location"]',
         '[itemprop="jobLocation"]', '[class*="JobCard_location" i]',
         '[class*="location" i]', '[class*="place" i]', '[data-testid*="location" i]',
       ]) || null;
       const salaryRaw = fieldText(container, [
+        '[data-at="job-item-salary-info"]', '[data-testid="job-item-salary-info"]',
         '[data-salary]', '[data-qa*="salary" i]', '[data-testid="detailSalary"]',
         '[itemprop*="salary" i]', '[class*="salaryEstimate" i]',
         '[class*="salary" i]', '[class*="pay" i]', '[data-testid*="salary" i]',
@@ -1539,6 +1562,7 @@ _EXTRACT_CARDS_JS = r"""
       for (const sel of [
         'time[datetime]', 'time[data-qa*="posted" i]', '[data-qa*="posted" i]',
         '[data-testid="job-age"]', '[class*="listingAge" i]',
+        '[data-at="job-item-timeago"]', '[data-testid="job-item-timeago"]',
         '[data-posted]', '[data-posted-at]',
         '[class*="posted" i]', '[class*="date" i]', '[data-testid*="date" i]',
       ]) {
@@ -1604,6 +1628,7 @@ _EXTRACT_CARDS_JS = r"""
       const contractType = detectContract(container, a);
       const descSnippet = fieldText(container, [
         '[data-test="descSnippet"]', '[class*="jobDescriptionSnippet" i]',
+        '[data-at="jobcard-content"]', '[data-at="job-item-middle"]',
         '[data-qa*="description" i]', '[class*="descText" i]',
         '[class*="desktopDescription" i]',
       ]);
@@ -1614,6 +1639,20 @@ _EXTRACT_CARDS_JS = r"""
         }
       }
       snippet = clean(snippet, 220);
+      if (/(?:^|\.)totaljobs\.com$/.test(hostForMeta)) {
+        const ageOnly = /^(?:\d+\+?\s*(?:minute|hour|day|week|month)s?\s+ago|new|today|just posted)$/i;
+        snippet = clean(String(snippet || '')
+          .replace(/^(?:(?:Featured|New|Good Fit|Strong Fit)\s+)+/i, '')
+          .replace(/\s+more$/i, ''), 220);
+        if (ageOnly.test(snippet)) snippet = '';
+        if (!descSnippet) {
+          const sLow = snippet.toLowerCase();
+          const tLow = clean(title, 160).toLowerCase();
+          if (!snippet || sLow === tLow || (tLow && sLow.startsWith(tLow) && sLow.length <= tLow.length + 20)) {
+            snippet = '';
+          }
+        }
+      }
       const cardObj = {
         title, company, location: locationText, href,
         snippet: snippet || clean(textOf(a, 200), 220),
@@ -2389,19 +2428,97 @@ def is_transient_navigation_error(exc: BaseException | None) -> bool:
 
 
 _COMPUTER_USE_STEPS = (
-    "Stop browser_* actions for this source; do not reopen or auto-retry.",
-    "Switch to the computer-use:computer-use skill/tool (mcp__node_repl__js, "
-    "main agent only, never a subagent).",
-    "Operate the visible Edge window via screenshot/AX: click or complete the "
-    "Indeed/Cloudflare human verification as a user would; do not close Edge or "
-    "use stealth/proxy/fingerprint tricks.",
-    "Wait until the real jobs/results page appears (no 'Just a moment...').",
-    "Return to work-researcher and call browser_snapshot or browser_wait once "
-    "to confirm the real page; that clears the per-source challenge block.",
-    "Continue the search or retry only pending_challenge_job_ids once; never "
-    "auto-loop CAPTCHA. If verification is impossible, stop and ask the user "
-    "or use manual_review_url.",
+    "MCP releases the Playwright browser for this verification and (when available) opens a "
+    "NORMAL non-Playwright Microsoft Edge window with the Work Researcher persistent profile on "
+    "the challenged URL. Switch to computer-use:computer-use (mcp__node_repl__js, main agent "
+    "only, never a subagent) and attach to that native Edge window (native_edge.pid).",
+    "Dismiss Edge 'Restore pages' popup (Close) and any one-time Edge welcome prompts. Do not "
+    "close Edge, and never use stealth/proxy/fingerprint tricks or third-party CAPTCHA solvers.",
+    "Attempt loop (hard cap max_attempts=10 consecutive attempts): observe screenshot + AX. "
+    "Success means the REAL Indeed jobs page is visible (title/heading shows jobs, not "
+    "'Just a moment...', 'Security Check' or 'Additional Verification Required').",
+    "If the Turnstile checkbox 'Verify you are human' is present, re-query the current elements "
+    "and click its fresh index (AXPress/click); never reuse a stale index. If no checkbox is "
+    "visible, reload the page under computer-use and count that as the next attempt.",
+    "After each click, poll screenshot + AX for up to verify_timeout_s (35 seconds): "
+    "'Additional Verification Required' is often a TRANSITIONAL page and can redirect to the "
+    "jobs page several seconds later — do not declare failure immediately.",
+    "Repeat until the real page appears or max_attempts=10 consecutive attempts are exhausted. "
+    "After 10 attempts stop, record source status challenge_required and report manual_review_url "
+    "to the user; never continue beyond 10 consecutive attempts.",
+    "On the real jobs page close the native Edge window GRACEFULLY (native_edge.close_hint / "
+    "CloseMainWindow or its Close X) so the Cloudflare clearance cookie is flushed to the "
+    "Work Researcher profile; wait until that Edge process has exited.",
+    "Return to work-researcher and call browser_open(url, captcha_verified=true) ONCE to reopen "
+    "the persistent profile with the saved clearance cookie and continue the search / "
+    "browser_extract_cards; if a Playwright page is still open instead confirm with "
+    "browser_snapshot or browser_wait once. If Playwright still sees a challenge, resume only with "
+    "the remaining attempt budget; never exceed 10 consecutive attempts. MCP never auto-retries CAPTCHA.",
 )
+
+
+def find_native_edge_executable(settings: Settings | None = None) -> str | None:
+    """Locate native Microsoft Edge on Windows for non-Playwright verification."""
+    if os.name != "nt":
+        return None
+    candidates: list[str] = []
+    if settings is not None:
+        bcfg = getattr(settings, "browser", None) or {}
+        configured = str(bcfg.get("native_edge_path") or "").strip()
+        if configured:
+            candidates.append(configured)
+    for env_name in ("WORK_RESEARCHER_EDGE_PATH", "EDGE_PATH"):
+        val = str(os.environ.get(env_name) or "").strip()
+        if val:
+            candidates.append(val)
+    for base_var in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        base = str(os.environ.get(base_var) or "").strip()
+        if base:
+            candidates.append(str(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe"))
+    candidates.extend([
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ])
+    seen: set[str] = set()
+    for cand in candidates:
+        key = cand.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if Path(cand).is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def launch_native_edge_verification(
+    profile_dir: Path, url: str, executable: str,
+) -> dict[str, Any]:
+    """Launch a normal (non-Playwright) visible Edge window on the user's desktop.
+
+    This is intentionally plain Edge with the persistent Work Researcher
+    profile and NO automation/stealth flags: Cloudflare verification succeeds
+    in a normal Edge window and writes the clearance cookie into that profile,
+    which the Playwright session reuses after the window is closed.
+    """
+    cmd = [str(executable), f"--user-data-dir={profile_dir}", "--new-window", str(url)]
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    proc = subprocess.Popen(cmd, **kwargs)
+    return {
+        "pid": int(proc.pid),
+        "executable": str(executable),
+        "profile_dir": str(profile_dir),
+        "url": str(url),
+    }
 
 
 # Sources known to serve Cloudflare/Akamai anti-bot challenges. These are paced
@@ -2430,6 +2547,9 @@ PACING_DEFAULTS: dict[str, Any] = {
     "burst_cooldown_max_s": 20.0,
     "max_network_retries": 1,
     "computer_use_sources": ["indeed"],
+    "captcha_max_attempts": 10,
+    "captcha_verify_timeout_s": 35.0,
+    "native_edge_verification": True,
 }
 
 _CLOUDFLARE_MARKERS = (
@@ -2635,6 +2755,104 @@ async def resolve_glassdoor_search_url(url: str) -> str:
         return raw
 
 
+_TOTALJOBS_HOSTS = ("totaljobs.com",)
+_TOTALJOBS_UK_WORDS = {"", "uk", "united kingdom", "england", "great britain"}
+
+
+def build_totaljobs_search_url(
+    host: str | None, keyword: str, location: str | None = None,
+) -> str:
+    """Build the canonical Totaljobs search URL.
+
+    The modern site only applies the location filter when the URL has the
+    two-segment form ``/jobs/<keyword>/in-<location>``.  The legacy single
+    slug ``/jobs/<keyword>-in-<location>`` is parsed as one keyword phrase
+    with an EMPTY location field, returning UK-wide jobs for "Blackpool".
+    """
+    host = str(host or "www.totaljobs.com").strip()
+    if "://" in host:
+        try:
+            host = urlsplit(host).netloc or host
+        except Exception:  # noqa: BLE001
+            pass
+    host = host.strip("/") or "www.totaljobs.com"
+    kw_slug = slugify(keyword or "")
+    if not kw_slug:
+        return ""
+    loc_raw = str(location or "").strip()
+    if loc_raw.lower() in _TOTALJOBS_UK_WORDS:
+        return f"https://{host}/jobs/{kw_slug}"
+    loc_slug = slugify(loc_raw)
+    if not loc_slug:
+        return f"https://{host}/jobs/{kw_slug}"
+    return f"https://{host}/jobs/{kw_slug}/in-{loc_slug}"
+
+
+def resolve_totaljobs_search_url(url: str | None) -> str:
+    """Normalize Totaljobs search URLs to the localized two-segment form.
+
+    Handles legacy ``/jobs/<keyword>-in-<location>``, ``?location=<place>``
+    and the old ``?radius=25`` variants (which Totaljobs can reset with
+    ``net::ERR_HTTP2_PROTOCOL_ERROR``) without touching detail ``/job/...``
+    or company ``/jobs-at/...`` URLs.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return raw
+    try:
+        p = urlsplit(raw)
+        host = (p.hostname or "").lower()
+        if not any(host == h or host.endswith("." + h) for h in _TOTALJOBS_HOSTS):
+            return raw
+        path = p.path or ""
+        if not path.startswith("/jobs/"):
+            return raw
+        segs = [s for s in path.split("/") if s]
+        if len(segs) < 2 or segs[0].lower() != "jobs":
+            return raw
+        q = parse_qs(p.query, keep_blank_values=True)
+        if any(k in q for k in ("cmpId", "cmp", "jobId", "job_id", "jk")):
+            return raw
+        # Totaljobs pagination needs siteId+page; radius/location/l are
+        # either redundant after canonicalization or can break HTTP/2.
+        kept = {
+            k: v[0] for k, v in q.items()
+            if k in ("page", "siteId") and v and str(v[0]).strip()
+        }
+        query_slug = ""
+        loc_slug = ""
+        if len(segs) == 2:
+            slug = segs[1]
+            loc_raw = str(
+                (q.get("location") or q.get("l") or q.get("loc") or [""])[0]
+            ).strip()
+            if loc_raw and loc_raw.lower() not in _TOTALJOBS_UK_WORDS:
+                query_slug, loc_slug = slug, slugify(loc_raw)
+            elif "-in-" in slug.lower():
+                left, right = slug.rsplit("-in-", 1)
+                if left and right:
+                    query_slug, loc_slug = left, right
+                else:
+                    query_slug = slug
+            else:
+                query_slug = slug
+            new_path = (
+                f"/jobs/{query_slug}/in-{loc_slug}" if loc_slug
+                else f"/jobs/{query_slug}"
+            )
+        elif len(segs) >= 3 and segs[1] and segs[2].lower().startswith("in-"):
+            # Already canonical: /jobs/<keyword>/in-<location>
+            new_path = f"/jobs/{segs[1]}/{segs[2]}"
+            if len(segs) > 3:
+                new_path = "/" + "/".join([segs[0], segs[1], segs[2], *segs[3:]])
+        else:
+            return raw
+        qs = urlencode(kept) if kept else ""
+        return urlunsplit((p.scheme or "https", p.netloc, new_path, qs, ""))
+    except Exception:  # noqa: BLE001
+        return raw
+
+
 def pacing_config(settings: Settings) -> dict[str, Any]:
     browser_cfg = getattr(settings, "browser", None) or {}
     raw = browser_cfg.get("pacing") if isinstance(browser_cfg, dict) else None
@@ -2792,6 +3010,12 @@ class PacingPolicy:
             str(x).strip().lower() for x in cfg.get("computer_use_sources") or []
             if str(x).strip()
         }
+        # Hard upper bound: never more than 10 consecutive CAPTCHA attempts.
+        self.captcha_max_attempts = max(1, min(10, int(cfg.get("captcha_max_attempts", 10))))
+        self.captcha_verify_timeout_s = max(
+            5.0, min(120.0, float(cfg.get("captcha_verify_timeout_s", 35.0)))
+        )
+        self.native_edge_verification = bool(cfg.get("native_edge_verification", True))
         # Injectable clock/random/sleep hooks keep unit tests deterministic.
         self._random = random.uniform
         self._sleep = asyncio.sleep
@@ -2861,6 +3085,16 @@ class PacingPolicy:
         key = self.source_key(url)
         state = self._challenge.get(key)
         return dict(state) if isinstance(state, dict) and state.get("active") else None
+
+    def clear_challenge(self, url: str | None) -> bool:
+        """Clear an active challenge after the user/main agent verified it."""
+        key = self.source_key(url)
+        removed = self._challenge.pop(key, None)
+        self._nav_count[key] = 0
+        self._cooldown_until.pop(key, None)
+        if removed is not None:
+            self._record("challenge_verified", source=key, url=str(url or ""))
+        return removed is not None
 
     def mark_challenge(self, url: str, detection: dict[str, Any], *,
                        action: str = "open", http_status: Any = None) -> dict[str, Any]:
@@ -3009,6 +3243,9 @@ class PacingPolicy:
             "burst_cooldown_s": [self.cooldown_min, self.cooldown_max],
             "max_network_retries": self.max_network_retries,
             "computer_use_sources": sorted(self.computer_use_sources),
+            "captcha_max_attempts": self.captcha_max_attempts,
+            "captcha_verify_timeout_s": self.captcha_verify_timeout_s,
+            "native_edge_verification": self.native_edge_verification,
             "persist_learned_hosts": self.persist_learned_hosts,
             "active_challenges": sorted(self._challenge),
             "learned_hosts": sorted(self._learned_hosts),
@@ -3043,6 +3280,8 @@ class BrowserSession:
         self._pacing = PacingPolicy(settings)
         self._headless: bool | None = None
         self._channel_used: str | None = None
+        self._native_verification_pending: bool = False
+        self._rewait_profile_lock: bool = False
 
     @property
     def running(self) -> bool:
@@ -3073,8 +3312,13 @@ class BrowserSession:
                 viewport={"width": 1440, "height": 900},
                 locale="en-GB",
                 timezone_id="Europe/London",
-                args=["--disable-blink-features=AutomationControlled"],
             )
+            # Keep Edge clean: no --no-sandbox and no stealth flags (they show
+            # up as unsupported command-line flags and break Cloudflare
+            # verification). Windows Edge supports the sandbox natively; keep
+            # Playwright defaults on Linux where CI sandboxes may restrict it.
+            if os.name == "nt":
+                launch["chromium_sandbox"] = True
             last_exc: Exception | None = None
             killed_once = False
             chosen_channel: str | None = None
@@ -3088,7 +3332,41 @@ class BrowserSession:
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc
                     msg = str(exc).lower()
-                    if (not killed_once) and ("profile is already in use" in msg or "existing browser session" in msg or "singleton" in msg):
+                    is_profile_lock = (
+                        "profile is already in use" in msg
+                        or "existing browser session" in msg
+                        or "singleton" in msg
+                    )
+                    if is_profile_lock and self._rewait_profile_lock:
+                        # A native Edge verification window may still be
+                        # closing; wait for it to flush cookies instead of
+                        # force-killing it and losing the clearance cookie.
+                        for _ in range(20):
+                            await asyncio.sleep(0.5)
+                            try:
+                                self._context = await self._pw.chromium.launch_persistent_context(**kwargs)
+                                last_exc = None
+                                chosen_channel = ch
+                                break
+                            except Exception as exc2:  # noqa: BLE001
+                                last_exc = exc2
+                                msg2 = str(exc2).lower()
+                                if not (
+                                    "profile is already in use" in msg2
+                                    or "existing browser session" in msg2
+                                    or "singleton" in msg2
+                                ):
+                                    break
+                        if self._context is not None:
+                            break
+                        raise BrowserError(
+                            "Work Researcher browser profile is still in use by the native Edge "
+                            "verification window. Close that window gracefully (use "
+                            "native_edge.close_hint / Close X) so the Cloudflare clearance cookie "
+                            "is flushed to disk, then call browser_open(url, captcha_verified=true) "
+                            "again."
+                        ) from last_exc
+                    if (not killed_once) and is_profile_lock:
                         killed_once = True
                         self._kill_profile_processes()
                         try:
@@ -3723,6 +4001,8 @@ class BrowserSession:
             "tool": "mcp__node_repl__js",
             "main_agent_only": True,
             "target": "visible Edge window (Work Researcher persistent profile)",
+            "max_attempts": self._pacing.captcha_max_attempts,
+            "verify_timeout_s": self._pacing.captcha_verify_timeout_s,
             "steps": list(_COMPUTER_USE_STEPS),
         }
 
@@ -3730,15 +4010,132 @@ class BrowserSession:
         handoff = self._computer_use_handoff(source)
         if not handoff:
             return payload
+        max_attempts = handoff["max_attempts"]
+        timeout_s = handoff["verify_timeout_s"]
         payload["computer_use_required"] = True
         payload["computer_use"] = handoff
         payload["next_action"] = (
             "Switch to computer-use:computer-use (mcp__node_repl__js, main agent only) and complete "
-            "the Indeed/Cloudflare verification in the visible Edge window; wait for the real page, "
-            "then call browser_snapshot or browser_wait once to confirm and continue the search. "
-            "Never auto-retry or auto-loop CAPTCHA; if verification cannot be completed, stop and ask "
-            "the user or use manual_review_url."
+            "the Indeed/Cloudflare verification in the visible Edge window. Try up to "
+            f"{max_attempts} consecutive attempts: observe screenshot/AX, click 'Verify you are human' "
+            "using a fresh element index, then wait/poll up to "
+            f"{timeout_s:.0f}s after each click for the real Indeed jobs page "
+            "('Additional Verification Required' is often transitional). On success close native "
+            "Edge gracefully and call browser_open(url, captcha_verified=true) once (or "
+            "browser_snapshot/browser_wait if a Playwright page is still open) to confirm the real "
+            f"page and continue. Never auto-retry via MCP; if all {max_attempts} attempts fail, stop "
+            "and ask the user or use manual_review_url."
         )
+        return payload
+
+    async def _prepare_native_verification(
+        self, payload: dict[str, Any], url: str, source: str | None,
+    ) -> dict[str, Any]:
+        """On a real-headless-Edge challenge, release Playwright and open a normal
+        Edge window on the same persistent profile so computer-use verification
+        can pass Cloudflare and persist the clearance cookie (Windows)."""
+        handoff = payload.get("computer_use")
+        if not isinstance(handoff, dict):
+            return payload
+        max_attempts = self._pacing.captcha_max_attempts
+        timeout_s = self._pacing.captcha_verify_timeout_s
+        handoff["max_attempts"] = max_attempts
+        handoff["verify_timeout_s"] = timeout_s
+        src = str(source or "").strip().lower()
+        if (
+            src not in self._pacing.computer_use_sources
+            or not self._pacing.native_edge_verification
+        ):
+            return payload
+        if self._headless:
+            return payload
+        exe = find_native_edge_executable(self.settings)
+        if not exe:
+            handoff["native_edge"] = {
+                "launched": False,
+                "reason": (
+                    "Microsoft Edge executable not found (native verification is Windows-only); "
+                    "use the currently open visible Edge window via computer-use."
+                ),
+                "max_attempts": max_attempts,
+                "verify_timeout_s": timeout_s,
+            }
+            payload["next_action"] = (
+                f"Switch to computer-use:computer-use (mcp__node_repl__js, main agent only) and try up to "
+                f"{max_attempts} consecutive attempts in the visible Edge window: click 'Verify you are human' "
+                f"using a fresh element index, then wait/poll up to {timeout_s:.0f}s for the real Indeed jobs page "
+                "('Additional Verification Required' can be transitional). On success call "
+                "browser_snapshot/browser_wait once to confirm the real page (or browser_open(url, "
+                f"captcha_verified=true) if the browser was closed), then continue. Never auto-retry via MCP; "
+                f"if all {max_attempts} attempts fail, stop and ask the user or use manual_review_url."
+            )
+            return payload
+        try:
+            was_running = bool(self._context is not None or self._page is not None)
+            await self.close()
+            if was_running:
+                await asyncio.sleep(0.4)
+            info = launch_native_edge_verification(
+                self.settings.browser_profile_dir, url, exe,
+            )
+            pid = info.get("pid")
+            close_hint = (
+                f'powershell -NoProfile -Command "(Get-Process -Id {pid}).CloseMainWindow()"'
+                if pid else "close the native Edge window with its Close (X) button"
+            )
+            handoff["target"] = (
+                "visible Edge window (normal non-Playwright Microsoft Edge with the Work Researcher "
+                "persistent profile)"
+            )
+            handoff["native_edge"] = {
+                **info,
+                "launched": True,
+                "released_playwright_browser": was_running,
+                "max_attempts": max_attempts,
+                "verify_timeout_s": timeout_s,
+                "required_labels": ["Verify you are human"],
+                "transitional_markers": [
+                    "Additional Verification Required", "Just a moment...", "Security Check",
+                ],
+                "success_conditions": (
+                    "real Indeed jobs page visible (title/heading shows jobs; no Just a moment, "
+                    "Security Check or Additional Verification Required)"
+                ),
+                "resume_call": f'browser_open(url={url!r}, captcha_verified=true)',
+                "close_hint": close_hint,
+            }
+            self._native_verification_pending = True
+            payload["native_edge_verification"] = True
+            payload["browser_released_for_verification"] = True
+            payload["next_action"] = (
+                f"Native Edge verification window launched (pid={pid}) with the Work Researcher profile; "
+                "Playwright released the profile. Switch to computer-use:computer-use (mcp__node_repl__js, "
+                "main agent only), attach to that Edge window, dismiss Restore pages / one-time welcome "
+                f"prompts, and try up to {max_attempts} consecutive attempts: click 'Verify you are human' "
+                f"with a fresh element index, then poll up to {timeout_s:.0f}s for the REAL Indeed jobs page "
+                "('Additional Verification Required' is often transitional, do not stop immediately). On "
+                "success close native Edge gracefully using native_edge.close_hint (CloseMainWindow) so the "
+                "clearance cookie is flushed, then call browser_open(url, captcha_verified=true) ONCE and "
+                "continue browser_extract_cards/search. Never auto-retry via MCP; never use stealth/proxy/"
+                f"fingerprint/third-party CAPTCHA solvers; if all {max_attempts} attempts fail, stop and ask "
+                "the user or use manual_review_url."
+            )
+        except Exception as exc:  # noqa: BLE001
+            handoff["native_edge"] = {
+                "launched": False,
+                "error": _shorten(str(exc), 260),
+                "profile_dir": str(self.settings.browser_profile_dir),
+                "max_attempts": max_attempts,
+                "verify_timeout_s": timeout_s,
+            }
+            payload["next_action"] = (
+                "Native Edge launch failed. Switch to computer-use:computer-use (mcp__node_repl__js, main agent "
+                f"only) and try up to {max_attempts} consecutive attempts in the visible Edge window (or ask the "
+                f"user to open Edge with profile {self.settings.browser_profile_dir}). After success call "
+                "browser_open(url, captcha_verified=true) once (or browser_snapshot/browser_wait if a Playwright "
+                f"page is open), then continue. Never auto-retry via MCP; if all {max_attempts} attempts fail, "
+                "stop and ask the user or use manual_review_url."
+            )
         return payload
 
     def _attach_pacing(self, snap: dict[str, Any], info: dict[str, Any] | None) -> None:
@@ -3755,12 +4152,14 @@ class BrowserSession:
 
     # ------------------------------------------------------------- actions ----
     async def open(self, url: str, headless: bool | None = None,
-                   extract: str | None = None, include_snapshot: bool = True) -> dict:
+                   extract: str | None = None, include_snapshot: bool = True,
+                   captcha_verified: bool = False) -> dict:
         if extract not in (None, "jobs", "job"):
             raise BrowserError("extract must be 'jobs', 'job' or omitted")
-        # Friendly Glassdoor search URL with sc.location is resolved to the
-        # canonical SEO location URL before the single paced navigation.
+        # Friendly Glassdoor/Totaljobs search URLs are resolved to their
+        # canonical location-aware URLs before the single paced navigation.
         url = await resolve_glassdoor_search_url(url)
+        url = resolve_totaljobs_search_url(url)
         paced_requested = self._pacing.is_paced_host(url)
         if paced_requested and self._pacing.force_headed:
             # These boards are always opened in the REAL headed Edge persistent
@@ -3768,12 +4167,19 @@ class BrowserSession:
             if self.running and self._headless is True:
                 await self.close()
             headless = False
+        if captcha_verified:
+            self._pacing.clear_challenge(url)
         pre = await self._pacing.before_navigation(url)
         if pre.get("blocked"):
             return self._challenge_blocked_payload("open", url, pre)
         if pre.get("paced"):
             pre = {**pre, "network_retries": 0}
-        page = await self.ensure(headless)
+        if captcha_verified:
+            self._rewait_profile_lock = True
+        try:
+            page = await self.ensure(headless)
+        finally:
+            self._rewait_profile_lock = False
         if paced_requested:
             # Anti-bot challenge/403/429 is NEVER retried; one paced retry is
             # allowed only for transient network/protocol/timeout errors such
@@ -3837,11 +4243,16 @@ class BrowserSession:
         self._attach_pacing(out, pre)
         challenge = self._attach_snap_challenge(out, url, status)
         if challenge:
-            return self._challenge_blocked_payload(
+            payload = self._challenge_blocked_payload(
                 "open", url,
                 {"challenge": challenge, "source": self._pacing.source_key(url)},
                 http_status=status,
             )
+            return await self._prepare_native_verification(
+                payload, url, self._pacing.source_key(url),
+            )
+        if captcha_verified:
+            self._native_verification_pending = False
         self._state_sig = await self._quick_state()
         out["state_changed"] = True
         return await self._compact_action_response(

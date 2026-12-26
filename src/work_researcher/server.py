@@ -81,13 +81,13 @@ INSTRUCTIONS = (
     "SAFETY: never read credentials/Login Data/cookies, never serve CVs via HTTP or Base64 through model/DOM; "
     "browser_upload takes ONE concrete file inside cv_dir/data_dir and must be confirmed (upload.confirmed "
     "filename/size); prefer browser_wait(text/selector/url_contains) state waits; stale ref -> fresh snapshot; "
-    "CAPTCHA/2FA/manual chooser -> ask the user. Call work-researcher tools directly by their normal names and "
+    "CAPTCHA/2FA/manual chooser -> for Indeed follow V0.5.11 native-Edge computer-use handoff; other sources ask the user. Call work-researcher tools directly by their normal names and "
     "pass structured arguments as JSON objects/arrays (never JSON strings). State persists after compaction: reuse search_id / "
     "cv_pinning / coverage / list_stored_jobs; retry a failed operation at most once with a different approach, "
     "then report an honest blocker.\n"
-    "V0.5.10 TRANSIENT NETWORK RETRY & INDEED COMPUTER USE (MANDATORY): paced sources automatically retry ONCE after pacing delay on transient network/protocol/timeout navigation errors (e.g. ERR_HTTP2_PROTOCOL_ERROR; max_network_retries=1) and report pacing.network_retries; if still failing record source status=error (not blocked/challenge) and use fallback. Challenge/403/429/Cloudflare/Akamai are NEVER network-retried. On Indeed challenge_required, responses include computer_use_required=true and computer_use{skill:computer-use:computer-use, tool:mcp__node_repl__js, main_agent_only:true, steps}: immediately stop browser_* for that source, switch (main agent only, never a subagent) to computer-use:computer-use skill/tool, operate the SAME visible Edge window via screenshot/AX to complete the CAPTCHA/human verification as a user would, wait for the real page, then return to work-researcher and call browser_snapshot/browser_wait once to confirm (clears source block only on real page), and continue search/retry pending_challenge_job_ids once. Never auto-loop CAPTCHA, never close Edge or use stealth/proxy/fingerprint tricks; if computer-use cannot verify, stop and ask the user/use manual_review_url. Other challenge sources ask the user. "
+        "V0.5.11 TOTALJOBS & BOUNDED NATIVE-EDGE CAPTCHA (MANDATORY): Totaljobs browser-first search uses canonical localized URL https://www.totaljobs.com/jobs/<query-slug>/in-<place-slug> (MCP normalizes legacy /jobs/<query>-in-<place> and drops radius); browser_extract_cards reads real DOM article[data-at='job-item'] cards (company/location/salary/timeago/snippet, numeric source_job_id, excludes company-logo/facet links and duplicates) and pagination.next_url (?siteId=4&page=2); full JD via fetch_job_description (HTTP 200, [data-at='job-ad-content']); verify search inputs show query+location, otherwise record partial honestly. Paced sources retry ONCE after pacing delay on transient network/protocol/timeout errors (ERR_HTTP2_PROTOCOL_ERROR etc; max_network_retries=1, pacing.network_retries); exhausted -> source status=error (not blocked/challenge); challenge/403/429/Cloudflare/Akamai are NEVER network-retried. Indeed challenge_required -> computer_use_required=true with computer_use{skill:computer-use:computer-use, tool:mcp__node_repl__js, main_agent_only:true, max_attempts:10 (hard cap 1-10), verify_timeout_s:35, native_edge{launched,pid,close_hint,resume_call,...}}. On Windows MCP releases the Playwright profile and opens a NORMAL non-Playwright visible Edge window on the Work Researcher persistent profile and challenged URL. Immediately switch main agent only (never a subagent) to computer-use:computer-use via mcp__node_repl__js, attach to native_edge.pid window, dismiss Restore pages / first-run prompts; never stealth/proxy/fingerprint tricks or third-party CAPTCHA solvers. Bounded loop max 10 consecutive attempts: observe screenshot+AX; real Indeed jobs page visible = success; if Turnstile checkbox 'Verify you are human' is present re-query current elements and click its fresh index (never stale index); if no checkbox reload under computer-use and count next attempt; after each click wait/poll verify_timeout_s (35s) with fresh observations because 'Additional Verification Required' is often transitional and can redirect to jobs after several seconds (do not fail immediately). On success close native Edge GRACEFULLY via native_edge.close_hint/CloseMainWindow (wait process exit so cf_clearance flushes), then call browser_open(url, captcha_verified=true) ONCE to clear the challenge block, reopen the Playwright profile and confirm the real HTTP 200 page; then continue search/extract. If Playwright still challenged resume only remaining attempts; never exceed 10 consecutive. If all 10 fail or native launch is impossible stop, record source status=challenge_required, report manual_review_url/ask user. MCP never auto-retries CAPTCHA. Other challenge sources ask the user. "
     "V0.5.9 GLASSDOOR & CV-LIBRARY (MANDATORY): Glassdoor UK search uses browser_open('https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=<q>&sc.location=<place>') — MCP resolves the UK location to the canonical location SERP URL; browser_extract_cards returns Glassdoor cards with source_page_url (never treat 'Show more' show-more-cta as pagination; it expands the JD pane). Pass source_page_url to submit_job_observations (auto-filled from the active SERP if omitted); NEVER open /job-listing/ directly (Cloudflare 403) — fetch_job_description (ONE Glassdoor job per call) automatically reopens source_page_url with ?jl=<source_job_id> and extracts the full JD from the selected SERP pane (5k+ chars); relative ages like 30d+/17d are accepted. CV-Library uses the direct SEO URL https://www.cv-library.co.uk/<query-slug>-jobs-in-<place-slug>?distance=<radius> (provided in browser fallback; not the generic search-jobs page); extract_cards returns company/location/work_mode/salary/contract/posted/snippet + pagination.next_url (?page_number=2); read all card pages then next_url, save relevant direct-employer cards even when most are agencies, and report partial/empty honestly; fetch_job_description (one job per call) extracts JobView_jobDescription from HTTP 200 detail pages. "
-    "V0.5.8 PACED ANTI-BOT POLICY (MANDATORY): Indeed, Totaljobs, Glassdoor, CV-Library, LinkedIn and learned/configured blocked hosts run in the real headed Edge profile with engine pacing (random 1-2s action delay, 2-4s navigation delay, max 3 consecutive navigations then 10-20s cooldown); do NOT pass headless=true, manually reopen pages in a burst, bypass delays, or open multiple protected pages in one call. get_status().browser_pacing shows the active policy; extra hosts are learned and persisted after the first challenge. On status/code=challenge_required or Cloudflare/Akamai/403/429: STOP automatic retries for that source immediately, keep already fetched data, complete verification in the visible Edge window (for Indeed / computer_use_required=true switch to computer-use:computer-use per V0.5.10; otherwise ask the user), then call browser_snapshot/browser_wait to confirm the real page; retry ONLY pending_challenge_job_ids once if needed. Never bypass via stealth/proxy/fingerprint/HTTP tricks or automatically reopen a challenged URL. Use manual_review_url/direct link or the original employer/ATS posting when verification is unavailable. fetch_job_description processes at most ONE protected job per call (fast official ATS jobs stay batched) and returns challenge_required_job_ids, pending_challenge_job_ids and manual_review_urls; record browser-pass statuses honestly (challenge_required|manual_review|blocked...). "
+    "V0.5.8 PACED ANTI-BOT POLICY (MANDATORY): Indeed, Totaljobs, Glassdoor, CV-Library, LinkedIn and learned/configured blocked hosts run in the real headed Edge profile with engine pacing (random 1-2s action delay, 2-4s navigation delay, max 3 consecutive navigations then 10-20s cooldown); do NOT pass headless=true, manually reopen pages in a burst, bypass delays, or open multiple protected pages in one call. get_status().browser_pacing shows the active policy; extra hosts are learned and persisted after the first challenge. On status/code=challenge_required or Cloudflare/Akamai/403/429: STOP automatic retries for that source immediately, keep already fetched data, complete verification (for Indeed / computer_use_required=true use the V0.5.11 native-Edge computer-use flow; otherwise ask the user), then confirm the real page (browser_open(url, captcha_verified=true) after native Edge; browser_snapshot/browser_wait if a Playwright page remains); retry ONLY pending_challenge_job_ids once if needed. Never bypass via stealth/proxy/fingerprint/HTTP tricks or automatically reopen a challenged URL. Use manual_review_url/direct link or the original employer/ATS posting when verification is unavailable. fetch_job_description processes at most ONE protected job per call (fast official ATS jobs stay batched) and returns challenge_required_job_ids, pending_challenge_job_ids and manual_review_urls; record browser-pass statuses honestly (challenge_required|manual_review|blocked...). "
     "V0.5.6 WORKFLOW (MANDATORY): search_jobs/browser_extract_cards/submit_job_observations are PRELIMINARY only. "
     "Pin explicit cv_id+role_domain on the first search_jobs and every NEW browser context; an existing search_id inherits its stored CV/domain and rejects conflicts "
     "(needs_cv_selection/cv_pin_conflict/domain_pin_conflict; NEVER silent Engineering Geology fallback). "
@@ -1721,8 +1721,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 if "totaljobs" in browser_first_sources:
                     s_type, ready, fallback = (
                         "browser", enabled,
-                        "browser-first paced visible Edge (random delays, burst cooldown, "
-                        "stop on challenge) → submit_job_observations",
+                        "browser-first paced visible Edge: browser_open https://www.totaljobs.com/jobs/<q>/in-<place> → browser_extract_cards (all offsets + next_url) → submit_job_observations; stop on challenge",
                     )
                 else:
                     s_type, ready, fallback = (
@@ -3729,11 +3728,14 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "note": (
                 (
                     "Anti-bot challenge/403 stopped this source; automatic retry is disabled. Switch to "
-                    "computer-use:computer-use (mcp__node_repl__js, main agent only) and complete "
-                    "verification in the visible Edge window; wait for the real page, call "
-                    "browser_snapshot/browser_wait once to confirm, then continue or retry only "
-                    "pending_challenge_job_ids once. Never auto-loop CAPTCHA; otherwise use "
-                    "manual_review_urls/original source."
+                    "computer-use:computer-use (mcp__node_repl__js, main agent only) and follow "
+                    "computer_use.native_edge: native Edge is launched with the Work Researcher profile; "
+                    "try up to max_attempts=10 consecutive attempts clicking 'Verify you are human' (fresh "
+                    "element index) and wait up to verify_timeout_s=35s after each click for the real jobs "
+                    "page ('Additional Verification Required' can be transitional). On success close native "
+                    "Edge gracefully (close_hint/CloseMainWindow) and call browser_open(url, "
+                    "captcha_verified=true) once to confirm and continue; never exceed 10 attempts or "
+                    "auto-loop CAPTCHA; otherwise use manual_review_urls/original source."
                     if computer_use_required else
                     "Anti-bot challenge/403 stopped this source; automatic retry is disabled. Complete "
                     "verification in the visible Edge window (or use manual_review_urls/original source), "
@@ -6809,17 +6811,23 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
     @mcp.tool()
     async def browser_open(url: str, headless: bool | None = None,
                            extract: Literal["jobs", "job"] | None = None,
-                           include_snapshot: bool = False) -> dict:
+                           include_snapshot: bool = False,
+                           captcha_verified: bool = False) -> dict:
         """Open a URL in the persistent browser.
 
         Default returns a compact <=3 KB summary (URL, title, HTTP status,
         visible input/button/validation-error counts, and the extraction result
         when extract is requested). Pass include_snapshot=true for the full
         numbered DOM/accessibility snapshot + page text. extract="jobs"/"job"
-        extracts structured job cards/detail without browser_eval."""
+        extracts structured job cards/detail without browser_eval.
+        captcha_verified=true must be used ONLY once after the main agent
+        completed the native Edge computer-use verification (max 10 attempts):
+        it clears the active challenge block and reopens the persistent
+        Work Researcher profile to confirm the real page and continue."""
         try:
             return await get_session(settings).open(
                 url, headless, extract=extract, include_snapshot=include_snapshot,
+                captcha_verified=captcha_verified,
             )
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)
@@ -6832,6 +6840,17 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         "None of the paced network retries succeeded. Record this source "
                         "status='error' (not blocked/challenge_required), do not reopen in a "
                         "burst, and continue with the browser fallback/original-source link."
+                    ),
+                }
+            if "native Edge verification window" in msg:
+                return {
+                    "ok": False, "action": "open", "code": "native_edge_still_open",
+                    "error": msg[:800], "retryable": True,
+                    "next_action": (
+                        "Close the native Edge verification window gracefully using "
+                        "native_edge.close_hint (CloseMainWindow) or its Close (X) button, wait until "
+                        "the Edge window/process exits, then call browser_open(url, captcha_verified=true) "
+                        "again; do not force-kill Edge because that may lose the Cloudflare clearance cookie."
                     ),
                 }
             return {

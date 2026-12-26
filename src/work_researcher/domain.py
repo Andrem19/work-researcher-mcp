@@ -147,9 +147,20 @@ class ObservationIn(BaseModel):
             raw = value.strip().lower()
             if not raw:
                 return None
-            m = re.match(r"^(\d+)\s*d\+?$", raw) or re.search(r"(\d+)\s+days?\s+ago", raw)
+            m = re.match(r"^(\d+)\s*d\+?$", raw) or re.search(
+                r"(\d+)\+?\s*(minute|hour|day|week|month)s?\s+ago", raw
+            )
             if m:
-                return datetime.now(UTC) - timedelta(days=int(m.group(1)))
+                n = int(m.group(1))
+                unit = m.group(2) if m.lastindex and m.lastindex >= 2 else "day"
+                delta = {
+                    "minute": timedelta(minutes=n),
+                    "hour": timedelta(hours=n),
+                    "day": timedelta(days=n),
+                    "week": timedelta(weeks=n),
+                    "month": timedelta(days=30 * n),
+                }.get(unit, timedelta(days=n))
+                return datetime.now(UTC) - delta
             if raw in ("today", "just posted", "new"):
                 return datetime.now(UTC)
         return value
