@@ -103,6 +103,13 @@ get_status / manage_profiles list
   `actual_cv_id`/`actual_cv_filename`. Unknown/ambiguous result → `pending_verification`
   (never submit, never resubmit); repeats are idempotent; foreign/mismatched confirmations
   are refused.
+- **Network retry & Indeed computer-use (v0.5.10):** paced sources retry once after
+  pacing on transient network errors (`ERR_HTTP2_PROTOCOL_ERROR`, connection reset/timeout;
+  challenge/403/429 never retried); `fetch_job_description` and browser challenge payloads
+  propagate `computer_use_required`/`computer_use` for Indeed so the main agent can switch
+  to `computer-use:computer-use` in the visible Edge window, confirm the real page with
+  `browser_snapshot`/`browser_wait`, and resume. On retry exhaustion record `error`, not
+  `blocked`.
 - **Glassdoor/CV-Library extraction (v0.5.9):** Glassdoor friendly search URLs with
   `sc.location` resolve to the canonical SERP URL; cards include `source_page_url` and
   `source_job_id` (`jl`), and full JDs are fetched from the SERP `?jl=` detail pane (never

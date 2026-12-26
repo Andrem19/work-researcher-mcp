@@ -85,8 +85,9 @@ INSTRUCTIONS = (
     "pass structured arguments as JSON objects/arrays (never JSON strings). State persists after compaction: reuse search_id / "
     "cv_pinning / coverage / list_stored_jobs; retry a failed operation at most once with a different approach, "
     "then report an honest blocker.\n"
+    "V0.5.10 TRANSIENT NETWORK RETRY & INDEED COMPUTER USE (MANDATORY): paced sources automatically retry ONCE after pacing delay on transient network/protocol/timeout navigation errors (e.g. ERR_HTTP2_PROTOCOL_ERROR; max_network_retries=1) and report pacing.network_retries; if still failing record source status=error (not blocked/challenge) and use fallback. Challenge/403/429/Cloudflare/Akamai are NEVER network-retried. On Indeed challenge_required, responses include computer_use_required=true and computer_use{skill:computer-use:computer-use, tool:mcp__node_repl__js, main_agent_only:true, steps}: immediately stop browser_* for that source, switch (main agent only, never a subagent) to computer-use:computer-use skill/tool, operate the SAME visible Edge window via screenshot/AX to complete the CAPTCHA/human verification as a user would, wait for the real page, then return to work-researcher and call browser_snapshot/browser_wait once to confirm (clears source block only on real page), and continue search/retry pending_challenge_job_ids once. Never auto-loop CAPTCHA, never close Edge or use stealth/proxy/fingerprint tricks; if computer-use cannot verify, stop and ask the user/use manual_review_url. Other challenge sources ask the user. "
     "V0.5.9 GLASSDOOR & CV-LIBRARY (MANDATORY): Glassdoor UK search uses browser_open('https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=<q>&sc.location=<place>') — MCP resolves the UK location to the canonical location SERP URL; browser_extract_cards returns Glassdoor cards with source_page_url (never treat 'Show more' show-more-cta as pagination; it expands the JD pane). Pass source_page_url to submit_job_observations (auto-filled from the active SERP if omitted); NEVER open /job-listing/ directly (Cloudflare 403) — fetch_job_description (ONE Glassdoor job per call) automatically reopens source_page_url with ?jl=<source_job_id> and extracts the full JD from the selected SERP pane (5k+ chars); relative ages like 30d+/17d are accepted. CV-Library uses the direct SEO URL https://www.cv-library.co.uk/<query-slug>-jobs-in-<place-slug>?distance=<radius> (provided in browser fallback; not the generic search-jobs page); extract_cards returns company/location/work_mode/salary/contract/posted/snippet + pagination.next_url (?page_number=2); read all card pages then next_url, save relevant direct-employer cards even when most are agencies, and report partial/empty honestly; fetch_job_description (one job per call) extracts JobView_jobDescription from HTTP 200 detail pages. "
-    "V0.5.8 PACED ANTI-BOT POLICY (MANDATORY): Indeed, Totaljobs, Glassdoor, CV-Library, LinkedIn and learned/configured blocked hosts run in the real headed Edge profile with engine pacing (random 1-2s action delay, 2-4s navigation delay, max 3 consecutive navigations then 10-20s cooldown); do NOT pass headless=true, manually reopen pages in a burst, bypass delays, or open multiple protected pages in one call. get_status().browser_pacing shows the active policy; extra hosts are learned and persisted after the first challenge. On status/code=challenge_required or Cloudflare/Akamai/403/429: STOP automatic retries for that source immediately, keep already fetched data, ask the user to complete verification in the visible Edge window, then call browser_snapshot/browser_wait to confirm the real page; retry ONLY pending_challenge_job_ids once if needed. Never bypass CAPTCHA/MFA/paywall or automatically reopen a challenged URL. Use manual_review_url/direct link or the original employer/ATS posting when manual verification is unavailable. fetch_job_description processes at most ONE protected job per call (fast official ATS jobs stay batched) and returns challenge_required_job_ids, pending_challenge_job_ids and manual_review_urls; record browser-pass statuses honestly (challenge_required|manual_review|blocked...). "
+    "V0.5.8 PACED ANTI-BOT POLICY (MANDATORY): Indeed, Totaljobs, Glassdoor, CV-Library, LinkedIn and learned/configured blocked hosts run in the real headed Edge profile with engine pacing (random 1-2s action delay, 2-4s navigation delay, max 3 consecutive navigations then 10-20s cooldown); do NOT pass headless=true, manually reopen pages in a burst, bypass delays, or open multiple protected pages in one call. get_status().browser_pacing shows the active policy; extra hosts are learned and persisted after the first challenge. On status/code=challenge_required or Cloudflare/Akamai/403/429: STOP automatic retries for that source immediately, keep already fetched data, complete verification in the visible Edge window (for Indeed / computer_use_required=true switch to computer-use:computer-use per V0.5.10; otherwise ask the user), then call browser_snapshot/browser_wait to confirm the real page; retry ONLY pending_challenge_job_ids once if needed. Never bypass via stealth/proxy/fingerprint/HTTP tricks or automatically reopen a challenged URL. Use manual_review_url/direct link or the original employer/ATS posting when verification is unavailable. fetch_job_description processes at most ONE protected job per call (fast official ATS jobs stay batched) and returns challenge_required_job_ids, pending_challenge_job_ids and manual_review_urls; record browser-pass statuses honestly (challenge_required|manual_review|blocked...). "
     "V0.5.6 WORKFLOW (MANDATORY): search_jobs/browser_extract_cards/submit_job_observations are PRELIMINARY only. "
     "Pin explicit cv_id+role_domain on the first search_jobs and every NEW browser context; an existing search_id inherits its stored CV/domain and rejects conflicts "
     "(needs_cv_selection/cv_pin_conflict/domain_pin_conflict; NEVER silent Engineering Geology fallback). "
@@ -3614,7 +3615,7 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         "kind", "http_status", "title", "marker", "url", "detected_at",
                     ) if ch.get(k) is not None
                 }
-                results.append({
+                blocked_item = {
                     "job_id": job["id"], "ok": False, "status": "challenge_required",
                     "url": url, "source": src,
                     "manual_review_url": blocked.get("manual_review_url") or url,
@@ -3632,7 +3633,14 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                         "auto_retry": False,
                     },
                     "error_message": f"challenge_required: {kind}",
-                })
+                }
+                if blocked.get("computer_use_required"):
+                    blocked_item["computer_use_required"] = True
+                    if blocked.get("computer_use"):
+                        blocked_item["computer_use"] = blocked.get("computer_use")
+                    if blocked.get("next_action"):
+                        blocked_item["next_action"] = blocked.get("next_action")
+                results.append(blocked_item)
                 challenge_required_ids.append(job["id"])
                 manual_review_urls.append({"job_id": job["id"], "url": url, "source": src})
                 all_remaining_ids = [j["id"] for j in jobs[idx + 1:]] + deferred_ids
@@ -3694,7 +3702,15 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     "retryable": True,
                 })
 
-        return {
+        computer_use_required = any(
+            isinstance(r, dict) and r.get("computer_use_required") for r in results
+        )
+        computer_use = next(
+            (r.get("computer_use") for r in results
+             if isinstance(r, dict) and r.get("computer_use_required")),
+            None,
+        )
+        out = {
             "results": results,
             "requested": len(clean_ids),
             "attempted": len(results),
@@ -3711,15 +3727,29 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             "truncated": False,
             "page_limited_by_budget": bool(remaining_ids),
             "note": (
-                "Anti-bot challenge/403 stopped this source; automatic retry is disabled. Complete "
-                "verification in the visible Edge window (or use manual_review_urls/original source), "
-                "then call browser_snapshot/browser_wait and retry only pending_challenge_job_ids once."
+                (
+                    "Anti-bot challenge/403 stopped this source; automatic retry is disabled. Switch to "
+                    "computer-use:computer-use (mcp__node_repl__js, main agent only) and complete "
+                    "verification in the visible Edge window; wait for the real page, call "
+                    "browser_snapshot/browser_wait once to confirm, then continue or retry only "
+                    "pending_challenge_job_ids once. Never auto-loop CAPTCHA; otherwise use "
+                    "manual_review_urls/original source."
+                    if computer_use_required else
+                    "Anti-bot challenge/403 stopped this source; automatic retry is disabled. Complete "
+                    "verification in the visible Edge window (or use manual_review_urls/original source), "
+                    "then call browser_snapshot/browser_wait and retry only pending_challenge_job_ids once."
+                )
                 if challenge_required_ids else (
                     f"Batch budget ({batch_budget_s:.0f}s) reached; call again for remaining_job_ids"
                     if remaining_ids else ("partial: retry retryable_job_ids only" if retryable_ids else "ok")
                 )
             ),
         }
+        if computer_use_required:
+            out["computer_use_required"] = True
+            if computer_use:
+                out["computer_use"] = computer_use
+        return out
 
     @mcp.tool()
     async def list_stored_jobs(
@@ -6792,9 +6822,21 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 url, headless, extract=extract, include_snapshot=include_snapshot,
             )
         except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            if "Transient navigation failure on paced source" in msg:
+                return {
+                    "ok": False, "action": "open", "code": "network_error",
+                    "error": msg[:800],
+                    "retryable": True,
+                    "next_action": (
+                        "None of the paced network retries succeeded. Record this source "
+                        "status='error' (not blocked/challenge_required), do not reopen in a "
+                        "burst, and continue with the browser fallback/original-source link."
+                    ),
+                }
             return {
                 "ok": False, "action": "open", "code": "navigation_failed",
-                "error": str(exc)[:800],
+                "error": msg[:800],
             }
 
     @mcp.tool()

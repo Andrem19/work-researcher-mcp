@@ -1,4 +1,4 @@
-# Work Researcher MCP v0.5.9
+# Work Researcher MCP v0.5.10
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server for
 **UK job search, CV management and end-to-end job applications**. Built for
@@ -175,6 +175,13 @@ drive_file_id = "1pLauXGAd-Z9SGsacZisp0BXj6qhpaYnJ"
   warning; never delete working files or corrupt the index. A local file that
   is missing/corrupt while Drive is unreachable is marked unavailable and the
   MCP refuses to start/record an application with an unverified CV.
+
+## v0.5.10: Network-error retry and Indeed computer-use CAPTCHA handoff
+
+- **One paced retry for transient network errors:** on protected sources (`Totaljobs`, `Indeed`, `Glassdoor`, `CV-Library`, `LinkedIn`, extra hosts), `browser_open` now retries ONCE after pacing delay/cooldown for transient network/protocol/timeout failures such as `net::ERR_HTTP2_PROTOCOL_ERROR`, connection reset/closed/aborted, empty response and navigation timeout (`[browser.pacing].max_network_retries=1`; configurable; successful response reports `pacing.network_retries`). Anti-bot challenge/403/429/Cloudflare/Akamai responses are NEVER retried. After the retry still fails, the error tells the agent to record source status `error` (not `blocked`/`challenge_required`) and continue with fallback.
+- **Indeed CAPTCHA → computer-use handoff:** when an Indeed `challenge_required` is returned by `browser_*` or `fetch_job_description`, responses now include `computer_use_required=true` and a compact `computer_use` object (`skill: computer-use:computer-use`, `tool: mcp__node_repl__js`, `main_agent_only: true`, target visible Edge window, steps, resume rule) plus an updated `next_action`. The source is still stopped with `auto_retry=false`; the agent switches (main agent only, never subagent) to ZCode's computer-use skill/tool, completes the Cloudflare/Indeed human verification in the SAME visible Edge window via screenshot/Accessibility actions, waits for the real jobs page, then calls `browser_snapshot`/`browser_wait` once to clear the block only on a real page and continues the search or retries `pending_challenge_job_ids` once. No auto-looping, stealth, proxy or fingerprint tricks; other protected sources still use user-assisted verification/manual-review fallback.
+- **Skill v0.5.10 / instructions v0.5.10:** updated canonical and local Work Researcher Skill, server `INSTRUCTIONS`, `config.example.toml` (`max_network_retries`, `computer_use_sources=["indeed"]`), `get_status().browser_pacing` summary fields, docs and provider fallbacks. Evaluation engine unchanged (`evidence-match-v0.5.7`).
+- **Verification:** 313 tests pass on Windows and WSL Linux (8 new v0.5.10 tests covering transient-error classifier, paced one-retry success/exhaustion/non-network stop, challenge no-retry + computer-use payload, configured-source isolation, and `fetch_job_description` handoff propagation). Live verification of network retry/computer-use handoff uses controlled/browser tests and fresh stdio MCP on desktop-pc; no real applications submitted.
 
 ## v0.5.9: Glassdoor and CV-Library end-to-end extraction
 

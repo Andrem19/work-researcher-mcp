@@ -81,7 +81,19 @@ candidate even if another task changes the default profile in `config.toml`.
 Without keys the server still searches Reed(HTML) + Earthworks and provides the
 browser-first paced Totaljobs pass; `get_status` shows missing credentials.
 
-## 2b. Anti-bot protected job boards (v0.5.8+; Glassdoor/CV-Library v0.5.9)
+## 2b. Anti-bot protected job boards (v0.5.8+; network retry + Indeed computer-use v0.5.10)
+
+**Transient network errors:** paced sources automatically retry ONCE after pacing delay
+on transient protocol/timeout errors (`net::ERR_HTTP2_PROTOCOL_ERROR`, connection reset,
+navigation timeout; `[browser.pacing].max_network_retries=1`). Challenge/403/429 responses
+are never retried. If the retry still fails, record source status `error` and use the
+fallback link.
+
+**Indeed CAPTCHA:** an Indeed `challenge_required` response carries
+`computer_use_required=true` and `computer_use` instructions (`computer-use:computer-use`
+via `mcp__node_repl__js`, main agent only, visible Edge window). Complete verification
+through computer-use in the same visible Edge window, wait for the real page, then call
+`browser_snapshot`/`browser_wait` once and continue; never auto-loop CAPTCHA.
 
 **Glassdoor:** use `browser_open("https://www.glassdoor.co.uk/Job/jobs.htm?sc.keyword=<query>&sc.location=<place>")`
 — the MCP resolves the UK location to the canonical SERP URL (e.g. Blackpool `IC3527387`)

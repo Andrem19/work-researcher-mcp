@@ -2354,6 +2354,56 @@ class ChallengeRequiredError(RuntimeError):
         self.payload = dict(payload)
 
 
+_TRANSIENT_NAVIGATION_MARKERS = (
+    "err_http2_protocol_error", "err_http_protocol_error",
+    "err_connection_reset", "err_connection_closed", "err_connection_aborted",
+    "err_timed_out", "err_empty_response", "err_socket_not_connected",
+    "err_network_changed", "err_internet_disconnected", "err_name_not_resolved",
+    "http2 protocol error", "http2_protocol_error", "protocol error",
+    "connection reset", "connection closed", "connection aborted",
+    "connection timed out", "socket hang up", "temporarily unavailable",
+    "page.goto: timeout", "navigation timeout", "econnreset", "etimedout",
+    "timed out after",
+)
+_ANTI_BOT_NAVIGATION_MARKERS = (
+    "challenge", "cloudflare", "akamai", "captcha", "access denied",
+    "forbidden", "http 403", "http 429", "status 403", "status 429", "blocked",
+)
+
+
+def is_transient_navigation_error(exc: BaseException | None) -> bool:
+    """True only for network/protocol/timeout navigation errors.
+
+    Anti-bot challenge/403/429 and access-control errors are explicitly NOT
+    transient: they must stop the source without automatic retry. This covers
+    e.g. Totaljobs' intermittent `net::ERR_HTTP2_PROTOCOL_ERROR` on page.goto.
+    """
+    if exc is None:
+        return False
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    if any(marker in msg for marker in _ANTI_BOT_NAVIGATION_MARKERS):
+        return False
+    if isinstance(exc, TimeoutError):
+        return True
+    return any(marker in msg for marker in _TRANSIENT_NAVIGATION_MARKERS)
+
+
+_COMPUTER_USE_STEPS = (
+    "Stop browser_* actions for this source; do not reopen or auto-retry.",
+    "Switch to the computer-use:computer-use skill/tool (mcp__node_repl__js, "
+    "main agent only, never a subagent).",
+    "Operate the visible Edge window via screenshot/AX: click or complete the "
+    "Indeed/Cloudflare human verification as a user would; do not close Edge or "
+    "use stealth/proxy/fingerprint tricks.",
+    "Wait until the real jobs/results page appears (no 'Just a moment...').",
+    "Return to work-researcher and call browser_snapshot or browser_wait once "
+    "to confirm the real page; that clears the per-source challenge block.",
+    "Continue the search or retry only pending_challenge_job_ids once; never "
+    "auto-loop CAPTCHA. If verification is impossible, stop and ask the user "
+    "or use manual_review_url.",
+)
+
+
 # Sources known to serve Cloudflare/Akamai anti-bot challenges. These are paced
 # ONLY when the browser is driven on them; official ATS/API sources are untouched.
 SOURCE_HOST_SUFFIXES: dict[str, tuple[str, ...]] = {
@@ -2378,6 +2428,8 @@ PACING_DEFAULTS: dict[str, Any] = {
     "max_consecutive_navigations": 3,
     "burst_cooldown_min_s": 10.0,
     "burst_cooldown_max_s": 20.0,
+    "max_network_retries": 1,
+    "computer_use_sources": ["indeed"],
 }
 
 _CLOUDFLARE_MARKERS = (
@@ -2735,6 +2787,11 @@ class PacingPolicy:
         self.max_consecutive_navigations = max(1, int(cfg.get("max_consecutive_navigations", 3)))
         self.cooldown_min = max(0.0, float(cfg.get("burst_cooldown_min_s", 10.0)))
         self.cooldown_max = max(self.cooldown_min, float(cfg.get("burst_cooldown_max_s", 20.0)))
+        self.max_network_retries = max(0, min(5, int(cfg.get("max_network_retries", 1))))
+        self.computer_use_sources = {
+            str(x).strip().lower() for x in cfg.get("computer_use_sources") or []
+            if str(x).strip()
+        }
         # Injectable clock/random/sleep hooks keep unit tests deterministic.
         self._random = random.uniform
         self._sleep = asyncio.sleep
@@ -2950,6 +3007,8 @@ class PacingPolicy:
             "navigation_delay_s": [self.nav_min, self.nav_max],
             "max_consecutive_navigations": self.max_consecutive_navigations,
             "burst_cooldown_s": [self.cooldown_min, self.cooldown_max],
+            "max_network_retries": self.max_network_retries,
+            "computer_use_sources": sorted(self.computer_use_sources),
             "persist_learned_hosts": self.persist_learned_hosts,
             "active_challenges": sorted(self._challenge),
             "learned_hosts": sorted(self._learned_hosts),
@@ -3580,6 +3639,9 @@ class BrowserSession:
                 "loaded and continue once. Do not reopen the same URL automatically. If this is a "
                 "job-detail page, use manual_review_url or resolve the original employer/ATS posting."
             )
+            self._attach_challenge_handoff(
+                payload, challenge.get("source") or self._pacing.source_key(str(snap.get("url") or ""))
+            )
         full_evidence = {"action": action, "snapshot": snap, "summary": summary}
         return _fit_compact_payload(
             payload,
@@ -3595,7 +3657,7 @@ class BrowserSession:
         ch = info.get("challenge") if isinstance(info.get("challenge"), dict) else None
         ch = ch or self._pacing.active_challenge(url) or {}
         source = info.get("source") or ch.get("source") or self._pacing.source_key(url)
-        return {
+        out = {
             "ok": False,
             "action": action,
             "status": "challenge_required",
@@ -3626,6 +3688,7 @@ class BrowserSession:
                 "job-detail page, use manual_review_url or resolve the original employer/ATS posting."
             ),
         }
+        return self._attach_challenge_handoff(out, source)
 
     def note_challenge(self, url: str, http_status: Any = None, title: str = "",
                        text: str = "", action: str = "fetch_job_description") -> dict[str, Any] | None:
@@ -3647,7 +3710,36 @@ class BrowserSession:
             snap["challenge_required"] = True
             if isinstance(snap.get("action"), dict):
                 snap["action"]["status"] = "challenge_required"
+            self._attach_challenge_handoff(snap, ch.get("source") or self._pacing.source_key(url))
         return ch
+
+    def _computer_use_handoff(self, source: str | None) -> dict[str, Any] | None:
+        src = str(source or "").strip().lower()
+        if src not in self._pacing.computer_use_sources:
+            return None
+        return {
+            "required": True,
+            "skill": "computer-use:computer-use",
+            "tool": "mcp__node_repl__js",
+            "main_agent_only": True,
+            "target": "visible Edge window (Work Researcher persistent profile)",
+            "steps": list(_COMPUTER_USE_STEPS),
+        }
+
+    def _attach_challenge_handoff(self, payload: dict[str, Any], source: str | None) -> dict[str, Any]:
+        handoff = self._computer_use_handoff(source)
+        if not handoff:
+            return payload
+        payload["computer_use_required"] = True
+        payload["computer_use"] = handoff
+        payload["next_action"] = (
+            "Switch to computer-use:computer-use (mcp__node_repl__js, main agent only) and complete "
+            "the Indeed/Cloudflare verification in the visible Edge window; wait for the real page, "
+            "then call browser_snapshot or browser_wait once to confirm and continue the search. "
+            "Never auto-retry or auto-loop CAPTCHA; if verification cannot be completed, stop and ask "
+            "the user or use manual_review_url."
+        )
+        return payload
 
     def _attach_pacing(self, snap: dict[str, Any], info: dict[str, Any] | None) -> None:
         if isinstance(info, dict) and info.get("paced"):
@@ -3655,7 +3747,7 @@ class BrowserSession:
                 k: info.get(k) for k in (
                     "paced", "source", "host", "action", "delay_s", "click_delay_s",
                     "navigation_delay_s", "burst_cooldown_s", "consecutive_navigations",
-                    "max_consecutive_navigations",
+                    "max_consecutive_navigations", "network_retries",
                 ) if info.get(k) is not None
             }
             if isinstance(snap.get("action"), dict):
@@ -3679,20 +3771,52 @@ class BrowserSession:
         pre = await self._pacing.before_navigation(url)
         if pre.get("blocked"):
             return self._challenge_blocked_payload("open", url, pre)
+        if pre.get("paced"):
+            pre = {**pre, "network_retries": 0}
         page = await self.ensure(headless)
-        try:
-            resp = await page.goto(url, wait_until="domcontentloaded")
-        except Exception as exc:  # noqa: BLE001
-            if paced_requested:
-                # Never auto-repeat a navigation on a protected source after a
-                # failure/challenge; the caller must stop or use fallback.
-                raise BrowserError(
-                    "Navigation failed on a paced anti-bot source; automatic retry is disabled. "
-                    "Complete any user verification in the visible Edge window, or use the "
-                    "direct link/original-source fallback without reopening repeatedly."
-                ) from exc
-            await page.wait_for_timeout(1500)
-            resp = await page.goto(url, wait_until="domcontentloaded")
+        if paced_requested:
+            # Anti-bot challenge/403/429 is NEVER retried; one paced retry is
+            # allowed only for transient network/protocol/timeout errors such
+            # as Totaljobs' intermittent net::ERR_HTTP2_PROTOCOL_ERROR.
+            attempts = 0
+            while True:
+                try:
+                    resp = await page.goto(url, wait_until="domcontentloaded")
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    if is_transient_navigation_error(exc) and attempts < self._pacing.max_network_retries:
+                        attempts += 1
+                        retry_pre = await self._pacing.before_navigation(url)
+                        if retry_pre.get("blocked"):
+                            return self._challenge_blocked_payload("open", url, retry_pre)
+                        if retry_pre.get("paced"):
+                            pre = {**retry_pre, "network_retries": attempts}
+                        self._pacing._record(
+                            "navigation_retry",
+                            source=self._pacing.source_key(url),
+                            attempt=attempts,
+                            error=f"{type(exc).__name__}: {str(exc)[:180]}",
+                            url=url,
+                        )
+                        continue
+                    if is_transient_navigation_error(exc):
+                        raise BrowserError(
+                            f"Transient navigation failure on paced source after "
+                            f"{attempts + 1} attempt(s): {type(exc).__name__}: {str(exc)[:260]}. "
+                            "Automatic network retries are exhausted; record source status='error' "
+                            "(not blocked/challenge) and continue with the direct/original-source fallback."
+                        ) from exc
+                    raise BrowserError(
+                        "Navigation failed on a paced anti-bot source; automatic retry is disabled. "
+                        "Complete any user verification in the visible Edge window, or use the "
+                        "direct link/original-source fallback without reopening repeatedly."
+                    ) from exc
+        else:
+            try:
+                resp = await page.goto(url, wait_until="domcontentloaded")
+            except Exception:  # noqa: BLE001
+                await page.wait_for_timeout(1500)
+                resp = await page.goto(url, wait_until="domcontentloaded")
         await self._settle()
         self._confirmed_uploads.clear()
         self._recent_evals.clear()

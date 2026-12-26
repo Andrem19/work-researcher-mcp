@@ -102,6 +102,13 @@ DEFAULTS: dict = {
             "max_consecutive_navigations": 3,
             "burst_cooldown_min_s": 10.0,
             "burst_cooldown_max_s": 20.0,
+            # One paced retry is allowed for transient network/protocol errors
+            # (e.g. ERR_HTTP2_PROTOCOL_ERROR / navigation timeout); anti-bot
+            # challenge/403/429 responses are NEVER retried automatically.
+            "max_network_retries": 1,
+            # Sources that hand off a CAPTCHA/challenge to ZCode's computer-use
+            # skill in the SAME visible Edge window (main agent only).
+            "computer_use_sources": ["indeed"],
         },
     },
     "auth": {
