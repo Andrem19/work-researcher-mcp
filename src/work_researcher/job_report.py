@@ -749,6 +749,17 @@ _DUTY_ONLY_TYPES = {
 }
 
 
+def _has_tech_token(text: str, tok: str) -> bool:
+    """Boundary-aware tech token presence (so single-letter R/go/SC do not
+    match arbitrary English words or break the alternative-split guard)."""
+    if not tok:
+        return False
+    esc = re.escape(tok)
+    left = r"(?<![a-z0-9])" if tok[:1].isalnum() else ""
+    right = r"(?![a-z0-9])" if tok[-1:].isalnum() else ""
+    return re.search(left + esc + right, text, re.I) is not None
+
+
 def requirements_reference_from_payload(
     payload: dict[str, Any] | None,
 ) -> list[dict[str, Any]]:
@@ -947,7 +958,7 @@ def validate_requirements(
                 missing_tokens.append(digits)
         for m in _TECH_TOKEN_RE.finditer(item):
             tok = re.sub(r"\s+", " ", m.group(0).lower())
-            if tok not in source_low:
+            if not _has_tech_token(source_low, tok):
                 missing_tokens.append(m.group(0))
         if missing_tokens:
             issues.append({
@@ -969,7 +980,7 @@ def validate_requirements(
         for bucket in ("required", "preferred", "unspecified"):
             for item in out[bucket]:
                 low = item.lower()
-                matched = [t for t in toks if t in low]
+                matched = [t for t in toks if _has_tech_token(low, t)]
                 if len(matched) == 1 and not re.search(r"\b(?:или|либо|or)\b", low):
                     split_buckets.append((bucket, item, matched[0]))
         if len(split_buckets) >= 2:
@@ -3402,10 +3413,18 @@ async def prepare_draft(
                     "can_overtake_last_slot_if_clarified": True,
                     "missing_fact_or_question": "ранее отмечена как сильная находка/противоречие классификации; нет текущей семантической оценки",
                     "classification_contradiction": "classification_contradiction" in flags,
+                    "previous_strong_find": "previous_strong_find" in flags,
                     "search_id": b.get("search_id"),
                     "action": "прочитать полное описание и выполнить evaluate_jobs(assessments=...), затем prepare снова",
                 })
-    boundary_review = boundary_review[:12]
+    # Keep previous strong finds and overtaking boundary candidates visible
+    # even when many preliminary cards have no semantic matrix yet.
+    boundary_review.sort(key=lambda x: (
+        0 if x.get("previous_strong_find") else 1,
+        0 if x.get("can_overtake_last_slot_if_clarified") else 1,
+        0 if x.get("position") is not None else 1,
+    ))
+    boundary_review = boundary_review[:24]
 
     # Missing enrichment status for the prepared top.
     missing_fields_by_job: dict[str, list[str]] = {}
