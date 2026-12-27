@@ -930,20 +930,20 @@ def _match_uk_residence(text: str | None, profile: dict[str, Any]) -> tuple[bool
     required_vals: list[int] = []
     # "3 of the last 5 years" requires 3 years, not 5 (the window length).
     for m in re.finditer(
-        r"\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+"
-        r"of\s+the\s+last\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+years?\b",
+        r"\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+        r"of\s+(?:the\s+)?last\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+years?\b",
         low,
     ):
         val = _court_num(m.group(1))
         if val:
             required_vals.append(val)
     low_simple = re.sub(
-        r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+"
-        r"of\s+the\s+last\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+years?\b",
+        r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+        r"of\s+(?:the\s+)?last\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+years?\b",
         " ", low,
     )
     for m in re.finditer(
-        r"\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s*"
+        r"\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s*"
         r"(?:\+\s*)?(?:years?|yrs?)\b", low_simple,
     ):
         val = _court_num(m.group(1))
@@ -4742,7 +4742,11 @@ def validate_semantic_assessment(
         if status == "HARD_BLOCK" and category == "A":
             compensable = False
         if category == "A":
-            res_check = _match_uk_residence(f"{original} {norm}", profile)
+            # Prefer the verbatim advert quote; a shortened normalized label
+            # such as "3 of last 5 years" must not add a spurious 5-year floor.
+            res_check = _match_uk_residence(original, profile)
+            if res_check is None:
+                res_check = _match_uk_residence(norm, profile)
             if res_check and res_check[0]:
                 status = "VERIFIED_MATCH"
                 compensable = True

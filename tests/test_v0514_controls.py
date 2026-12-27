@@ -169,6 +169,18 @@ def test_uk_residence_upgrades_from_confirmed_profile_and_clearance_stays_unprov
     assert semantic["rows"][0]["status"] == "VERIFIED_MATCH"
     assert semantic["rows"][0]["evidence_source"] == "profile"
     assert semantic["rows"][0]["evidence_quote"] == "uk_residence_start_year: 2018"
+    # Numeric/shortened window "3 of last 5 years" requires 3 years, not 5.
+    three = em._match_uk_residence(
+        "SC clearance: UK residence 3 of last 5 years",
+        {"profile_facts": [{"key": "uk_residence_years", "value": 3}]},
+    )
+    assert three and three[0] is True
+    assert "at least 3 years" in three[2] and "at least 5 years" not in three[2]
+    two = em._match_uk_residence(
+        "SC clearance: UK residence 3 of last 5 years",
+        {"profile_facts": [{"key": "uk_residence_years", "value": 2}]},
+    )
+    assert two and two[0] is False
 
 
 def test_owner_shortlist_collapses_same_publication_but_keeps_independent_role() -> None:
