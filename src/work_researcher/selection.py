@@ -224,13 +224,17 @@ def _why_high(card: dict[str, Any]) -> str:
 
 
 def _duties_summary(card: dict[str, Any]) -> str:
-    match = card.get("match") if isinstance(card.get("match"), dict) else {}
-    cats = match.get("categories") or {}
-    matched = match.get("matches") or cats.get("core") or []
-    if matched:
-        return "; ".join(str(x).split(":")[0] for x in matched[:3])[:180]
-    desc = str(card.get("description_excerpt") or "")
-    return desc[:180]
+    """Russian duty summary without leaking raw English requirement matches.
+
+    The previous implementation copied the first three matched requirement
+    strings into `duties_summary_ru`; those are requirements (often English),
+    not duties. The published report uses the agent-authored `summary_ru`;
+    owner_shortlist keeps an explicit neutral Russian hint when none exists.
+    """
+    explicit = str(card.get("summary_ru") or "").strip()
+    if explicit:
+        return explicit[:600]
+    return "Обязанности — в полном описании вакансии."
 
 
 def _readiness(card: dict[str, Any]) -> tuple[bool, str, str | None]:
@@ -402,14 +406,22 @@ def build_owner_shortlist(
     *,
     top_n: int = DEFAULT_OWNER_TOP_N,
     include_reserve: bool = False,
+    clamp_top_n: bool = True,
 ) -> dict[str, Any]:
     """Build the independent unified owner list from already evaluated cards.
 
     No legacy `recommended=false`, threshold, confidence or opportunity gate is
     allowed to hide a view-eligible vacancy.  Duplicate same-role listings and
     office variants share one slot; distinct roles stay separate.
+
+    `clamp_top_n=False` lets the report publisher request a larger explicit
+    list (up to 100, the PWA schema limit) without changing the legacy 5..10
+    owner_shortlist contract.
     """
-    n = max(MIN_OWNER_TOP_N, min(MAX_OWNER_TOP_N, int(top_n or DEFAULT_OWNER_TOP_N)))
+    if clamp_top_n:
+        n = max(MIN_OWNER_TOP_N, min(MAX_OWNER_TOP_N, int(top_n or DEFAULT_OWNER_TOP_N)))
+    else:
+        n = max(1, min(100, int(top_n or DEFAULT_OWNER_TOP_N)))
     unique: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
     for card in cards:
         if not isinstance(card, dict):

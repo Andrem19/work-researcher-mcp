@@ -218,6 +218,32 @@ CREATE TABLE IF NOT EXISTS match_evaluations (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS job_report_drafts (
+    draft_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    external_report_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    search_ids TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS job_report_publications (
+    draft_id TEXT PRIMARY KEY,
+    external_report_id TEXT NOT NULL,
+    search_ids TEXT NOT NULL,
+    report_id TEXT,
+    url TEXT,
+    job_count INTEGER,
+    created_at TEXT,
+    published_at TEXT,
+    status TEXT NOT NULL,
+    request_sha256 TEXT,
+    response_json TEXT,
+    error TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_report_pub_report ON job_report_publications(report_id);
+CREATE INDEX IF NOT EXISTS idx_job_report_pub_ext ON job_report_publications(external_report_id);
 CREATE INDEX IF NOT EXISTS idx_match_eval_job ON match_evaluations(job_id);
 CREATE INDEX IF NOT EXISTS idx_match_eval_updated ON match_evaluations(updated_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_posted ON jobs(posted_at);
@@ -281,6 +307,7 @@ class connect:  # noqa: N801 - async context manager factory
         await self._conn.execute("PRAGMA foreign_keys=ON")
         await self._conn.executescript(SCHEMA)
         await _ensure_migrations(self._conn)
+        await _refresh_blocklist_normalizations(self._conn)
         return self._conn
 
     async def __aexit__(self, exc_type, exc, tb) -> bool:
@@ -1662,17 +1689,68 @@ async def log_observation(conn: aiosqlite.Connection, task_id: str | None,
 
 
 # ------------------------------------------------------------ blocklist ----
+# Only legal-entity suffixes are ignored when normalizing a company name.
+# Descriptive trading words such as "Recruitment", "Consulting" or "Solutions"
+# are part of the name: stripping them turned "Penguin Recruitment Ltd" into
+# the dangerously broad token "penguin" and could block unrelated companies.
 _COMPANY_NOISE = re.compile(
-    r"\b(ltd|limited|plc|llp|inc|co|company|uk|group|recruitment|consultancy|"
-    r"consulting|solutions|services|staffing|partners)\b", re.I)
+    r"\b(ltd|limited|plc|llp|inc|corp|corporation|co|company|uk|holdings)\b", re.I)
+_COMPANY_TRAILING_NOISE = frozenset({"group", "holdings", "uk", "international", "partners"})
 
 
 def normalize_company(name: str | None) -> str:
     if not name:
         return ""
     low = name.lower()
+    low = re.sub(r"[^a-z0-9]+", " ", low)
     low = _COMPANY_NOISE.sub(" ", low)
-    return re.sub(r"[^a-z0-9 ]", " ", low).strip()
+    return re.sub(r"\s+", " ", low).strip()
+
+
+def company_matches_blocked(norm: str, blocked: set[str]) -> str | None:
+    """Return the matching blocklist token, or None.
+
+    Exact normalized equality handles the same company with/without Ltd.
+    A blocked multi-word name also covers trailing generic descriptors
+    (e.g. "Penguin Recruitment Group") without matching "Penguin Books".
+    """
+    if not norm:
+        return None
+    if norm in blocked:
+        return norm
+    norm_tokens = norm.split()
+    for entry in blocked:
+        entry_tokens = entry.split()
+        if len(entry_tokens) < 2 or len(norm_tokens) <= len(entry_tokens):
+            continue
+        if norm_tokens[:len(entry_tokens)] == entry_tokens:
+            extra = norm_tokens[len(entry_tokens):]
+            if all(tok in _COMPANY_TRAILING_NOISE for tok in extra):
+                return entry
+    return None
+
+
+async def _refresh_blocklist_normalizations(conn: aiosqlite.Connection) -> None:
+    """Bring legacy stored blocklist normalizations in line with the fixed rule."""
+    cur = await conn.execute("SELECT kind, value, normalized FROM blocklist WHERE kind='company'")
+    rows = list(await cur.fetchall())
+    for row in rows:
+        old = str(row["normalized"] or "")
+        new = normalize_company(str(row["value"] or ""))
+        if not new or new == old:
+            continue
+        cur_dup = await conn.execute(
+            "SELECT 1 FROM blocklist WHERE kind='company' AND normalized=?", (new,)
+        )
+        if await cur_dup.fetchone() is not None:
+            await conn.execute(
+                "DELETE FROM blocklist WHERE kind='company' AND normalized=?", (old,)
+            )
+        else:
+            await conn.execute(
+                "UPDATE blocklist SET normalized=? WHERE kind='company' AND normalized=?",
+                (new, old),
+            )
 
 
 async def ensure_seed_blocklist(conn: aiosqlite.Connection, settings) -> int:
@@ -1729,11 +1807,17 @@ async def blocklist_list(conn: aiosqlite.Connection) -> list[dict]:
 
 
 async def load_blocked_norms(conn: aiosqlite.Connection) -> tuple[set[str], set[str]]:
-    cur = await conn.execute("SELECT kind, normalized FROM blocklist")
+    cur = await conn.execute("SELECT kind, value, normalized FROM blocklist")
     companies: set[str] = set()
     keywords: set[str] = set()
     for r in await cur.fetchall():
-        (companies if r["kind"] == "company" else keywords).add(r["normalized"])
+        if r["kind"] == "company":
+            # Recompute from the human-readable value so legacy rows are always
+            # interpreted with the current normalizer.
+            companies.add(normalize_company(str(r["value"] or "")) or str(r["normalized"] or ""))
+        else:
+            keywords.add(str(r["normalized"] or ""))
+    companies.discard("")
     return companies, keywords
 
 
@@ -1741,12 +1825,13 @@ def is_blocked(company: str | None, text: str | None,
                companies: set[str], keywords: set[str]) -> str | None:
     """Return the matching blocklist entry reason-key if blocked, else None."""
     norm = normalize_company(company)
-    if norm and norm in companies:
-        return f"company:{norm}"
+    hit = company_matches_blocked(norm, companies)
+    if hit:
+        return f"company:{hit}"
     if text:
         low = text.lower()
         for kw in keywords:
-            if kw in low:
+            if kw and kw in low:
                 return f"keyword:{kw}"
     return None
 

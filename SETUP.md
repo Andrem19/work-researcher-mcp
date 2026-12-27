@@ -1,5 +1,18 @@
 # Setup Guide
 
+## 0. Job Review PWA publication (v0.5.15)
+
+Ordinary job searches publish one private report to `https://devbot.remart.ovh/job`
+through `publish_job_report`. Store the dedicated write-only publish key (from the
+PWA server `/etc/job-review-pwa/publisher-api-key.txt`) in
+`secrets/job_review_publish_key.txt` inside the project (gitignored, restricted
+ACL for the MCP account) or provide `JOB_REVIEW_PUBLISH_KEY` /
+`JOB_REVIEW_PUBLISH_KEY_FILE`. Never put the key in chat, logs, command arguments
+or Git; never use the owner password. Check `get_status().job_review.publish_key_configured`
+(value never shown). Local test receivers may override `JOB_REVIEW_BASE_URL` to
+loopback HTTP only; production stays fixed HTTPS with certificate verification
+and no redirects.
+
 Search works out of the box (Reed HTML, Earthworks, and browser-first paced
 Totaljobs — no keys needed). The steps below unlock the rest.
 

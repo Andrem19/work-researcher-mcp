@@ -1,9 +1,10 @@
 """MCP server wiring: search, CVs, applications and the embedded browser.
 
-Tool surface (34 tools, prefix-grouped, backward-compatible):
+Tool surface (35 tools, prefix-grouped, backward-compatible):
   profile    manage_profiles
   search     get_status, search_jobs, get_job, list_stored_jobs,
              fetch_job_description, submit_job_observations, evaluate_jobs, manage_blocklist
+  report     publish_job_report
   cv         list_cvs, sync_cvs
   apply      start_application, record_application, list_applications,
              check_applied, check_statement, record_sift_feedback,
@@ -53,7 +54,7 @@ from .evidence_match import ENGINE_VERSION as MATCH_ENGINE_VERSION
 from .textutils import now_iso
 
 INSTRUCTIONS = (
-    f"Work Researcher MCP v{__version__} (34 tools): UK job search, strict screening, safe applications.\n"
+    f"Work Researcher MCP v{__version__} (35 tools): UK job search, strict screening, Job Review reports, safe applications.\n"
     "CVS: exactly two active canonical CVs sync automatically from public Google Drive before a new task "
     "and before a new application stage (list_cvs shows both; Engineering Geology track vs Data Engineering "
     "track; general requests cover BOTH tracks with separate search_ids). Never edit/copy CVs or use "
@@ -69,9 +70,16 @@ INSTRUCTIONS = (
     "(3) Use get_job/list_stored_jobs (never Bash/SQL on the DB) -> fetch_job_description(search_id=..., "
     "job_ids=2-3) -> evaluate_jobs(search_id=..., constraints=...) for verified_match/verified_fail/unknown "
     "hard gates and 3 groups: suitable_now only if ALL gates verified_match; unknown -> needs_clarification "
-    "with a concrete question; estimates never prove advertised salary. (4) Report in Russian with 4 "
-    "sections + source coverage table; search-only requests end WITHOUT applying.\n"
-    "STAGE3 EFFICIENCY: search_jobs/evaluate_jobs/list_stored_jobs/submit_job_observations default to "
+    "with a concrete question; estimates never prove advertised salary. "
+    "(4) Complete search -> standard final stage V0.5.15: publish one private Job Review report with publish_job_report and answer in Russian with 2–4 lines and ONE report link (old long chat tables are superseded; search-only requests end WITHOUT applying).\n"
+        "V0.5.15 JOB REVIEW REPORT PUBLICATION (MANDATORY standard step for every ordinary job search unless the owner explicitly says not to publish): "
+        "(1) Finish the search and completion_check (queue 0, findings accounted, full_search_status/coverage exposed). Then call publish_job_report(action='prepare', search_ids=[...exact IDs of this task...], top_n=10, constraints=<owner task constraints>) — combined tracks go into the SAME prepare call as one unified Russian ranked report; never mix constraint contexts and never invent search IDs. Save draft_id and numbering. "
+        "(2) Send the draft data accurately to the model only via publish_job_report(action='get', draft_id=..., job_ids=[...], include_descriptions=true, include_matrix=true) (paginate; full description + full Evidence Matrix are preserved). Never Bash/SQL on the DB. "
+        "(3) For EVERY final card write enrichment via publish_job_report(action='update', draft_id=..., updates=[{job_id, summary_ru, why_ru, check_ru, requirements}, ...]) in batches: summary_ru = 2–4 Russian sentences about duties from the FULL description; why_ru = 1–2 concrete factual reasons (no template percentages); check_ru starts «Сначала уточнить» if must_confirm/possible repeat/direct-employer unknown; requirements = {coverage complete|partial|unknown, required[], preferred[], unspecified[]} built from the COMPLETE description and full requirements_reference matrix (every available requirement, preserving tech names, numbers, negations, alternatives as one requirement; required/preferred/unspecified judged by meaning, not matrix categories A/B/C/D). Use clarifications only with verifiable local source_ref. The model may never alter facts, ranks, numeric CM/OV, source URL, report ID, destination URL or auth. "
+        "(4) Call publish_job_report(action='publish', draft_id=...). It builds schema v1.0 JSON, saves the exact request snapshot, performs one POST with the dedicated write-only key, supports 201 new / 200 identical repeat, bounded retries on timeout/429/5xx with the SAME body and external_report_id, and returns a safe structured error without any link on failure (fix validation/auth or retry; never invent a URL). Never print or request the publish key; never use the owner password; never send applications, emails, CVs or forms. "
+        "(5) Final chat answer on success: 2–4 short Russian lines with the ONE actual returned URL from suggested_answer/url, the count of positions (and an honest coverage note if partial), and no duplicated card dump/table. If the owner asks for details/№N, explain using that report's saved numbering via action='get' (report_id/rank/job_ids) and cite saved published_card facts; never renumber or invent. If the owner explicitly says not to publish, skip prepare/publish and report compactly without creating a PWA report. "
+        "If publish fails or returns pending_confirmation, the draft and exact request remain local; report the blocker/retry state honestly without a fabricated link.\n"
+        "STAGE3 EFFICIENCY: search_jobs/evaluate_jobs/list_stored_jobs/submit_job_observations default to "
     "compact <=6 KB pages with total/offset/limit/has_more/next_cursor and preliminary vs final score_kind; "
     "page via next_cursor and use compact=false/include_matrix=true/get_job/fetch_job_description only "
     "for full detail/Evidence Matrix. For job listing pages call browser_extract_cards(limit=25, offset=0, "
@@ -88,7 +96,7 @@ INSTRUCTIONS = (
     "cv_pinning / coverage / list_stored_jobs; retry a failed operation at most once with a different approach, "
     "then report an honest blocker.\n"
         "V0.5.13 STABILIZATION (MANDATORY): protect config.toml/data/applicant_profile.json (config guard last-good; never truncate config); every page card read before/at import is durably captured and reconciled (external ID/canonical URL recovers lost internal job_id; unresolved never counted as checked; confirmed duplicate ≠ possible match; never transfer 'submitted' by similar title/company). Candidate Match: owner-confirmed conditions (e.g. night-shift refusal) override general travel/rotation CV; quotes must support the named skill; degree alternatives are evaluated per route and in-progress degrees are not awarded; desirable-section rows stay desirable; DBS used at work is not active-before-application; conflicting salary/expense claims stay unknown. Geography: exact UK postcode → outcode → admin-checked settlement; region-only/ambiguous stays unknown; straight-line distance is separate from labelled road estimate. Totaljobs page 2 must keep query+location+filters and never reread page 1; a bounded transient HTTP/2 retry may clear ONLY stale ak_bmsc cookie (preserve auth cookies), exhausted => status=error. Reed pages past an agency-dominated first page with stop_reason and never weakens the agency filter; public-sector centralized recruitment is distinguished from commercial agencies. Opportunity Value uses day-to-day duties/target-profession transition, so procurement/admin training perks cannot outrank hands-on data work. Interdisciplinary vacancy: keep original search_id pin; run a SEPARATE evaluate_jobs(job_ids=[...], cv_id=<other CV>, assessments from that CV only) WITHOUT search_id and label results per CV; never merge CV evidence or pins. "
-        "V0.5.14 RANKING & SELECTION (MANDATORY; supersedes legacy 95/90/80 thresholds and old 0.75/0.5/0.25 multipliers for ranking/selection; legacy recommended/tier fields remain strict compatibility only): "
+        "V0.5.14 RANKING & SELECTION (MANDATORY; supersedes legacy 95/90/80 thresholds and old 0.75/0.5/0.25 multipliers for ranking/selection; legacy recommended/tier fields remain strict compatibility only; chat output format superseded by V0.5.15 above): "
         "(1) EVERY available unique position gets a preliminary decision: evaluated, duplicate (with primary_job_id), confirmed_exclusion, needs_review or low_priority. "
         "(2) Deep-review queue from the FULL result set is usually 20–35 unique jobs and MUST be paginated/read completely including the last five (has_more=false), never cut by arrival order/source/response size; exclude already-applied/closed/confirmed-excluded; evaluate all queue members with full JD + pinned CV. "
         "(3) Candidate Match bands use the exact UNROUNDED percentage with inclusive lower bounds: 90–100 Excellent, 80–<90 Good, 70–<80 Realistic candidate, 60–<70 Conditional, <60 usually low priority. "
@@ -99,7 +107,7 @@ INSTRUCTIONS = (
         "Near-ties prefer proven core-duty fit, data quality and practical conditions; result must be order-invariant for identical evidence. Distinct roles and independent vacancies from one employer stay separate; identical publications across boards share one slot with the strongest primary (prefer advertised base pay/fuller data) and preserve same_role_other_job_ids. "
         "(7) A strong vacancy with one concrete open question may rank first but is marked «Сначала уточнить», not ready to apply; no numeric CM may be provisional only when full description + confirmed OV + concrete removable question justify it, and a stub alone never takes a top slot. "
         "(8) Top-boundary recheck: inspect candidates immediately behind the top who could enter after clarifying 1–2 facts and repeat until the boundary is stable; record the exact missing fact and visible next step. "
-        "(9) Final owner report in Russian: compact comparison table (rank, employer, title+link, location/work mode, salary+source, CM, OV confirmed/potential, short duties, why high, main risk, status «Можно рассматривать для подачи» or «Сначала уточнить»; for the best disputed ones give the specific question and its impact) plus short coverage: checked totals, preliminary decisions, deep queue read/remaining, semantic Evidence Matrix coverage, site gaps. Detailed registry with every unique decision separately; do not hide/exclude queue results or promise an application. Never send applications. "
+        "(9) Detailed chat tables are SUPERSEDED by V0.5.15: for an ordinary search final answer is 2–4 lines with ONE Job Review report URL (no duplicated cards/tables in chat); only if the owner explicitly requests a chat breakdown / unpublishes the report may a compact Russian summary be shown. Detailed registry with every unique decision stays in the report/explanation; do not hide/exclude queue results or promise an application. Never send applications. "
         "(10) Before final: completion_check must expose current status, exact total, remaining queue = 0 (or explicit unavailable-proof list), all_findings_accounted; report separate focus completeness vs whole-search completeness vs site coverage. Persist rechecks/questions; numeric rules live only in selection.py. "
         "V0.5.12 LEARNED FORM ANSWERS (MANDATORY): when browser_form returns profile_questions or ask_user/unknown fields, ask the user in ONE message for the missing answers; never invent personal/legal/equal-opportunity/right-to-work/education/experience/salary answers. After the user answers, fill those fields with browser_form(employer=..., job_source=..., fill_values={...}, remember_answers=true) so the MCP fills them and persists each user-confirmed answer to the local candidate profile learned_answers (source=user-confirmed, confirmed_at). Set remember_answers=true ONLY for the user's actual answers to previously unresolved (ask_user/unknown) questions; never for invented values, already-resolved profile facts, file uploads, or employer-specific/consent/reference answers without passing employer. Future identical normalized questions resolve automatically (source=learned-answer) and are not asked again; employer-scoped learned answers are reused only for the same employer; generic/ambiguous labels are skipped. If the user corrects an existing canonical fact, use manage_profiles(action='profile_update', updates={...}, source='user-confirmed'); latest confirmation wins. "
         "V0.5.11 TOTALJOBS & BOUNDED NATIVE-EDGE CAPTCHA (MANDATORY): Totaljobs browser-first search uses canonical localized URL https://www.totaljobs.com/jobs/<query-slug>/in-<place-slug> (MCP normalizes legacy /jobs/<query>-in-<place> and drops radius); browser_extract_cards reads real DOM article[data-at='job-item'] cards (company/location/salary/timeago/snippet, numeric source_job_id, excludes company-logo/facet links and duplicates) and pagination.next_url (?siteId=4&page=2); full JD via fetch_job_description (HTTP 200, [data-at='job-ad-content']); verify search inputs show query+location, otherwise record partial honestly. Paced sources retry ONCE after pacing delay on transient network/protocol/timeout errors (ERR_HTTP2_PROTOCOL_ERROR etc; max_network_retries=1, pacing.network_retries); exhausted -> source status=error (not blocked/challenge); challenge/403/429/Cloudflare/Akamai are NEVER network-retried. Indeed challenge_required -> computer_use_required=true with computer_use{skill:computer-use:computer-use, tool:mcp__node_repl__js, main_agent_only:true, max_attempts:10 (hard cap 1-10), verify_timeout_s:35, native_edge{launched,pid,close_hint,resume_call,...}}. On Windows MCP releases the Playwright profile and opens a NORMAL non-Playwright visible Edge window on the Work Researcher persistent profile and challenged URL. Immediately switch main agent only (never a subagent) to computer-use:computer-use via mcp__node_repl__js, attach to native_edge.pid window, dismiss Restore pages / first-run prompts; never stealth/proxy/fingerprint tricks or third-party CAPTCHA solvers. Bounded loop max 10 consecutive attempts: observe screenshot+AX; real Indeed jobs page visible = success; if Turnstile checkbox 'Verify you are human' is present re-query current elements and click its fresh index (never stale index); if no checkbox reload under computer-use and count next attempt; after each click wait/poll verify_timeout_s (35s) with fresh observations because 'Additional Verification Required' is often transitional and can redirect to jobs after several seconds (do not fail immediately). On success close native Edge GRACEFULLY via native_edge.close_hint/CloseMainWindow (wait process exit so cf_clearance flushes), then call browser_open(url, captcha_verified=true) ONCE to clear the challenge block, reopen the Playwright profile and confirm the real HTTP 200 page; then continue search/extract. If Playwright still challenged resume only remaining attempts; never exceed 10 consecutive. If all 10 fail or native launch is impossible stop, record source status=challenge_required, report manual_review_url/ask user. MCP never auto-retries CAPTCHA. Other challenge sources ask the user. "
@@ -1012,17 +1020,69 @@ def _selection_constraints_hash(constraints: dict[str, Any] | None) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _shortlist_card_snapshot(card: dict[str, Any]) -> dict[str, Any]:
-    """Bounded card copy persisted for unified cross-batch owner ranking."""
+def _shortlist_card_snapshot(
+    card: dict[str, Any],
+    *,
+    full_matrix_rows: list[dict[str, Any]] | None = None,
+    full_conditions: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Persist a full card copy for unified cross-batch owner ranking.
+
+    v0.5.15: the previous copy truncated `match.evidence_matrix` to four rows
+    (18 of 19 real shortlist snapshots carried fewer rows than the source
+    Evidence Matrix).  Keep the complete matrix/conditions from
+    `match_evaluations.payload` when supplied, and never truncate the stored
+    card copy.
+    """
     stored = dict(card)
-    req = dict(card.get("requirements") or {}) if isinstance(card.get("requirements"), dict) else {}
-    req.pop("evidence_matrix", None)
-    stored["requirements"] = req
     m = dict(card.get("match") or {}) if isinstance(card.get("match"), dict) else {}
-    if isinstance(m.get("evidence_matrix"), list):
-        m["evidence_matrix"] = m["evidence_matrix"][:4]
+    req = dict(card.get("requirements") or {}) if isinstance(card.get("requirements"), dict) else {}
+    if full_matrix_rows is not None:
+        rows = [dict(r) for r in full_matrix_rows if isinstance(r, dict)]
+        m["evidence_matrix"] = rows
+        m["matrix_total"] = len(rows)
+        m["matrix_truncated"] = False
+        m["matrix_full_stored"] = True
+        req["evidence_matrix"] = rows
+        req["matrix_total"] = len(rows)
+        req["matrix_returned"] = len(rows)
+        req["matrix_full_stored"] = True
+    else:
+        # Preserve whatever complete matrix the caller supplied (no [:4] cut).
+        if isinstance(m.get("evidence_matrix"), list):
+            m["matrix_total"] = max(int(m.get("matrix_total") or 0), len(m["evidence_matrix"]))
+        if isinstance(req.get("evidence_matrix"), list):
+            req["matrix_total"] = max(int(req.get("matrix_total") or 0), len(req["evidence_matrix"]))
+    if full_conditions is not None:
+        req["conditions_evidence"] = [dict(r) for r in full_conditions if isinstance(r, dict)]
+        req["conditions_total"] = len(req["conditions_evidence"])
     stored["match"] = m
+    stored["requirements"] = req
     return stored
+
+
+async def _load_full_eval_rows(
+    conn, evaluation_key: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the complete rows + conditions stored for one evaluation key."""
+    if not evaluation_key:
+        return [], []
+    cur = await conn.execute(
+        "SELECT payload FROM match_evaluations WHERE evaluation_key=?", (evaluation_key,),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        return [], []
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except (TypeError, ValueError):
+        return [], []
+    if not isinstance(payload, dict):
+        return [], []
+    return (
+        [dict(r) for r in (payload.get("rows") or []) if isinstance(r, dict)],
+        [dict(r) for r in (payload.get("conditions") or []) if isinstance(r, dict)],
+    )
 
 
 async def _load_search_evaluated_cards(
@@ -2125,6 +2185,14 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             )
             doc_counts = {r["dt"]: r["cnt"] for r in await cur.fetchall()}
             sync_states = await db.list_cv_sync_states(conn)
+            cur = await conn.execute("SELECT COUNT(*) AS cnt FROM job_report_drafts")
+            jr_drafts = (await cur.fetchone())["cnt"]
+            cur = await conn.execute("SELECT COUNT(*) AS cnt FROM job_report_publications")
+            jr_publications = (await cur.fetchone())["cnt"]
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM job_report_publications WHERE status='published'"
+            )
+            jr_published = (await cur.fetchone())["cnt"]
 
         providers = {}
         source_plan = []
@@ -2250,6 +2318,14 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             },
             "applicant_configured": bool(settings.applicant.get("full_name")),
             "config_guard": getattr(settings, "config_guard", {}) or {},
+            "job_review": {
+                **__import__(
+                    "work_researcher.job_report", fromlist=["publish_config_status"]
+                ).publish_config_status(settings),
+                "drafts": jr_drafts,
+                "publications": jr_publications,
+                "published_reports": jr_published,
+            },
             "workflow_next_step": (
                 "1) list_cvs() & read matching CV via list_cvs(cv_id=..., include_text=true); "
                 "2) pin cv_id/role_domain on the first search_jobs and every NEW browser context; "
@@ -2259,7 +2335,9 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                 "5) MANDATORY: evaluate shortlisted jobs with evaluate_jobs(search_id=..., job_ids=[...], "
                 "assessments=... for semantic Evidence Matrix); user weights are secondary ranking only; "
                 "6) final gate: evaluate_jobs(search_id=..., job_ids=[shortlist], completion_check=True) "
-                "must return status='complete' before presenting Ready to Apply/Promising."
+                "must return status='complete' before presenting Ready to Apply/Promising; "
+                "7) for a completed job-search task prepare/enrich/publish one private Job Review report via "
+                "publish_job_report and give Andrew the single confirmed link (skip when user said «не публиковать»)."
             ),
         }
 
@@ -7202,6 +7280,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                     snap_id_i = (
                         f"evc_{search_id}_{chosen_cv_id}_{constraints_hash[:10]}_{jid_i}"
                     )
+                    full_rows_i, full_conditions_i = await _load_full_eval_rows(
+                        conn,
+                        ((card_i.get("match") or {}).get("evaluation_key"))
+                        or (item.get("requirements") or {}).get("evaluation_key"),
+                    )
                     await db.save_response_snapshot(
                         conn, "search_evaluated_card", {
                             "search_id": search_id,
@@ -7210,7 +7293,11 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
                             "constraints_hash": constraints_hash,
                             "evaluation_key": ((card_i.get("match") or {}).get("evaluation_key")),
                             "stored_at": now_iso(),
-                            "card": _shortlist_card_snapshot(card_i),
+                            "card": _shortlist_card_snapshot(
+                                card_i,
+                                full_matrix_rows=full_rows_i if full_rows_i else None,
+                                full_conditions=full_conditions_i if full_conditions_i else None,
+                            ),
                         }, snapshot_id=snap_id_i,
                     )
                 search_cards_for_top = await _load_search_evaluated_cards(
@@ -8128,6 +8215,88 @@ def _register_tools(mcp: MCPServer, settings: Settings) -> None:
             final_wire = _render(visible, cut)
         _attach_eval_full_diag(visible, cut)
         return out
+
+    @mcp.tool()
+    async def publish_job_report(
+        action: Literal["prepare", "update", "publish", "get", "status"] = "prepare",
+        search_ids: list[str] | None = None,
+        searches: list[dict] | None = None,
+        constraints: dict | None = None,
+        top_n: int = 10,
+        draft_id: str | None = None,
+        report_id: str | None = None,
+        title: str | None = None,
+        area: str | None = None,
+        is_demo: bool = False,
+        new_revision: bool = False,
+        allow_agencies: bool = False,
+        updates: list[dict] | None = None,
+        job_ids: list[str] | None = None,
+        rank: int | None = None,
+        include_descriptions: bool = False,
+        include_matrix: bool = False,
+        include_registry: bool = False,
+        offset: int = 0,
+        limit: int = 2,
+    ) -> dict:
+        """Prepare, enrich and publish one private Job Review PWA report (schema v1.0).
+
+        STANDARD FINAL STEP of every ordinary job-search task (not diagnostics, a single
+        evaluate_jobs check, an application check, or when the user said «не публиковать»):
+        1) action="prepare" with the EXACT search_ids of all completed searches of this task
+           and their evaluation context constraints (use searches=[{search_id, constraints}]
+           only for different per-track contexts). Andy/Andrew profile defaults to mandatory
+           direct_employer_only unless allow_agencies=true explicitly. The MCP fixes the draft,
+           its unified order, coverage from every branch, exclusions from the initial top,
+           boundary review and missing fields per job. If the same search set is already
+           published it returns the existing confirmed link without a new search/POST.
+        2) action="get" (draft_id, job_ids or rank, include_descriptions=true,
+           include_matrix=true, paginate with offset/limit) for full cleaned advert text and
+           the complete stored Evidence Matrix requirements reference. Read descriptions and
+           matrix rows, resolve disputed conditions, then action="update" by job_id in batches:
+           summary_ru (2–4 Russian sentences about what the person does, with what and the
+           expected result; no requirements list, no CV bio), why_ru (1–2 concrete Russian
+           reasons, no template percentages), check_ru (main open question/confirmed risk in
+           Russian; start with «Сначала уточнить» when mandatory unknowns or a possible repeat
+           application exist), requirements={coverage: complete|partial|unknown, required,
+           preferred, unspecified} with EVERY employer requirement translated to Russian and
+           split by wording (A/B/C/D categories do NOT decide mandatory status; keep numbers,
+           qualifications, negations and alternatives such as «SQL или Python» as ONE item).
+           Confirmed clarifications go as clarifications=[{field, value, source_ref}] with a
+           real local source reference; company/agency/sector/salary/locations/work_mode/
+           office_days may be clarified only with evidence. Never pass rank, CM, OV, job_id,
+           external_report_id, server URL or auth — MCP computes them and rejects such input.
+           Missing description/stub: keep honest null/partial, never invent duties, salary or
+           requirements; such jobs do not become semantic finalists.
+        3) action="publish" with draft_id (or search_ids): validates membership, full order,
+           ranks, freshness (stale description/CV/profile evaluation is rebuilt before the
+           initial publication while saved enrichment is preserved), schema v1 and 2 MiB/100-job
+           limits locally, saves the exact request snapshot, then sends ONE HTTPS POST with
+           certificate verification and no redirects using the configured publish key. Retries
+           reuse the exact same body and external_report_id (bounded; honours Retry-After for
+           429/5xx); 409 never auto-generates a new ID; 422 returns field paths. Success is
+           reported ONLY after HTTP 201/200 response validation (UUID, https domain, /r/ path,
+           job_count). Repeating publish returns the saved link; if an earlier attempt was
+           ambiguous, the exact saved body is resent. On failure the report stays local with
+           draft_id and a safe reason — never fabricate a URL or homepage link.
+        4) Final chat answer after successful publish is short (2–4 lines): «Нашёл N вариантов
+           для просмотра. Заявки не отправлял.» + ONE clickable link from the confirmed response
+           + optional short coverage note. Do not print all cards in chat unless asked. For
+           «объясни № 3» use action="get" with the saved report_id/draft_id and rank=3.
+        """
+        from . import job_report as job_report_mod
+
+        return await job_report_mod.run_action(
+            settings, _research_completion,
+            action=action, search_ids=search_ids, searches=searches,
+            constraints=constraints, top_n=top_n, draft_id=draft_id,
+            report_id=report_id, title=title, area=area, is_demo=is_demo,
+            new_revision=new_revision, allow_agencies=allow_agencies,
+            updates=updates, job_ids=job_ids, rank=rank,
+            include_descriptions=include_descriptions,
+            include_matrix=include_matrix, include_registry=include_registry,
+            offset=offset, limit=limit,
+        )
 
     @mcp.tool()
     async def check_statement(

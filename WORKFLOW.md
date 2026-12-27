@@ -1,4 +1,13 @@
-# Workflow and lessons learned (stabilization v0.5.14)
+# Workflow and lessons learned (stabilization v0.5.15)
+
+## v0.5.15 Job Review publication (standard final stage)
+
+1. Finish search + `evaluate_jobs(..., completion_check=True)` until `status="complete"` (queue 0, findings accounted, explicit full-search/coverage status).
+2. `publish_job_report(action="prepare", search_ids=[...exact IDs...], top_n=10, constraints=...)` — both CV tracks in ONE call for general requests; unified Russian ranking/dedup; saves draft/reserve/exclusions/boundary/coverage.
+3. `publish_job_report(action="get", draft_id=..., job_ids=[...], include_descriptions=true, include_matrix=true)` — paginate full descriptions + complete Evidence Matrix references; never SQL/Bash.
+4. `publish_job_report(action="update", draft_id=..., updates=[...])` — per-job Russian `summary_ru`, `why_ru`, `check_ru`, complete `requirements` (`required/preferred/unspecified`, coverage) and source-referenced clarifications; validate errors and retry.
+5. `publish_job_report(action="publish", draft_id=...)` — one saved-body HTTPS POST, returns verified private URL; reply in 2–4 Russian lines with ONE link. Failure stays local; never invent a URL. If owner explicitly says not to publish, skip prepare/publish.
+6. Explain №N from the saved report numbering via `action="get"` (`report_id`/`rank`/`job_ids`), quoting saved published cards; no chat tables/card dumps. Never submit applications.
 
 ## v0.5.14 ranking/selection path (mandatory)
 
@@ -27,8 +36,8 @@ get_status / manage_profiles list
       → compact final Candidate Match pages (<=6 KB); include_matrix/compact=false for full matrix
       → hard gates verified_match / verified_fail / unknown + source URL + date
       → groups: suitable_now (ALL verified_match) | needs_clarification | excluded
-  → Russian report: suitable cards + clarification questions + excluded/history
-    + source_coverage table (status, method, unique jobs, gaps)
+  → publish_job_report prepare → get full descriptions/matrix → update Russian
+     summary/why/check/requirements → publish → 2–4 lines + one report URL
   → search-only stops here; no application, letter or profile change
 ```
 

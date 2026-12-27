@@ -1,4 +1,12 @@
-# Work Researcher MCP v0.5.14
+# Work Researcher MCP v0.5.15
+
+## v0.5.15: Job Review PWA report publication
+
+- **Standard final stage:** every ordinary search now ends with one private Job Review report via the single public tool `publish_job_report` (`prepare` → `get` → `update` → `publish`; plus `status` and saved-numbering explanations). Final chat answer is 2–4 Russian lines with ONE verified `https://devbot.remart.ovh/job/r/<uuid>` link; no long chat tables/card dumps; no applications/emails/CVs/forms are ever sent by publication.
+- **Draft & enrichment safety:** drafts persist across MCP restarts (SQLite + response snapshots); `prepare` takes exact completed search IDs, constraint context and `top_n=10`, ranks a unified Russian selection (combined tracks in one order/dedup), records reserve/exclusions/boundary review, honest coverage incl. empty/technical-failure protection. `get` exposes full descriptions and complete Evidence Matrix rows by job ID (old 4-row truncation removed; DWP 15, Atom 6, Pick Everard 17 controls; historical scores 93.2/93.3 preserved). `update` accepts only per-job Russian text, complete `required/preferred/unspecified` requirements and source-referenced clarifications; facts, ranks, CM/OV, source URLs, report ID, destination and auth remain MCP-owned.
+- **Publication guarantees:** schema v1.0 JSON matching the real PWA validator; one immutable request snapshot + stable `external_report_id` saved before one HTTPS POST with dedicated write-only Bearer key from env/secure file (never printed/logged/stored in Git); certificate verification, fixed destination, no redirects; 201 new / 200 identical repeat; bounded retry on timeout/429/5xx with the exact same body/id honoring `Retry-After`; 409 never invents a new ID; 401/403/413/422 return safe actionable errors; failures stay local with no fabricated URL; repeated publish returns the existing link.
+- **Selection/transfer fixes:** constraint-context separation (never mix hashes), justified cross-CV record choice based on duties/evidence (not max score), full semantic verification for finalists, blocklist normalization/reconciliation at final stage (`Penguin Recruitment Ltd` excluded, similar names not overblocked), Andrew's direct-employer default enforced at finalization (explicit agencies excluded, unknown requires check), possible repeat matches stay viewable with explicit warning (not a confirmed application), confirmed applications/closed jobs/blocklist/mandatory constraints applied at final stage with reason+evidence for every initial-top exclusion, merged duplicates recorded, reserve used after exclusions, no weak padding.
+- **Verification:** isolated archive copy controls (IT `sch_847009784b7a`, geology+Environmental Data `sch_89b9dc3838f3` + `sch_3d3868f75c5b`, Metal Solutions/Crowder stubs, FCMS possible repeat), synthetic `is_demo=true` production HTTPS publication verified 201 then 200 same URL/no duplicate, full pytest suite 406 passed, real PWA validator compatibility + local idempotent receiver tests; engine unchanged `evidence-match-v0.5.14-r7`; 35 tools. Details in `CHANGELOG.md` and final acceptance report.
 
 ## v0.5.14: Ranking & Selection
 
@@ -108,12 +116,13 @@ record_application ──► SQLite memory: never apply to the same job twice
   quantify the outcomes) and `check_statement` gates every text before it is
   pasted into the form. See below.
 
-## Tool surface (grouped, 34 tools)
+## Tool surface (grouped, 35 tools)
 
 | Group | Tools |
 |---|---|
 | profile | `manage_profiles` (list/switch candidate; live and persistent) |
 | search | `get_status`, `search_jobs`, `get_job`, `list_stored_jobs`, `fetch_job_description`, `submit_job_observations`, `evaluate_jobs` |
+| report | `publish_job_report` (prepare/get/update/publish/status for private Job Review PWA reports) |
 | cv | `list_cvs` (exactly two active CVs), `sync_cvs` (manual Drive refresh + reindex) |
 | apply | `start_application`, `record_application`, `list_applications`, `check_applied`, `manage_blocklist`, `make_cover_letter` |
 | statements | `check_statement` (quality gate), `record_sift_feedback` (panel scores → fixes) |

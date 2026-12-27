@@ -70,12 +70,54 @@ _AGENCY_WORK_WITH_CLIENT_RE = re.compile(
     r"\bworking\s+with\s+(?:a|an)\b[^.!?]{0,70}?\b(?:client|employer|company|business|organisation|organization|customer)\b",
     re.I,
 )
+# Additional general agency wording (v0.5.15): the poster is recruiting on
+# behalf of a client/agency/organisation, or an agency/resourcing firm is
+# described as recruiting for another organisation, or the advert explicitly
+# names an employment agency. Negated statements ("not an employment agency")
+# are ignored.
+_AGENCY_ON_BEHALF_RE = re.compile(
+    r"\bon\s+behalf\s+of\b[^.!?]{0,80}?\b(?:client|agency|company|organisation|organization|business)\b",
+    re.I,
+)
+_AGENCY_RECRUITING_ON_BEHALF_RE = re.compile(
+    r"\b(?:recruiting|searching|sourcing)\b[^.!?]{0,90}?\bon\s+behalf\s+of\b",
+    re.I,
+)
+_AGENCY_EMPLOYMENT_AGENCY_RE = re.compile(
+    r"\bemployment\s+(?:agency|business)\b",
+    re.I,
+)
+_AGENCY_NEGATED_RE = re.compile(
+    r"\b(?:not|never|no|isn['’]t|aren['’]t)\b[^.!?]{0,25}?\b(?:employment\s+(?:agency|business)|recruitment\s+agency)\b",
+    re.I,
+)
+_AGENCY_RESOURCING_RECRUITING_RE = re.compile(
+    r"\b(?:resourcing|recruitment|staffing)\b[^.!?]{0,55}?\bis\s+(?:recruiting|seeking|looking)\b",
+    re.I,
+)
+
+
+def _agency_regex_phrase(desc_l: str) -> str | None:
+    for pat in (
+        _AGENCY_ON_BEHALF_RE,
+        _AGENCY_RECRUITING_ON_BEHALF_RE,
+        _AGENCY_RESOURCING_RECRUITING_RE,
+        _AGENCY_EMPLOYMENT_AGENCY_RE,
+    ):
+        for m in pat.finditer(desc_l):
+            span = m.group(0)
+            if _AGENCY_NEGATED_RE.search(span) or _AGENCY_NEGATED_RE.search(
+                desc_l[max(0, m.start() - 40):m.end() + 20]
+            ):
+                continue
+            return span[:80]
+    return None
 
 
 def _has_agency_description_phrase(desc_l: str) -> bool:
     return any(p in desc_l for p in AGENCY_DESCRIPTION_PHRASES) or bool(
         _AGENCY_WORK_WITH_CLIENT_RE.search(desc_l)
-    )
+    ) or _agency_regex_phrase(desc_l) is not None
 
 # Domains/orgs that confirm a direct employer ATS posting.
 DIRECT_EMPLOYER_HOSTS = (
@@ -199,6 +241,8 @@ def classify_detailed(
     if _has_agency_description_phrase(desc_l):
         # Return the matched phrase for a useful reason string.
         phrase = next((p for p in AGENCY_DESCRIPTION_PHRASES if p in desc_l), None)
+        if phrase is None:
+            phrase = _agency_regex_phrase(desc_l)
         if phrase is None:
             m = _AGENCY_WORK_WITH_CLIENT_RE.search(desc_l)
             phrase = m.group(0)[:60] if m else "agency wording"
